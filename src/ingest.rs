@@ -600,18 +600,29 @@ impl Pager {
 /// everyone's current counts. Users who ran a command meanwhile only cost one request.
 /// Rebuilds, one account at a time, histories stored before the current counting rules (`db::COUNTING_VERSION`).
 /// Listens are public, so this needs no token: accounts keep working on their old history until theirs is done.
+/// An account busy with a login, update or command is tried again on the next pass; one that failed (paging came
+/// back short, or a second held more listens than a page) keeps its old history until the next start.
 pub async fn rebuild_loop(ingest: Arc<Ingest>) {
-    let users = match ingest.db.outdated_users().await {
-        Ok(users) => users,
-        Err(error) => return tracing::warn!(?error, "rebuild: listing users failed"),
-    };
-    for user_id in users {
-        match ingest.rebuild(user_id).await {
-            Ok(Some(counted)) => tracing::info!(user_id, counted, "rebuilt history with the current counting rules"),
-            Ok(None) => {}
-            // The old history stays; the next start tries again.
-            Err(error) => tracing::warn!(user_id, ?error, "history rebuild failed"),
+    let mut failed = std::collections::HashSet::new();
+    loop {
+        let users = match ingest.db.outdated_users().await {
+            Ok(users) => users.into_iter().filter(|id| !failed.contains(id)).collect::<Vec<_>>(),
+            Err(error) => return tracing::warn!(?error, "rebuild: listing users failed"),
+        };
+        if users.is_empty() {
+            return;
         }
+        for user_id in users {
+            match ingest.rebuild(user_id).await {
+                Ok(Some(counted)) => tracing::info!(user_id, counted, "rebuilt history with the current counting rules"),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(user_id, ?error, "history rebuild failed");
+                    failed.insert(user_id);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
     }
 }
 
@@ -624,25 +635,18 @@ impl Ingest {
         // A login, update or removal running for this account goes first; the next start rebuilds it.
         let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
         let _permit = self.heavy.acquire().await?;
-        for _ in 0..2 {
-            let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-            let (entries, complete) =
-                self.read_pages(&user.lb_name, 0, false, Prio::Background, None, &mut None, usize::MAX).await;
-            complete?;
-            let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-            if before != after {
-                continue;
-            }
-            // A lower count can be pending deletions (see `verify_import`); fewer rows means paging missed some.
-            anyhow::ensure!(entries.len() as i64 >= after, "paging returned {} of {after} listens", entries.len());
-            let mut tx = self.db.begin_import(user_id).await?;
-            let counted = Db::write_listens(&mut tx, user_id, entries, false).await?;
-            Db::complete_import(&mut tx, user_id, false).await?;
-            tx.commit().await?;
-            self.mark_recent(user_id);
-            return Ok(Some(counted));
-        }
-        anyhow::bail!("the listen count changed during the rebuild")
+        // Paging a long history takes minutes and the account may scrobble meanwhile, which only adds rows; LB's
+        // counter runs a little behind the rows it returns, so the rows must at least reach the starting count.
+        let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+        let (entries, complete) = self.read_pages(&user.lb_name, 0, false, Prio::Background, None, &mut None, usize::MAX).await;
+        complete?;
+        anyhow::ensure!(entries.len() as i64 >= before, "paging returned {} of {before} listens", entries.len());
+        let mut tx = self.db.begin_import(user_id).await?;
+        let counted = Db::write_listens(&mut tx, user_id, entries, false).await?;
+        Db::complete_import(&mut tx, user_id, false).await?;
+        tx.commit().await?;
+        self.mark_recent(user_id);
+        Ok(Some(counted))
     }
 }
 
@@ -1231,7 +1235,7 @@ mod tests {
             {"listened_at": 100, "recording_msid": "a", "track_metadata": {"artist_name": "R", "track_name": "Song"}},
         ]}}).to_string().leak();
         let count = r#"{"payload":{"count":3}}"#;
-        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, count), (200, 20, &*page), (200, 20, count)]))).await;
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, count), (200, 20, &*page)]))).await;
         let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
         assert_eq!(db.outdated_users().await?, [id]);
         assert_eq!(ingest.rebuild(id).await?, Some(1));
@@ -1240,6 +1244,13 @@ mod tests {
         assert!(db.outdated_users().await?.is_empty());
         assert!(server.await?[1].1.contains("min_ts=1"));
         assert_eq!(ingest.rebuild(id).await?, None, "a current history is left alone");
+        // Paging that comes back short keeps the old history.
+        sqlx::query("UPDATE users SET counting_version = 0 WHERE id = $1").bind(id).execute(&db.0).await?;
+        let more = r#"{"payload":{"count":4}}"#;
+        let (addr, _server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, more), (200, 20, &*page)]))).await;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
+        assert!(ingest.rebuild(id).await.is_err());
+        assert_eq!(db.user(id).await?.counting_version, 0);
         db.delete_user(id).await?;
         Ok(())
     }

@@ -297,7 +297,12 @@ impl Bot {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => tracing::debug!(error = ?e, "album release lookup failed"),
+                    Err(e) => {
+                        tracing::debug!(error = ?e, "album release lookup failed");
+                        if let Err(e) = ingest.db.release_album_claim(album).await {
+                            tracing::warn!(error = ?e, "album release claim reset failed");
+                        }
+                    }
                 }
             });
             return (None, true);

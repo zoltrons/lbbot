@@ -51,12 +51,13 @@ impl User {
 
     /// What ListenBrainz has that the counts leave out, as a sentence; empty when nothing is left out.
     pub fn uncounted_note(&self) -> String {
+        let count = |n: i32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut parts = Vec::new();
         if self.skipped > 0 {
-            parts.push(format!("{} skips (under 30 s or half the track)", self.skipped));
+            parts.push(format!("{} (under 30 s or half the track)", count(self.skipped, "skip", "skips")));
         }
         if self.duplicates > 0 {
-            parts.push(format!("{} repeated rows of one play (two scrobblers, or Last.fm and Spotify imports)", self.duplicates));
+            parts.push(format!("{} of one play (two scrobblers, or Last.fm and Spotify imports)", count(self.duplicates, "repeated row", "repeated rows")));
         }
         if parts.is_empty() { String::new() } else { format!(" Not counted, as on Last.fm: {}.", parts.join(" and ")) }
     }
@@ -503,6 +504,12 @@ impl Db {
                  AND (release_checked IS NULL OR release_checked < now() - interval '1 day')
              RETURNING mbid::text AS group_mbid, release_hint::text, spotify_album",
         ).bind(album).fetch_optional(&self.0).await?)
+    }
+
+    /// Gives a claimed lookup back after an error (MusicBrainz busy), so the next card tries again.
+    pub async fn release_album_claim(&self, album: i32) -> Result<()> {
+        sqlx::query("UPDATE albums SET release_checked = NULL WHERE id = $1 AND release IS NULL").bind(album).execute(&self.0).await?;
+        Ok(())
     }
 
     pub async fn set_album_release(&self, album: i32, release: &str) -> Result<()> {
@@ -1827,7 +1834,7 @@ mod tests {
         let history = db.history(&user, None).await?.unwrap();
         assert_eq!(history.iter().map(|e| e.ts).collect::<Vec<_>>(), [1000, 1400]);
         assert_eq!(db.milestone(&user, Some(2)).await?.map(|m| m.2.map(|e| e.ts)), Some(Some(1400)));
-        assert!(user.uncounted_note().contains("1 skips") && user.uncounted_note().contains("1 repeated"));
+        assert_eq!(user.uncounted_note(), " Not counted, as on Last.fm: 1 skip (under 30 s or half the track) and 1 repeated row of one play (two scrobblers, or Last.fm and Spotify imports).");
         // A 10 minute track restarted after 4½ minutes is a second play: Last.fm counts one after 4 minutes.
         let mut long = played(5000, "Long", None);
         long.track_metadata.length_ms = Some(600_000);
@@ -1859,6 +1866,8 @@ mod tests {
         let hints = db.claim_album_release(album).await?.expect("hints to look up");
         assert_eq!((hints.release_hint.as_deref(), hints.spotify_album.as_deref(), hints.group_mbid), (Some("d0b24c41-8562-47fb-bfe7-5f03397c41c7"), Some("7dUxfVqKIjBK0vqR1GxAjr"), None));
         assert!(db.claim_album_release(album).await?.is_none(), "a second card doesn't start another lookup");
+        db.release_album_claim(album).await?;
+        assert!(db.claim_album_release(album).await?.is_some(), "a failed lookup is tried again");
         db.set_album_release(album, "16687dd5-e875-4db5-9423-30fd80363c7e").await?;
         assert_eq!(db.album_release(album).await?.as_deref(), Some("16687dd5-e875-4db5-9423-30fd80363c7e"));
         assert_eq!(db.album_releases(&[album]).await?[&album], "16687dd5-e875-4db5-9423-30fd80363c7e");

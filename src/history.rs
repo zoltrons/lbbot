@@ -246,6 +246,8 @@ mod tests {
         let enc = encode(&entries);
         assert_eq!(enc[0], 2);
         assert_eq!(decode(&enc).unwrap(), entries);
+        // The write-time fields sit in padding: a loaded history of 500k listens stays 20 MB.
+        assert_eq!(std::mem::size_of::<Entry>(), 40);
         assert!(!entries[1].counted() && entries[0].counted());
         let mut raw = Vec::new();
         for v in [1, 1, 0, 0, 0, 0, 9] { put(&mut raw, v); }
