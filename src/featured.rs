@@ -91,6 +91,25 @@ impl Featured {
     }
 }
 
+/// Picks the first fresh, unblocked album whose cover downloads cleanly.
+async fn pick_cover<'a, F, Fut>(
+    state: &State, blocked: &std::collections::HashSet<String>, albums: &'a [crate::lb::FeaturedAlbum],
+    user: &str, mut fetch: F,
+) -> Option<(&'a crate::lb::FeaturedAlbum, String)>
+where
+    F: FnMut(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let fresh = |a: &&crate::lb::FeaturedAlbum| !state.recent.contains(&a.release_group) && !blocked.contains(&a.release_group);
+    for album in albums.iter().filter(fresh) {
+        match fetch(&album.cover).await {
+            Ok(data) => return Some((album, data)),
+            Err(error) => tracing::warn!(%user, release_group = %album.release_group, ?error, "featured cover download failed"),
+        }
+    }
+    None
+}
+
 /// Sets a new avatar and returns its "Album - Artist", or `None` when no user had a new album with a cover.
 async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Option<String>> {
     // shortcut: no automatic check for explicit covers (fmbot keeps a hand-made list too); the owner blocks them.
@@ -101,19 +120,31 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
             return Ok(None);
         };
         let (range, mode_name) = MODES[mode as usize % MODES.len()];
-        let albums = ingest.lb.featured_albums(&user, range).await?;
-        let fresh = |a: &&crate::lb::FeaturedAlbum| !state.recent.contains(&a.release_group) && !blocked.contains(&a.release_group);
-        let Some(album) = albums.iter().find(fresh) else { continue };
-        let data = ingest.lb.image_data_uri(&album.cover, 8 << 20).await?;
+        let albums = match ingest.lb.featured_albums(&user, range).await {
+            Ok(albums) => albums,
+            Err(error) => {
+                tracing::warn!(%user, ?error, "featured album lookup failed");
+                continue;
+            }
+        };
+        let Some((album, data)) = pick_cover(state, &blocked, &albums, &user, |url| ingest.lb.image_data_uri(url, 8 << 20)).await else {
+            continue;
+        };
         let me = http.update_current_user().avatar(Some(&data)).await?.model().await?;
-        state.current = Some(album.release_group.clone());
-        let hash = me.avatar.as_ref().ok_or_else(|| anyhow::anyhow!("Discord returned no avatar after updating it"))?.to_string();
-        ingest.db.set_featured_avatar(Some((&album.release_group, &hash))).await?;
         tracing::info!(%user, mode = mode_name, album = %album.label, release_group = %album.release_group, "featured avatar changed");
         if state.recent.len() == RECENT {
             state.recent.pop_front();
         }
         state.recent.push_back(album.release_group.clone());
+        state.current = Some(album.release_group.clone());
+        match me.avatar.as_ref().map(ToString::to_string) {
+            Some(hash) => {
+                if let Err(error) = ingest.db.set_featured_avatar(Some((&album.release_group, &hash))).await {
+                    tracing::warn!(?error, "couldn't save featured release group");
+                }
+            }
+            None => tracing::warn!("Discord returned no avatar after updating it"),
+        }
         return Ok(Some(album.label.clone()));
     }
     tracing::info!("featured: no new album with a cover after {TRIES} users");
@@ -123,6 +154,21 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rotate_skips_failing_cover() -> Result<()> {
+        let state = State::default();
+        let blocked = std::collections::HashSet::new();
+        let albums = vec![
+            crate::lb::FeaturedAlbum { label: "Broken - A".into(), cover: "https://invalid.example/broken.jpg".into(), release_group: "rg-broken".into() },
+            crate::lb::FeaturedAlbum { label: "Working - A".into(), cover: "https://valid.example/ok.jpg".into(), release_group: "rg-working".into() },
+        ];
+        let (picked, data) = pick_cover(&state, &blocked, &albums, "tester", |url| async move {
+            if url.contains("broken") { anyhow::bail!("404") } else { Ok("data:image/png;base64,AA==".into()) }
+        }).await.expect("second album succeeds");
+        assert_eq!((picked.release_group.as_str(), data.as_str()), ("rg-working", "data:image/png;base64,AA=="));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn restores_only_the_avatar_still_displayed_by_discord() -> Result<()> {
