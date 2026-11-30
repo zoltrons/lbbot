@@ -375,7 +375,8 @@ impl Db {
                     uncounted: m.skipped().then_some(history::Uncounted::Skip),
                     started_before: m.start_offset().clamp(0, u16::MAX.into()) as u16,
                     // Last.fm counts a play after half the track or 4 minutes, so a replay can start that soon.
-                    half_length: m.length_ms.map_or(0, |ms| (ms / 2000).clamp(0, 240) as u16),
+                    half_length: m.length_ms.map_or(0, |ms| (ms / 2000).clamp(0, 240) as u8),
+                    heard: m.heard,
                     track,
                     album: m.release_name.as_ref().and_then(|n| albums.get(&(a, n.clone()))).copied().unwrap_or(0),
                     recording: identity(&track_ids, track, &m.recording_mbid),

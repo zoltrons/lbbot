@@ -101,8 +101,12 @@ pub struct TrackMetadata {
     pub length_ms: Option<i32>,
     /// How long it actually played, when the player says.
     pub played_ms: Option<i32>,
-    /// `listened_at` is when it stopped, not when it started: Spotify's streaming history, imported into LB.
+    /// `listened_at` is when it stopped, not when it started: Spotify's streaming history imported into LB, and
+    /// Spotify plays copied by scotty.
     pub listened_at_is_end: bool,
+    /// The artist and title the player sent, normalized and hashed: two copies of one play the mapping named
+    /// differently still match (see `history::mark_repeats`). 0 for none.
+    pub heard: u32,
 }
 
 impl TrackMetadata {
@@ -113,9 +117,9 @@ impl TrackMetadata {
         })
     }
 
-    /// Seconds from `listened_at` back to when the track started.
+    /// Seconds from `listened_at` back to when the track started: the time played, else the whole track.
     pub fn start_offset(&self) -> i64 {
-        if self.listened_at_is_end { i64::from(self.played_ms.unwrap_or(0)) / 1000 } else { 0 }
+        if self.listened_at_is_end { i64::from(self.played_ms.or(self.length_ms).unwrap_or(0)) / 1000 } else { 0 }
     }
 }
 

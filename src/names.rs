@@ -34,6 +34,7 @@ impl From<RawMetadata> for TrackMetadata {
             (None, None) => None,
         };
         let artist = mapped_artist.or(client_artist).unwrap_or_else(|| r.artist_name.clone());
+        let heard = heard(&r.artist_name, &r.track_name);
         let raw_title = title_key(&r.track_name);
         // LB's mapping sometimes picks another version of the song: "Somebody That I Used to Know" becomes its Tiësto
         // remix, "Intro" becomes "Intro II". When its title only adds to the player's, the player's title and
@@ -52,7 +53,11 @@ impl From<RawMetadata> for TrackMetadata {
             info[ms].as_f64().or_else(|| info[secs].as_f64().map(|s| s * 1000.0))
                 .filter(|ms| (0.0..=86_400_000.0).contains(ms)).map(|ms| ms as i32)
         };
-        let archive = info["submission_client"].as_str().is_some_and(|c| c == SPOTIFY_HISTORY_IMPORTER);
+        let client = info["submission_client"].as_str().unwrap_or_default();
+        // scotty copies Spotify's "recently played", whose time is when the track ended (checked against other
+        // scrobblers' copies of the same plays, which came one track length earlier).
+        let ends = (client == SPOTIFY_HISTORY_IMPORTER && info["ms_played"].is_number())
+            || (client == "scotty" && info["music_service"].as_str() == Some("spotify.com"));
         Self {
             artist_name: artist_key(&artist),
             track_name: title_key(&track),
@@ -64,13 +69,21 @@ impl From<RawMetadata> for TrackMetadata {
             spotify_album: info["spotify_album_id"].as_str().and_then(spotify_album),
             length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
             played_ms: ms("ms_played", "duration_played"),
-            listened_at_is_end: archive && info["ms_played"].is_number(),
+            listened_at_is_end: ends,
+            heard,
         }
     }
 }
 
 /// LB's importer for Spotify's extended streaming history. It sends `ms_played` and the time the track stopped.
 const SPOTIFY_HISTORY_IMPORTER: &str = "ListenBrainz Archive Importer";
+
+/// A fingerprint of the artist and title as the player sent them, after the usual normalization. It only decides
+/// whether two rows minutes apart are one play.
+fn heard(artist: &str, title: &str) -> u32 {
+    let key = format!("{}\n{}", artist_key(artist).to_lowercase(), title_key(title).to_lowercase());
+    u32::from_le_bytes(blake3::hash(key.as_bytes()).as_bytes()[..4].try_into().expect("4 bytes")).max(1)
+}
 
 /// The id in a Spotify album link, `https://open.spotify.com/album/<22 letters and digits>`.
 fn spotify_album(url: &str) -> Option<String> {
@@ -293,6 +306,16 @@ mod tests {
         assert_eq!(super::album_key("INDUSTRY BABY - Single"), "INDUSTRY BABY");
         assert_eq!(super::album_key("Lights Up - EP"), "Lights Up");
         assert_eq!(super::album_key("Single - EP"), "Single");
+        // scotty's Spotify plays end at `listened_at`; without a play time the whole track is assumed.
+        let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T", "additional_info": {"submission_client": "scotty",
+            "music_service": "spotify.com", "duration_ms": 190_797}}));
+        assert_eq!(m.start_offset(), 190);
+        // Raw names decide the fingerprint, whatever the mapping says.
+        let mapped = meta(serde_json::json!({"artist_name": "ROSALÍA", "track_name": "Dios Es Un Stalker",
+            "mbid_mapping": {"recording_name": "Dios es un stalker (versión francotiradora)"}}));
+        let unmapped = meta(serde_json::json!({"artist_name": "ROSALÍA", "track_name": "Dios es un stalker"}));
+        assert_eq!(mapped.heard, unmapped.heard);
+        assert_ne!(mapped.heard, meta(serde_json::json!({"artist_name": "ROSALÍA", "track_name": "Saoko"})).heard);
     }
 
     #[test]
