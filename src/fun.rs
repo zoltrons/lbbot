@@ -553,7 +553,7 @@ mod tests {
         ]))).await;
         let bot = crate::meta::tests::bot(db, crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         for i in [0, 1] {
-            crate::bot::cache_put(&mut bot.popularity_cache.lock().unwrap(), ("recording", recording(i)),
+            crate::art::cache_put(&mut bot.popularity_cache.lock().unwrap(), ("recording", recording(i)),
                 crate::bot::CachedPopularity { counts: Some((1, 1)), checked_below_minimum: false },
                 std::time::Instant::now());
         }
@@ -574,7 +574,7 @@ mod tests {
         assert!(partial.description.unwrap().contains("2 of 10 ListenBrainz listens"));
         assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
 
-        crate::bot::cache_put(&mut bot.popularity_cache.lock().unwrap(), key.clone(),
+        crate::art::cache_put(&mut bot.popularity_cache.lock().unwrap(), key.clone(),
             crate::bot::CachedPopularity { counts: None, checked_below_minimum: false }, std::time::Instant::now());
         let recent = bot.hidden(&history, &Opts::default()).await?.build();
         assert!(recent.footer.unwrap().text.contains("1 of your top 200 tracks have no usable ListenBrainz stats"));

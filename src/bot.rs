@@ -1,6 +1,6 @@
 //! Discord side: prefix and slash commands are parsed into the same `Cmd` and run by `run`.
 
-use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}, time::{Duration, Instant}};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -22,20 +22,19 @@ use twilight_model::{
             component::{ActionRow, Button, ButtonStyle, Label, TextDisplay, TextInput, TextInputStyle},
         },
     },
-    gateway::payload::outgoing::RequestGuildMembers,
     guild::Permissions,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
-    id::{AnonymizableId, Id, marker::{ApplicationMarker, GuildMarker}},
+    id::{AnonymizableId, Id, marker::ApplicationMarker},
     oauth::ApplicationIntegrationType,
     user::User,
 };
 use twilight_util::builder::{
     interaction_response::{ChannelMessageBuilder, ModalBuilder},
     command::{BooleanBuilder, CommandBuilder, IntegerBuilder, StringBuilder, UserBuilder},
-    embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder, ImageSource},
+    embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder},
 };
 
-use crate::{card::{V2, card}, db::{Db, IdentityMatch, Kind}, ingest::Ingest};
+use crate::{art::{Art, ArtKey, with_art}, roster::{MemberState, Repair, RosterGate}, card::{V2, card}, db::{Db, IdentityMatch, Kind}, ingest::Ingest};
 
 const DEFAULT_PREFIX: &str = ",";
 const SETTINGS: &str = "[listenbrainz.org/settings](https://listenbrainz.org/settings/)";
@@ -88,187 +87,7 @@ pub struct CachedPopularity {
     pub checked_below_minimum: bool,
 }
 
-const COMMAND_MEMBERSHIP_TTL: Duration = Duration::from_secs(15 * 60);
 
-#[derive(Default)]
-pub(crate) struct MemberState {
-    refresh: Option<MemberRefresh>,
-    departures: HashMap<i64, Instant>,
-    refreshed: Option<Instant>,
-    known: HashMap<i64, String>,
-}
-
-impl MemberState {
-    fn accepts_command(&self, user: i64, received: Instant) -> bool {
-        received.elapsed() < COMMAND_MEMBERSHIP_TTL
-            && self.refreshed.is_none_or(|completed| completed < received)
-            && self.departures.get(&user).is_none_or(|left| *left < received)
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct RosterGate {
-    pending: HashMap<i64, usize>,
-    ready: HashMap<i64, u64>,
-    revision: u64,
-    repairs: HashMap<i64, (Instant, Repair)>,
-    cleanup: HashSet<i64>,
-    recovery_lifecycle: HashMap<i64, Instant>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Repair {
-    Refresh,
-    Overflow,
-    Join(String),
-    Unavailable,
-    Leave,
-}
-
-impl Repair {
-    fn coalesces(&self) -> bool {
-        *self != Self::Refresh
-    }
-}
-
-impl RosterGate {
-    pub(crate) fn enqueue(&mut self, guild: i64, invalidate: bool) {
-        *self.pending.entry(guild).or_default() += 1;
-        self.revision += 1;
-        if invalidate {
-            self.ready.remove(&guild);
-        } else if let Some(revision) = self.ready.get_mut(&guild) {
-            *revision = self.revision;
-        }
-    }
-
-    pub(crate) fn complete(&mut self, guild: i64) {
-        if let Some(n) = self.pending.get_mut(&guild) {
-            *n -= 1;
-            if *n == 0 {
-                self.pending.remove(&guild);
-            }
-        }
-    }
-
-    pub(crate) fn recover_event(&mut self, guild: i64, event: &Event, received: Instant) {
-        use twilight_model::gateway::payload::incoming::GuildCreate;
-        let repair = match event {
-            Event::GuildCreate(g) => match &**g {
-                GuildCreate::Available(g) => Repair::Join(g.name.clone()),
-                GuildCreate::Unavailable(_) => Repair::Unavailable,
-            },
-            Event::GuildDelete(g) if g.unavailable.unwrap_or(false) => Repair::Unavailable,
-            Event::GuildDelete(_) => Repair::Leave,
-            _ if self.coalescing(guild) => return,
-            _ => Repair::Overflow,
-        };
-        self.schedule_recovery(guild, repair, received);
-    }
-
-    fn schedule_recovery(&mut self, guild: i64, repair: Repair, received: Instant) {
-        if repair == Repair::Leave {
-            self.cleanup.insert(guild);
-        }
-        self.ready.remove(&guild);
-        if repair != Repair::Overflow {
-            if self.recovery_lifecycle.get(&guild).is_some_and(|&latest| latest > received) {
-                return;
-            }
-            self.recovery_lifecycle.insert(guild, received);
-        }
-        self.repairs.insert(guild, (Instant::now(), repair));
-    }
-
-    pub(crate) fn coalescing(&self, guild: i64) -> bool {
-        self.cleanup.contains(&guild) || self.repairs.get(&guild).is_some_and(|(_, repair)| repair.coalesces())
-    }
-
-    fn retry(&mut self, guild: i64, repair: Repair, cleanup: bool) {
-        if cleanup || repair == Repair::Leave {
-            self.cleanup.insert(guild);
-        }
-        self.ready.remove(&guild);
-        let due = Instant::now() + Duration::from_secs(5);
-        match self.repairs.entry(guild) {
-            std::collections::hash_map::Entry::Occupied(mut entry)
-                if !entry.get().1.coalesces() || (cleanup && entry.get().1 == Repair::Overflow) =>
-            {
-                let deadline = entry.get().0.min(due);
-                entry.insert((deadline, repair));
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => { entry.insert((due, repair)); }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn next_repair(&mut self, shard: u32, total: u32, active: &HashSet<i64>) -> Option<(i64, Repair, bool)> {
-        let (&guild, _) = self.repairs.iter().filter(|(guild, (due, _))| {
-            (**guild as u64 >> 22) % u64::from(total) == u64::from(shard)
-                && !active.contains(guild)
-                && *due <= Instant::now()
-                && !self.pending.contains_key(guild)
-        }).min_by_key(|(_, (due, _))| *due)?;
-        let (_, repair) = self.repairs.remove(&guild)?;
-        self.recovery_lifecycle.remove(&guild);
-        Some((guild, repair, self.cleanup.remove(&guild)))
-    }
-
-    fn mark_ready(&mut self, guild: i64) {
-        if self.coalescing(guild) { return; }
-        self.repairs.remove(&guild);
-        self.revision += 1;
-        self.ready.insert(guild, self.revision);
-    }
-
-    fn ticket(&self, guild: i64) -> Option<u64> {
-        if self.pending.contains_key(&guild) {
-            return None;
-        }
-        self.ready.get(&guild).copied()
-    }
-}
-
-struct MemberRefresh {
-    nonce: String,
-    started: Instant,
-    chunks: HashSet<u32>,
-    members: HashMap<i64, String>,
-    changes: HashMap<i64, Option<String>>,
-}
-
-impl MemberRefresh {
-    fn complete(&mut self, index: u32, count: u32, members: impl IntoIterator<Item = (i64, String)>) -> bool {
-        if index >= count || !self.chunks.insert(index) {
-            return false;
-        }
-        self.members.extend(members);
-        if self.chunks.len() != count as usize {
-            return false;
-        }
-        for (id, name) in self.changes.drain() {
-            if let Some(name) = name {
-                self.members.insert(id, name);
-            } else {
-                self.members.remove(&id);
-            }
-        }
-        true
-    }
-}
-
-/// (kind, lowercase artist, lowercase album/track)
-pub type ArtKey = (Kind, String, String);
-/// Card extras: cover, tags and the entity's ListenBrainz page.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Art {
-    pub cover: Option<String>,
-    pub tags: Option<String>,
-    pub url: Option<String>,
-}
-/// For each in-memory cache: card images and tags, popularity.
-pub(crate) const ART_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
-const ART_CACHE_MAX: usize = 10_000;
 
 #[derive(Debug, PartialEq)]
 enum Cmd {
@@ -325,7 +144,7 @@ pub(crate) enum Hc {
 }
 
 pub(crate) struct Ctx {
-    received: Instant,
+    pub received: Instant,
     pub discord_id: i64,
     pub guild: Option<i64>,
     pub name: String,
@@ -638,7 +457,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
     }
 }
 
-fn display_name(user: &User, nick: Option<&str>) -> String {
+pub(crate) fn display_name(user: &User, nick: Option<&str>) -> String {
     nick.or(user.global_name.as_deref()).unwrap_or(&user.name).to_owned()
 }
 
@@ -698,226 +517,8 @@ impl Bot {
         match event {
             Event::MessageCreate(msg) => self.on_message(&msg, received).await,
             Event::InteractionCreate(i) => self.on_interaction(&i, sender, received, login_guard).await,
-            Event::GuildCreate(g) => {
-                let id = g.id();
-                self.roster_gate.lock().unwrap().ready.remove(&(id.get() as i64));
-                self.member_state(id.get() as i64).lock_owned().await.refresh = None;
-                let twilight_model::gateway::payload::incoming::GuildCreate::Available(g) = &*g else {
-                    let mut gate = self.roster_gate.lock().unwrap();
-                    if !gate.coalescing(id.get() as i64) { gate.repairs.remove(&(id.get() as i64)); }
-                    return Ok(());
-                };
-                self.guild_names.write().unwrap().insert(id.get() as i64, g.name.clone());
-                self.refresh_guild(id, sender).await
-            }
-            // `unavailable` means an outage; otherwise the bot was removed and keeps nothing about the server.
-            Event::GuildDelete(g) => {
-                let id = g.id.get() as i64;
-                {
-                    let mut gate = self.roster_gate.lock().unwrap();
-                    gate.ready.remove(&id);
-                    if !gate.coalescing(id) { gate.repairs.remove(&id); }
-                }
-                if g.unavailable.unwrap_or(false) {
-                    self.member_state(id).lock_owned().await.refresh = None;
-                    return Ok(());
-                }
-                self.forget_guild(id).await
-            }
-            Event::GuildUpdate(g) => {
-                self.guild_names.write().unwrap().insert(g.id.get() as i64, g.name.clone());
-                Ok(())
-            }
-            Event::MemberChunk(c) => {
-                let guild = c.guild_id.get() as i64;
-                let mut state = self.member_state(guild).lock_owned().await;
-                if let Some(refresh) = state.refresh.as_mut()
-                    && c.nonce.as_deref() == Some(refresh.nonce.as_str())
-                    && refresh.complete(c.chunk_index, c.chunk_count, c.members.iter().map(|m| {
-                        (m.user.id.get() as i64, display_name(&m.user, m.nick.as_deref()))
-                    }))
-                {
-                    let refresh = state.refresh.take().expect("refresh just completed");
-                    self.db().replace_members(guild, refresh.members.into_iter().collect()).await?;
-                    state.known.clear();
-                    state.refreshed = Some(Instant::now());
-                    self.roster_gate.lock().unwrap().mark_ready(guild);
-                }
-                Ok(())
-            }
-            Event::MemberAdd(m) => {
-                let name = display_name(&m.member.user, m.member.nick.as_deref());
-                self.member_change(m.guild_id.get() as i64, m.member.user.id.get() as i64, Some(name)).await
-            }
-            Event::MemberUpdate(m) => {
-                let name = display_name(&m.user, m.nick.as_deref());
-                self.member_change(m.guild_id.get() as i64, m.user.id.get() as i64, Some(name)).await
-            }
-            Event::MemberRemove(m) => self.member_change(m.guild_id.get() as i64, m.user.id.get() as i64, None).await,
-            _ => Ok(()),
+            event => self.on_roster_event(event, sender).await,
         }
-    }
-
-    async fn refresh_guild(&self, id: Id<GuildMarker>, sender: &MessageSender) -> Result<()> {
-        if let Some(prefix) = self.db().prefix(id.get() as i64).await? {
-            self.prefixes.write().unwrap().insert(id.get() as i64, prefix);
-        }
-        self.request_members(id, sender).await
-    }
-
-    pub(crate) async fn repair_roster(&self, guild: i64, repair: Repair, cleanup: bool, sender: &MessageSender) {
-        if repair.coalesces() || cleanup {
-            self.member_state(guild).lock_owned().await.refresh = None;
-        }
-        if cleanup && let Err(error) = self.forget_guild(guild).await {
-            tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't discard previous server installation");
-            self.roster_gate.lock().unwrap().retry(guild, repair, true);
-            return;
-        }
-        let id = Id::new(guild as u64);
-        let result = match &repair {
-            Repair::Leave | Repair::Unavailable => Ok(()),
-            Repair::Join(name) => {
-                self.guild_names.write().unwrap().insert(guild, name.clone());
-                self.refresh_guild(id, sender).await
-            }
-            Repair::Refresh | Repair::Overflow => self.refresh_guild(id, sender).await,
-        };
-        if let Err(error) = result {
-            tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't repair server roster");
-            self.roster_gate.lock().unwrap().retry(guild, Repair::Refresh, false);
-        }
-    }
-
-    pub(crate) async fn reconcile_ready(&self, shard_number: u32, shard_total: u32, live_guilds: &HashSet<i64>) {
-        let stale: Vec<i64> = {
-            let names = self.guild_names.read().unwrap();
-            names.keys()
-                .copied()
-                .filter(|&g| ((g as u64 >> 22) % u64::from(shard_total)) as u32 == shard_number && !live_guilds.contains(&g))
-                .collect()
-        };
-        for guild in stale {
-            {
-                let mut gate = self.roster_gate.lock().unwrap();
-                gate.ready.remove(&guild);
-                if !gate.coalescing(guild) {
-                    gate.repairs.remove(&guild);
-                }
-            }
-            if let Err(error) = self.forget_guild(guild).await {
-                tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't discard stale server after READY");
-            }
-        }
-    }
-
-    async fn forget_guild(&self, guild: i64) -> Result<()> {
-        self.guild_names.write().unwrap().remove(&guild);
-        self.prefixes.write().unwrap().remove(&guild);
-        let mut state = self.member_state(guild).lock_owned().await;
-        state.refresh = None;
-        state.known.clear();
-        state.refreshed = Some(Instant::now());
-        self.db().forget_guild(guild).await
-    }
-
-    async fn request_members(&self, guild: Id<GuildMarker>, sender: &MessageSender) -> Result<()> {
-        static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
-        let key = guild.get() as i64;
-        let mut state = self.member_state(key).lock_owned().await;
-        let timeout = Duration::from_secs(120);
-        if let Some(refresh) = &state.refresh
-            && refresh.started.elapsed() < timeout
-        {
-            self.roster_gate.lock().unwrap().repairs.entry(key).or_insert((refresh.started + timeout, Repair::Refresh));
-            return Ok(());
-        }
-        let nonce = NEXT_NONCE.fetch_add(1, Ordering::Relaxed).to_string();
-        sender.command(&RequestGuildMembers::builder(guild).nonce(&nonce).query("", None))?;
-        let started = Instant::now();
-        self.roster_gate.lock().unwrap().repairs.entry(key).or_insert((started + timeout, Repair::Refresh));
-        state.refresh = Some(MemberRefresh {
-            nonce, started, chunks: HashSet::new(), members: HashMap::new(), changes: HashMap::new(),
-        });
-        Ok(())
-    }
-
-    pub(crate) fn prune_member_refreshes(&self) {
-        self.members.lock().unwrap().retain(|_, cell| {
-            if Arc::strong_count(cell) > 1 {
-                return true;
-            }
-            let mut state = cell.try_lock().expect("membership lock has no other owners");
-            if state.refresh.as_ref().is_some_and(|r| r.started.elapsed() >= Duration::from_secs(120)) {
-                state.refresh = None;
-            }
-            state.departures.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
-            if state.refreshed.is_some_and(|t| t.elapsed() >= COMMAND_MEMBERSHIP_TTL) {
-                state.refreshed = None;
-            }
-            !(state.refresh.is_none() && state.departures.is_empty() && state.refreshed.is_none() && state.known.is_empty())
-        });
-    }
-
-    async fn member_change(&self, guild: i64, discord_id: i64, name: Option<String>) -> Result<()> {
-        let mut state = self.member_state(guild).lock_owned().await;
-        if let Some(refresh) = state.refresh.as_mut() {
-            refresh.changes.insert(discord_id, name.clone());
-        }
-        match name {
-            Some(name) => {
-                self.db().add_members(guild, &[(discord_id, name.clone())]).await?;
-                state.known.insert(discord_id, name);
-                Ok(())
-            }
-            None => {
-                state.known.remove(&discord_id);
-                state.departures.insert(discord_id, Instant::now());
-                self.db().remove_member(guild, discord_id).await
-            }
-        }
-    }
-
-    async fn forget_member_cache(&self, discord_id: i64) {
-        let cells: Vec<_> = self.members.lock().unwrap().values().cloned().collect();
-        for cell in cells {
-            cell.lock().await.known.remove(&discord_id);
-        }
-    }
-
-    pub(crate) fn roster_ticket(&self, guild: i64) -> Option<u64> {
-        self.roster_gate.lock().unwrap().ticket(guild)
-    }
-
-    pub(crate) async fn roster_read<T>(
-        &self,
-        guild: Option<i64>,
-        query: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<Option<T>> {
-        let Some(guild) = guild else { return query.await.map(Some) };
-        let Some(ticket) = self.roster_ticket(guild) else { return Ok(None) };
-        let value = query.await?;
-        Ok((self.roster_ticket(guild) == Some(ticket)).then_some(value))
-    }
-
-    pub(crate) async fn current_member(&self, guild: i64, user: i32) -> Result<Option<bool>> {
-        self.roster_read(Some(guild), self.db().is_member(guild, user)).await
-    }
-
-    fn member_state(&self, guild: i64) -> Arc<tokio::sync::Mutex<MemberState>> {
-        self.members.lock().unwrap().entry(guild).or_default().clone()
-    }
-
-    async fn remember_member(&self, ctx: &Ctx, guild: i64) -> Result<()> {
-        let mut state = self.member_state(guild).lock_owned().await;
-        if self.guild_names.read().unwrap().contains_key(&guild)
-            && state.accepts_command(ctx.discord_id, ctx.received)
-            && state.known.get(&ctx.discord_id) != Some(&ctx.name)
-        {
-            self.db().add_members(guild, &[(ctx.discord_id, ctx.name.clone())]).await?;
-            state.known.insert(ctx.discord_id, ctx.name.clone());
-        }
-        Ok(())
     }
 
     fn prefix(&self, guild: Option<i64>) -> String {
@@ -1223,7 +824,7 @@ impl Bot {
     }
 
     async fn run_embed(&self, ctx: &Ctx, user: crate::db::User, cmd: Cmd) -> Result<Embed> {
-        let indexing_note = (!user.indexed).then_some("Your history is still downloading, so counts may be incomplete.");
+        let indexing_note = user.indexing_note();
 
         match cmd {
             Cmd::Timezone(None) => {
@@ -1481,184 +1082,6 @@ impl Bot {
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(footer))
     }
-
-    /// Card image and tags, from the cache or `fetch_art`. An error doesn't break the card and isn't cached.
-    pub(crate) async fn art(&self, kind: Kind, artist: &str, track: Option<&str>, album: Option<&str>, mapping: Value) -> Art {
-        let name = match kind {
-            Kind::Artist => "",
-            Kind::Album => album.unwrap_or_default(),
-            Kind::Track => track.unwrap_or_default(),
-        };
-        let (key, name_key) = art_keys(kind, artist, name, &mapping);
-        let cached = cache_get(&self.art_cache.lock().unwrap(), &key);
-        let mut art = match cached {
-            Some(art) => art,
-            None => {
-                let (page, mbid, cover) = match kind {
-                    Kind::Artist => ("artist", &mapping["artist_mbids"][0], None),
-                    Kind::Album => ("album", &mapping["release_group_mbid"], crate::lb::cover_url(&mapping)),
-                    Kind::Track => ("track", &mapping["recording_mbid"], crate::lb::cover_url(&mapping)),
-                };
-                let fallback = Art { cover, tags: None, url: mbid.as_str().map(|id| crate::lb::page_url(page, id)) };
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key),
-                ).await.unwrap_or(fallback)
-            }
-        };
-        // Without an id the title still links somewhere: a ListenBrainz search.
-        if art.url.is_none() {
-            let (search_type, term) = match kind {
-                Kind::Artist => ("artist", artist),
-                Kind::Album => ("album", name),
-                Kind::Track => ("track", name),
-            };
-            art.url = Some(crate::lb::search_url(search_type, term));
-        }
-        art
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch_art_cached(
-        &self,
-        kind: Kind,
-        artist: &str,
-        track: Option<&str>,
-        album: Option<&str>,
-        mapping: Value,
-        key: ArtKey,
-        name_key: ArtKey,
-    ) -> Art {
-        match self.fetch_art(kind, artist, track, album, mapping).await {
-            Ok((art, complete)) => {
-                if complete {
-                    let mut cache = self.art_cache.lock().unwrap();
-                    let now = std::time::Instant::now();
-                    if key != name_key {
-                        // Also overwrite the (possibly wrong) result of the name search with the right one.
-                        cache_put(&mut cache, name_key, art.clone(), now);
-                    }
-                    cache_put(&mut cache, key, art.clone(), now);
-                }
-                art
-            }
-            Err(e) => {
-                tracing::warn!(error = ?e, "art lookup failed");
-                Art::default()
-            }
-        }
-    }
-
-    /// Artist/album from MusicBrainz (artist image: the Apple Music photo, else the cover of their most popular album), track from the LB mapping.
-    /// When the playing track's mapping has the right artist/album id, it is used before a name search.
-    async fn fetch_art(
-        &self,
-        kind: Kind,
-        artist: &str,
-        track: Option<&str>,
-        album: Option<&str>,
-        mut mapping: Value,
-    ) -> Result<(Art, bool)> {
-        let lb = &self.ingest.lb;
-        Ok(match kind {
-            Kind::Artist => {
-                mapping = self.card_artist_mapping(artist, track, album, mapping).await;
-                // A search can pick the wrong one of two artists with the same name; the playing track's id is certain. Tags only come from the same artist.
-                let known = mapping["artist_mbids"].get(0).and_then(Value::as_str);
-                let (searched, photo) = match known {
-                    // With a known id, read the record directly: tags and the right Apple Music page (a name search can pick a namesake).
-                    Some(mbid) => {
-                        let info = lb.mb_artist(mbid).await;
-                        let pages = info.as_ref().map(crate::lb::photo_pages).unwrap_or_default();
-                        // Apple, else Tidal; if one fails, try the next.
-                        let mut photo = Ok(None);
-                        for page in &pages {
-                            photo = lb.page_photo(page).await;
-                            if matches!(photo, Ok(Some(_))) {
-                                break;
-                            }
-                        }
-                        (info.map(Some), photo)
-                    }
-                    None => {
-                        let q = format!("artist:{}", crate::lb::phrase(artist));
-                        let (mut searched, mut photo) = tokio::join!(lb.mb_search("artist", &q), lb.itunes_artist_image(artist));
-                        // If "A & B" or "A feat. B" isn't found, try the main artist; names like "Simon & Garfunkel" are searched in full first.
-                        // If the full name exists on MusicBrainz it is one artist ("Florence and the Machine") and isn't split; otherwise
-                        // iTunes' different spelling ("+") could return someone else's photo, such as "Florence".
-                        let main = crate::lb::main_artist(artist);
-                        if main != artist && matches!(searched, Ok(None)) {
-                            let q = format!("artist:{}", crate::lb::phrase(main));
-                            let retry_photo = async { if matches!(photo, Ok(None)) { Some(lb.itunes_artist_image(main).await) } else { None } };
-                            let (s2, p2) = tokio::join!(lb.mb_search("artist", &q), retry_photo);
-                            searched = s2;
-                            photo = p2.unwrap_or(photo);
-                        }
-                        (searched, photo)
-                    }
-                };
-                // Without a photo, or when Apple/Tidal fail, fall back to the album cover. This error doesn't block caching:
-                // retrying on every command while blocked makes the block last longer; the photo arrives the next day.
-                let photo = photo.inspect_err(|e| tracing::warn!(error = ?e, "artist photo failed")).ok().flatten();
-                // If MusicBrainz is down, carry on with what we have (known id, iTunes photo); an incomplete result isn't cached.
-                let mut complete = searched.is_ok();
-                let a = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz artist failed")).ok().flatten();
-                let a = a.filter(|a| known.is_none_or(|k| a["id"].as_str() == Some(k)));
-                let mbid = known.or(a.as_ref().and_then(|a| a["id"].as_str()));
-                let cover = match (photo, mbid) {
-                    (Some(photo), _) => Some(photo),
-                    (None, Some(mbid)) => lb.artist_cover(mbid).await.unwrap_or_else(|e| {
-                        tracing::warn!(error = ?e, "artist cover failed");
-                        complete = false;
-                        None
-                    }),
-                    (None, None) => None,
-                };
-                let url = mbid.map(|m| crate::lb::page_url("artist", m));
-                (Art { cover, tags: a.as_ref().and_then(crate::lb::tags), url }, complete)
-            }
-            Kind::Album => {
-                let q = format!("releasegroup:{} AND artist:{}", crate::lb::phrase(album.unwrap_or_default()), crate::lb::phrase(artist));
-                // If the name is spelled differently (Deluxe etc.) the search is empty; the playing track's cover is still this album's.
-                // Without a playing track (typed query) don't cache an empty result, or it blocks the listener's cover all day.
-                let searched = lb.mb_search("release-group", &q).await;
-                let cover = crate::lb::cover_url(&mapping);
-                // If MusicBrainz is down, carry on with the playing track's cover; an incomplete result isn't cached.
-                let complete = searched.is_ok() && cover.is_some();
-                let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz album failed")).ok().flatten() else {
-                    let url = mapping["release_group_mbid"].as_str().map(|m| crate::lb::page_url("album", m));
-                    return Ok((Art { cover, tags: None, url }, complete));
-                };
-                // If the playing track is from this album its mapping's cover surely exists; otherwise the release-group front cover.
-                let same = rg["id"].as_str().is_some_and(|id| mapping["release_group_mbid"].as_str() == Some(id));
-                let cover = same.then_some(cover).flatten().or_else(|| {
-                    rg["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"))
-                });
-                let url = rg["id"].as_str().map(|m| crate::lb::page_url("album", m));
-                (Art { cover, tags: crate::lb::tags(&rg), url }, true)
-            }
-            Kind::Track => {
-                if mapping["recording_mbid"].as_str().is_none() {
-                    let Some(t) = track else { return Ok((Art::default(), true)) };
-                    mapping = match self.stored_track_mbid(artist, t).await {
-                        Some(m) => serde_json::json!({ "recording_mbid": m }),
-                        None => lb.lookup(artist, t, album).await?,
-                    };
-                }
-                let Some(rec) = mapping["recording_mbid"].as_str() else { return Ok((Art::default(), true)) };
-                let url = Some(crate::lb::page_url("track", rec));
-                // The cover comes from the same release as the track page; if that request fails, use the mapping's and don't cache.
-                match lb.recording_release(rec).await {
-                    // For a merged (old) id the service returns nothing while the page redirects: use the mapping's cover then.
-                    Ok(release) => (Art { cover: crate::lb::cover_url(&release).or_else(|| crate::lb::cover_url(&mapping)), tags: None, url }, true),
-                    Err(e) => {
-                        tracing::warn!(error = ?e, "recording release failed");
-                        (Art { cover: crate::lb::cover_url(&mapping), tags: None, url }, false)
-                    }
-                }
-            }
-        })
-    }
 }
 
 /// fmbot's crown rule: server artist WhoKnows only, the leader needs at least 30 plays (fmbot's default
@@ -1669,33 +1092,6 @@ fn has_crown(kind: Kind, global: bool, plays: &[i32]) -> bool {
     kind == Kind::Artist && !global && plays.len() >= 2 && plays[0] >= CROWN_MIN_PLAYS
 }
 
-/// (read key, name key). The mapping's artist id is more certain than the name: when present it is the read key
-/// (third field "mbid" so it can't collide with a name key); otherwise both are the same.
-pub(crate) fn art_keys(kind: Kind, artist: &str, name: &str, mapping: &Value) -> (ArtKey, ArtKey) {
-    let name_key = (kind, artist.to_lowercase(), name.to_lowercase());
-    let mbid = (kind == Kind::Artist).then(|| mapping["artist_mbids"].get(0).and_then(Value::as_str)).flatten();
-    (mbid.map_or_else(|| name_key.clone(), |m| (kind, m.to_owned(), "mbid".into())), name_key)
-}
-
-pub(crate) fn cache_get<K: Eq + std::hash::Hash, V: Clone>(cache: &HashMap<K, (std::time::Instant, V)>, key: &K) -> Option<V> {
-    cache.get(key).filter(|(at, _)| at.elapsed() < ART_TTL).map(|(_, art)| art.clone())
-}
-
-pub(crate) fn cache_put<K: Eq + std::hash::Hash + Clone, V>(
-    cache: &mut HashMap<K, (std::time::Instant, V)>, key: K, art: V, at: std::time::Instant,
-) {
-    if !cache.contains_key(&key) && cache.len() >= ART_CACHE_MAX {
-        cache.retain(|_, (at, _)| at.elapsed() < ART_TTL);
-        if cache.len() >= ART_CACHE_MAX {
-            let mut oldest: Vec<_> = cache.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
-            oldest.sort_unstable_by_key(|(at, _)| *at);
-            for (_, k) in oldest.into_iter().take((ART_CACHE_MAX / 4).max(1)) {
-                cache.remove(&k);
-            }
-        }
-    }
-    cache.insert(key, (at, art));
-}
 
 async fn dm_card(http: &Client, discord_id: i64, components: &[Component]) -> Result<()> {
     let channel = http.create_private_channel(Id::new(discord_id as u64)).await?.model().await?;
@@ -1703,16 +1099,6 @@ async fn dm_card(http: &Client, discord_id: i64, components: &[Component]) -> Re
     Ok(())
 }
 
-/// Uses the cover as the thumbnail and the page link as the title link (a card without a title shows no link).
-fn with_art(mut embed: EmbedBuilder, art: Art) -> Embed {
-    if let Some(img) = art.cover.and_then(|u| ImageSource::url(u).ok()) {
-        embed = embed.thumbnail(img);
-    }
-    if let Some(url) = art.url {
-        embed = embed.url(url);
-    }
-    embed.build()
-}
 
 /// `/login`'s form, also opened by the login card's button.
 fn login_modal() -> InteractionResponse {
@@ -1795,7 +1181,7 @@ const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a 
 `/refreshmembers`: reload the server member list";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -1988,33 +1374,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn art_timeout_uses_the_known_cover_and_track_link() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
-        let bot = crate::meta::tests::bot(db, lb);
-        let (seen, received) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(reply_after(listener, async {
-            let _ = seen.send(());
-            std::future::pending::<Result<()>>().await
-        }, "{}"));
-        let track_id = "e97f805a-ab48-4c52-855e-07049142113d";
-        let mapping = serde_json::json!({
-            "recording_mbid": track_id, "caa_release_mbid": "e97f805a-ab48-4c52-855e-07049142113e", "caa_id": 42
-        });
-        let cover = crate::lb::cover_url(&mapping).unwrap();
-        let art = bot.art(Kind::Track, "Artist", Some("Track"), Some("Album"), mapping).await;
-        server.abort();
-        received.await?;
-        assert_eq!(art.cover, Some(cover));
-        assert_eq!(art.url, Some(crate::lb::page_url("track", track_id)));
-        assert!(bot.art_cache.lock().unwrap().is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn small_filtered_chart_does_not_fetch_a_second_metadata_batch() -> Result<()> {
         use crate::lb::{Listen, TrackMetadata};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2188,7 +1547,7 @@ mod tests {
         Ok(())
     }
 
-    async fn reply_after(
+    pub(crate) async fn reply_after(
         listener: tokio::net::TcpListener,
         action: impl std::future::Future<Output = Result<()>>,
         body: &str,
@@ -2304,109 +1663,6 @@ mod tests {
     }
 
     #[test]
-    fn overflow_coalesces_events_and_waits_for_queued_work() {
-        use twilight_model::gateway::payload::incoming::GuildDelete;
-
-        let mut gate = RosterGate::default();
-        gate.mark_ready(42);
-        gate.mark_ready(24);
-        gate.enqueue(42, false);
-        let unavailable = Event::GuildDelete(GuildDelete { id: Id::new(42), unavailable: Some(true) });
-        gate.recover_event(42, &unavailable, Instant::now());
-        let leave = Event::GuildDelete(GuildDelete { id: Id::new(42), unavailable: None });
-        gate.recover_event(42, &leave, Instant::now());
-        gate.mark_ready(42);
-        assert_eq!(gate.ticket(42), None);
-        assert!(gate.ticket(24).is_some());
-        assert!(gate.next_repair(0, 1, &HashSet::new()).is_none());
-        gate.complete(42);
-        assert!(gate.next_repair(0, 1, &HashSet::from([42])).is_none());
-        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, Repair::Leave, true)));
-        assert_eq!(gate.ticket(42), None);
-    }
-
-    #[test]
-    fn recovery_cleans_up_a_departed_installation_before_rejoining() {
-        let mut gate = RosterGate::default();
-        let now = Instant::now();
-        gate.enqueue(42, true);
-        gate.schedule_recovery(42, Repair::Leave, now - Duration::from_secs(1));
-        gate.schedule_recovery(42, Repair::Join("New server".into()), now);
-        // An older removal can still be in the worker queue.
-        gate.schedule_recovery(42, Repair::Leave, now - Duration::from_secs(1));
-        assert!(gate.next_repair(0, 1, &HashSet::new()).is_none());
-        gate.complete(42);
-        let expected = Repair::Join("New server".into());
-        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, expected, true)));
-
-        gate.retry(42, Repair::Join("New server".into()), true);
-        gate.mark_ready(42);
-        assert_eq!(gate.ticket(42), None);
-        gate.repairs.get_mut(&42).unwrap().0 = now;
-        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, Repair::Join("New server".into()), true)));
-    }
-
-    #[test]
-    fn transient_failure_advances_the_repair_deadline() {
-        let mut gate = RosterGate::default();
-        gate.mark_ready(42);
-        let original_deadline = Instant::now() + Duration::from_secs(120);
-        gate.repairs.insert(42, (original_deadline, Repair::Refresh));
-        gate.retry(42, Repair::Refresh, false);
-        let (due, _) = gate.repairs.get_mut(&42).unwrap();
-        assert!(*due < original_deadline);
-        *due = Instant::now();
-        assert_eq!(gate.ticket(42), None);
-        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, Repair::Refresh, false)));
-        gate.mark_ready(42);
-        assert!(gate.ticket(42).is_some());
-    }
-
-    #[test]
-    fn pending_roster_changes_block_reads_and_invalidate_old_tickets() {
-        let mut gate = RosterGate::default();
-        assert_eq!(gate.ticket(42), None);
-        gate.mark_ready(42);
-        gate.mark_ready(24);
-        let old = gate.ticket(42).unwrap();
-        gate.enqueue(42, false);
-        assert_eq!(gate.ticket(42), None);
-        assert!(gate.ticket(24).is_some());
-        gate.complete(42);
-        assert_ne!(gate.ticket(42).unwrap(), old);
-        gate.enqueue(42, true);
-        gate.complete(42);
-        assert_eq!(gate.ticket(42), None);
-    }
-
-    #[test]
-    fn refreshed_roster_rejects_delayed_membership_writes() {
-        let mut state = MemberState::default();
-        let received = Instant::now() - Duration::from_secs(1);
-        state.refreshed = Some(Instant::now() - Duration::from_millis(500));
-        assert!(!state.accepts_command(1, received));
-        assert!(state.accepts_command(1, Instant::now()));
-        let mut departed = MemberState::default();
-        departed.departures.insert(1, Instant::now() - Duration::from_millis(500));
-        assert!(!departed.accepts_command(1, received));
-        assert!(departed.accepts_command(2, received));
-    }
-
-    #[test]
-    fn roster_refresh_applies_changes_after_all_unique_chunks() {
-        let mut refresh = MemberRefresh {
-            nonce: "test".into(), started: Instant::now(), chunks: Default::default(),
-            members: Default::default(), changes: Default::default(),
-        };
-        assert!(!refresh.complete(1, 2, [(10, "Departing".into())]));
-        refresh.changes.insert(10, None);
-        refresh.changes.insert(11, Some("Renamed".into()));
-        assert!(!refresh.complete(1, 2, [(12, "Duplicate chunk".into())]));
-        assert!(refresh.complete(0, 2, [(11, "Old name".into()), (13, "Present".into())]));
-        assert_eq!(refresh.members, HashMap::from([(11, "Renamed".into()), (13, "Present".into())]));
-    }
-
-    #[test]
     fn text_aliases() {
         assert!(matches!(parse_text("wa", ""), Some(Cmd::Wk { kind: Kind::Album, global: false, query: None })));
         assert!(matches!(parse_text("gwt", "a - b"), Some(Cmd::Wk { kind: Kind::Track, global: true, query: Some(q) }) if q == "a - b"));
@@ -2441,6 +1697,14 @@ mod tests {
             resolved: None,
             target_id: None,
         };
+        // Every registered command reaches a handler; a command added to the list but not to the parser would do nothing.
+        for command in slash_commands(true) {
+            let options = match command.name.as_str() {
+                "chart" => vec![("albums", CommandOptionValue::SubCommand(Vec::new()))],
+                _ => Vec::new(),
+            };
+            assert!(parse_slash(&data(&command.name, options)).is_some(), "/{} is registered but not parsed", command.name);
+        }
         let hist = |d| match parse_slash(&d) { Some(Cmd::Hist { arg, .. }) => arg, c => panic!("{c:?}") };
         let s = |v: &str| CommandOptionValue::String(v.into());
         assert_eq!(hist(data("artistpace", vec![("artist", s("Radiohead")), ("goal", CommandOptionValue::Integer(1000))])), "1000 Radiohead");
@@ -2471,46 +1735,6 @@ mod tests {
         assert!(!has_crown(Kind::Artist, true, &[425, 5]), "global");
         assert!(!has_crown(Kind::Album, false, &[425, 5]), "album");
         assert!(!has_crown(Kind::Artist, false, &[]));
-    }
-
-    #[test]
-    fn art_keys_prefer_mbid_for_artists() {
-        let mapped = serde_json::json!({"artist_mbids": ["m1"]});
-        let (key, name) = art_keys(Kind::Artist, "Eden", "", &mapped);
-        assert_eq!(key, (Kind::Artist, "m1".into(), "mbid".into()));
-        assert_eq!(name, (Kind::Artist, "eden".into(), String::new()));
-        let (key, name) = art_keys(Kind::Artist, "Eden", "", &Value::Null);
-        assert_eq!(key, name);
-        // Albums and tracks don't use the id key.
-        let (key, name) = art_keys(Kind::Album, "Eden", "Vertigo", &mapped);
-        assert_eq!(key, name);
-    }
-
-    #[test]
-    fn art_cache_ttl_and_cap() {
-        let now = std::time::Instant::now();
-        let old = now - ART_TTL - std::time::Duration::from_secs(1);
-        let key = |i: usize| (Kind::Artist, format!("a{i}"), String::new());
-        let art = Art { cover: Some("u".into()), ..Art::default() };
-        let mut c = HashMap::new();
-        cache_put(&mut c, key(0), art.clone(), old);
-        assert_eq!(cache_get(&c, &key(0)), None, "expired entry is not served");
-        cache_put(&mut c, key(1), art.clone(), now);
-        assert_eq!(cache_get(&c, &key(1)), Some(art.clone()));
-        // When full, expired entries go first and fresh ones stay.
-        for i in 2..ART_CACHE_MAX {
-            cache_put(&mut c, key(i), art.clone(), now);
-        }
-        cache_put(&mut c, key(ART_CACHE_MAX), art.clone(), now);
-        assert_eq!(c.len(), ART_CACHE_MAX);
-        assert!(!c.contains_key(&key(0)) && c.contains_key(&key(1)));
-        // When full of fresh entries, it evicts the oldest quarter rather than wiping the cache.
-        let newer = now + std::time::Duration::from_secs(1);
-        cache_put(&mut c, key(ART_CACHE_MAX - 1), art.clone(), newer);
-        cache_put(&mut c, key(ART_CACHE_MAX + 1), art.clone(), newer);
-        assert!(c.len() <= ART_CACHE_MAX && c.len() >= ART_CACHE_MAX * 3 / 4);
-        assert!(c.contains_key(&key(ART_CACHE_MAX - 1)));
-        assert!(c.contains_key(&key(ART_CACHE_MAX + 1)));
     }
 
     #[test]

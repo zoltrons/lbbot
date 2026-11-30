@@ -8,9 +8,10 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::{
-    bot::{Bot, CachedPopularity, cache_put},
+    art::cache_put,
+    bot::{Bot, CachedPopularity},
     db::{Db, Kind, TrackFacts},
-    lb::{artist_key, uuid},
+    names::{artist_key, uuid},
 };
 
 /// Tracks or artists looked up by name per command: LB takes 50 per request.
@@ -218,7 +219,7 @@ impl Bot {
             for &id in mbids {
                 let key = (entity, id.to_owned());
                 let minimum = minimum.get(id).copied().unwrap_or(0);
-                if let Some((at, entry)) = cache.get(&key).filter(|(at, _)| at.elapsed() < crate::bot::ART_TTL) {
+                if let Some((at, entry)) = cache.get(&key).filter(|(at, _)| at.elapsed() < crate::art::ART_TTL) {
                     let within_recheck_delay = at.elapsed() < MISMATCH_RECHECK_DELAY;
                     match entry.counts {
                         Some(counts) if counts.1 >= minimum || (entry.checked_below_minimum && within_recheck_delay) => {

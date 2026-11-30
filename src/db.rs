@@ -35,6 +35,13 @@ pub struct User {
     pub tz: Option<String>,
 }
 
+impl User {
+    /// Footer note while the first import runs; replies about this account say so.
+    pub fn indexing_note(&self) -> Option<&'static str> {
+        (!self.indexed).then_some("This history is still downloading, so counts may be incomplete.")
+    }
+}
+
 /// What the stats commands know about a track (see migration 0005).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackFacts {
@@ -718,8 +725,8 @@ impl Db {
     /// Artist id for `artist`; for an album or track, the id of the (artist, name) pair.
     /// A typed query is made canonical the same way as listens (see `lb::TrackMetadata`).
     pub async fn find(&self, kind: Kind, artist: &str, name: Option<&str>) -> Result<Option<(i32, String)>> {
-        let artist = &crate::lb::artist_key(artist);
-        let name = name.map(|n| if matches!(kind, Kind::Album) { crate::lb::album_key(n) } else { crate::lb::title_key(n) });
+        let artist = &crate::names::artist_key(artist);
+        let name = name.map(|n| if matches!(kind, Kind::Album) { crate::names::album_key(n) } else { crate::names::title_key(n) });
         let name = name.as_deref();
         let row = match (kind, name) {
             (Kind::Artist, _) => {
@@ -763,9 +770,9 @@ impl Db {
     pub async fn find_mapped(&self, kind: Kind, artist: &str, name: Option<&str>, mapping: &serde_json::Value) -> Result<IdentityMatch> {
         let Some((base, title)) = self.find(kind, artist, name).await? else { return Ok(IdentityMatch::Missing) };
         let mbid = match kind {
-            Kind::Artist => crate::lb::uuid(&mapping["artist_mbids"][0])
-                .or_else(|| crate::lb::uuid(&mapping["artists"][0]["artist_mbid"])),
-            Kind::Track => crate::lb::uuid(&mapping["recording_mbid"]),
+            Kind::Artist => crate::names::uuid(&mapping["artist_mbids"][0])
+                .or_else(|| crate::names::uuid(&mapping["artists"][0]["artist_mbid"])),
+            Kind::Track => crate::names::uuid(&mapping["recording_mbid"]),
             Kind::Album => None,
         };
         let Some(mbid) = mbid else {

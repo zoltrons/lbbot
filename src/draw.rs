@@ -159,6 +159,27 @@ pub fn xml(s: &str) -> String {
         .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// A downloaded cover or photo, JPEG or PNG, at most 1200px on its longer side.
+pub(crate) fn decode_cover(kind: &str, bytes: &[u8]) -> Result<resvg::tiny_skia::Pixmap> {
+    use resvg::tiny_skia::{IntSize, Pixmap};
+    const EDGE: u32 = 1200;
+    if kind == "image/jpeg" {
+        use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA)
+            .set_max_width(EDGE as usize).set_max_height(EDGE as usize);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options);
+        decoder.decode_headers()?;
+        if decoder.output_colorspace() != Some(ColorSpace::RGBA) {
+            anyhow::bail!("unsupported JPEG color space");
+        }
+        let pixels = decoder.decode()?;
+        let info = decoder.info().context("missing JPEG dimensions")?;
+        let size = IntSize::from_wh(info.width.into(), info.height.into()).context("invalid JPEG dimensions")?;
+        return Pixmap::from_vec(pixels, size).context("invalid JPEG pixels");
+    }
+    decode_png(bytes, EDGE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,4 +235,23 @@ mod tests {
         assert!(decode_png(&huge, 1200).is_err());
         Ok(())
     }
+
+    #[test]
+    fn decode_cover_formats_and_limits() -> anyhow::Result<()> {
+        let mut indexed = Vec::new();
+        let mut enc = png::Encoder::new(&mut indexed, 2, 2);
+        enc.set_color(png::ColorType::Indexed);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_palette(&[10, 20, 30, 40, 50, 60]);
+        let mut w = enc.write_header()?;
+        w.write_image_data(&[0, 1, 1, 0])?;
+        w.finish()?;
+        assert_eq!(super::decode_cover("image/png", &indexed)?.pixel(0, 0).unwrap().red(), 10);
+
+        let mut oversize = Vec::new();
+        png::Encoder::new(&mut oversize, 1201, 1).write_header()?.write_image_data(&vec![0; 1201])?;
+        assert!(super::decode_cover("image/png", &oversize).is_err());
+        Ok(())
+    }
+
 }

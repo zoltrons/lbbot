@@ -3,14 +3,14 @@
 //! from SVG to PNG. The Edit button under a chart opens fmbot's settings form and redraws the chart in place.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
-use resvg::tiny_skia::{Color, FilterQuality, IntRect, Pixmap, PixmapMut, PixmapPaint, Transform};
-use futures_util::{Stream, StreamExt as _, stream};
+use resvg::tiny_skia::{Color, Pixmap, PixmapMut, Transform};
+use futures_util::{StreamExt as _, stream};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use twilight_model::{
@@ -33,13 +33,15 @@ use twilight_util::builder::{
     interaction_response::ModalBuilder,
 };
 
+use crate::covers::*;
 use crate::{
-    bot::{Bot, COLOR, Ctx, Out, art_keys, cache_get, escape, login_first, reply},
+    bot::{Bot, COLOR, Ctx, Out, escape, login_first, reply},
     db::Kind,
     draw::{FALLBACK, SANS, xml},
     hist::{capitalized, kind_word, mention, now, with_note},
     history::Entry,
-    lb::{album_key, cover_url, thumb},
+    lb::{cover_url, thumb},
+    names::album_key,
     stats::{self, DAY},
 };
 
@@ -57,14 +59,8 @@ const SCAN: usize = 200;
 /// MusicBrainz takes 1 request/s and the bot's queue turns away anything more than 2 s ahead, so a chart fetches at most
 /// this many artist photos it hasn't cached; the rest show the artist's most played album until a later chart caches them.
 const NEW_PHOTOS: usize = 3;
-const COVER_BYTES: usize = 512 * 1024;
-const COVER_CONCURRENCY: usize = 24;
-const PHOTO_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
-const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(1);
-const COVER_TIMEOUT: Duration = Duration::from_secs(3);
 const COVER_BUDGET: Duration = Duration::from_secs(20);
 const METADATA_REQUEST_LIMIT: Duration = Duration::from_secs(4);
-const COVER_CACHE_BYTES: usize = 16 << 20;
 const METADATA_TTL: Duration = Duration::from_secs(15 * 60);
 /// Four charts per user in 40 seconds. Metadata shares the ListenBrainz request queue.
 const PER_WINDOW: u8 = 4;
@@ -449,7 +445,7 @@ fn period_name(days: Option<i64>) -> String {
 pub(crate) struct Tile {
     pub lines: Vec<String>,
     pub plays: u32,
-    image: Option<Arc<CoverImage>>,
+    pub(crate) image: Option<Arc<CoverImage>>,
 }
 
 /// Side of one square: 300px like fmbot, less for big charts so the PNG stays well under Discord's 10 MB.
@@ -492,7 +488,7 @@ impl Bot {
                 }
             }
         };
-        let mut note = (!user.indexed).then_some("This history is still downloading, so counts may be incomplete.");
+        let mut note = user.indexing_note();
         // Stored history is immediately useful while a slow upstream refresh runs.
         let mut refresh = user.indexed.then(|| {
             let ingest = self.ingest.clone();
@@ -598,15 +594,13 @@ impl Bot {
                 let artist_mapping = (c.kind == Kind::Artist && (artist_mbids.contains_key(&k) || known_recording.is_none())).then(|| {
                     chart_artist_mapping(mapping.clone(), artist_mbids.get(&k).map(String::as_str))
                 });
-                let fetch_photo = photo_fetches > 0 && artist_mapping.as_ref().is_some_and(|mapping| {
-                    cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", mapping).0).is_none()
-                });
+                let fetch_photo =
+                    photo_fetches > 0 && artist_mapping.as_ref().is_some_and(|mapping| self.cached_artist_art(artist, mapping).is_none());
                 photo_fetches -= usize::from(fetch_photo);
                 let photo = async move {
                     let mapping = artist_mapping?;
                     if !fetch_photo {
-                        return cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", &mapping).0)
-                            .and_then(|art| art.cover);
+                        return self.cached_artist_art(artist, &mapping).and_then(|art| art.cover);
                     }
                     self.art(Kind::Artist, artist, Some(track), album, mapping).await.cover
                 };
@@ -838,320 +832,6 @@ async fn chart_request<T: Default>(deadline: tokio::time::Instant, request: impl
 }
 
 
-struct CoverImage {
-    pixels: Pixmap,
-    opaque: bool,
-    color: [f32; 3],
-}
-
-const COVER_PAINT: PixmapPaint = PixmapPaint {
-    opacity: 1.0, blend_mode: resvg::tiny_skia::BlendMode::SourceOver, quality: FilterQuality::Bilinear,
-};
-
-impl CoverImage {
-    fn new(image: Pixmap, max_edge: u32) -> Arc<Self> {
-        let color = average(&image);
-        let edge = image.width().min(image.height());
-        let x = (image.width() - edge) / 2;
-        let y = (image.height() - edge) / 2;
-        let size = edge.min(max_edge);
-        let pixels = if size == image.width() && size == image.height() {
-            image
-        } else if size == edge {
-            let rect = IntRect::from_xywh(x as i32, y as i32, size, size).unwrap();
-            image.clone_rect(rect).unwrap()
-        } else {
-            let mut pixels = Pixmap::new(size, size).expect("valid decoded cover dimensions");
-            let scale = size as f32 / edge as f32;
-            let transform = Transform::from_row(scale, 0., 0., scale, -(x as f32) * scale, -(y as f32) * scale);
-            pixels.draw_pixmap(0, 0, image.as_ref(), &COVER_PAINT, transform, None);
-            pixels
-        };
-        let opaque = pixels.pixels().iter().all(|pixel| pixel.alpha() == 255);
-        Arc::new(Self { pixels, opaque, color })
-    }
-}
-
-enum CoverResult<T = CoverImage> {
-    Image(Arc<T>),
-    Missing,
-    Unavailable,
-}
-
-struct CoverSource {
-    kind: String,
-    bytes: Vec<u8>,
-    // Keep the last prepared size for repeated charts without holding a bitmap for every grid size.
-    tile: Mutex<(u32, Arc<CoverImage>)>,
-    resize: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl CoverSource {
-    fn prepared_tile(&self, px: u32) -> Option<Arc<CoverImage>> {
-        let (size, tile) = &*self.tile.lock().unwrap();
-        (*size == px || (tile.pixels.width() < *size && tile.pixels.width() <= px)).then(|| tile.clone())
-    }
-
-    fn stored_bytes(&self) -> usize {
-        self.bytes.len() + self.tile.lock().unwrap().1.pixels.data().len()
-    }
-}
-
-#[derive(Default)]
-struct CoverEntry {
-    result: OnceCell<(Instant, CoverResult<CoverSource>)>,
-    load: Arc<tokio::sync::Mutex<()>>,
-}
-
-type Cover = Arc<CoverEntry>;
-
-#[derive(Clone)]
-struct CoverCache(Arc<Mutex<HashMap<String, Cover>>>, Arc<tokio::sync::Semaphore>);
-
-impl Default for CoverCache {
-    fn default() -> Self {
-        let decode_slots = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        Self(Default::default(), Arc::new(tokio::sync::Semaphore::new(decode_slots)))
-    }
-}
-
-impl CoverCache {
-    async fn get(&self, lb: &crate::lb::Lb, url: String, px: u32) -> CoverResult {
-        let cell = {
-            let mut cache = self.0.lock().unwrap();
-            if cache.len() >= 256 {
-                cache.retain(|_, cell| cell.result.get().is_some() || Arc::strong_count(cell) > 1);
-            }
-            let cell = cache.entry(url.clone()).or_default();
-            if let Some((at, image)) = cell.result.get() {
-                let ttl = match image {
-                    CoverResult::Image(_) => Duration::from_secs(6 * 3600),
-                    CoverResult::Missing => Duration::from_secs(30),
-                    CoverResult::Unavailable => Duration::ZERO,
-                };
-                if at.elapsed() >= ttl {
-                    *cell = Arc::default();
-                }
-            }
-            cell.clone()
-        };
-        if cell.result.get().is_none() {
-            let load = async {
-                let guard = cell.load.clone().lock_owned().await;
-                if cell.result.get().is_some() {
-                    return;
-                }
-                match lb.image_bytes(&url, COVER_BYTES).await {
-                    Ok((kind, bytes)) => {
-                        if let Ok(permit) = self.1.clone().acquire_owned().await {
-                            let cache = self.clone();
-                            let entry = cell.clone();
-                            let url = url.clone();
-                            // Once downloaded, publish from the worker even if the chart stops waiting.
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let (_guard, _permit) = (guard, permit);
-                                let image = crate::lb::decode_cover(&kind, &bytes)
-                                    .map(|image| Arc::new(CoverSource {
-                                        kind, bytes, tile: Mutex::new((px, CoverImage::new(image, px))), resize: Default::default(),
-                                    }))
-                                    .map_err(crate::lb::ImageFetchError::Invalid);
-                                cache.publish_cover(&url, &entry, image);
-                            }).await;
-                        }
-                    }
-                    Err(error) => self.publish_cover(&url, &cell, Err(error)),
-                }
-            };
-            if tokio::time::timeout(COVER_TIMEOUT, load).await.is_err() {
-                return CoverResult::Unavailable;
-            }
-        }
-        let Some((_, image)) = cell.result.get() else { return CoverResult::Unavailable };
-        let source = match image {
-            CoverResult::Image(source) => source,
-            CoverResult::Missing => return CoverResult::Missing,
-            CoverResult::Unavailable => return CoverResult::Unavailable,
-        };
-        if let Some(tile) = source.prepared_tile(px) {
-            return CoverResult::Image(tile);
-        }
-        let resize = async {
-            let guard = source.resize.clone().lock_owned().await;
-            if let Some(tile) = source.prepared_tile(px) {
-                return Ok(tile);
-            }
-            let permit = self.1.clone().acquire_owned().await?;
-            let source = source.clone();
-            let cache = self.clone();
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                // The resize and its result survive a caller timing out or canceling.
-                let (_guard, _permit) = (guard, permit);
-                let image = crate::lb::decode_cover(&source.kind, &source.bytes)?;
-                let tile = CoverImage::new(image, px);
-                let mut entries = cache.0.lock().unwrap();
-                *source.tile.lock().unwrap() = (px, tile.clone());
-                Self::prune(&mut entries);
-                Ok(tile)
-            }).await?
-        };
-        match tokio::time::timeout(COVER_TIMEOUT, resize).await {
-            Ok(Ok(tile)) => CoverResult::Image(tile),
-            _ => CoverResult::Unavailable,
-        }
-    }
-
-    fn publish_cover(&self, url: &str, cell: &Cover, result: Result<Arc<CoverSource>, crate::lb::ImageFetchError>) {
-        use crate::lb::ImageFetchError;
-        let result = match result {
-            Ok(source) => CoverResult::Image(source),
-            Err(error) => {
-                tracing::debug!(?error, "chart cover failed");
-                match error {
-                    ImageFetchError::Unavailable(_) => CoverResult::Unavailable,
-                    ImageFetchError::Missing(_) | ImageFetchError::Invalid(_) => CoverResult::Missing,
-                }
-            }
-        };
-        let unavailable = matches!(result, CoverResult::Unavailable);
-        let mut cache = self.0.lock().unwrap();
-        let published = cell.result.set((Instant::now(), result));
-        debug_assert!(published.is_ok());
-        if unavailable && cache.get(url).is_some_and(|cached| Arc::ptr_eq(cached, cell)) {
-            cache.remove(url);
-        }
-        Self::prune(&mut cache);
-    }
-
-    fn prune(cache: &mut HashMap<String, Cover>) {
-        let mut bytes = cache.values().filter_map(|cell| match &cell.result.get()?.1 {
-            CoverResult::Image(source) => Some(source.stored_bytes()),
-            _ => None,
-        }).sum::<usize>();
-        while bytes > COVER_CACHE_BYTES || cache.len() > 256 {
-            let Some(oldest) = cache.iter().filter_map(|(url, cell)| Some((cell.result.get()?.0, url)))
-                .min_by_key(|(at, _)| *at).map(|(_, url)| url.clone()) else { break };
-            if let Some(old) = cache.remove(&oldest)
-                && let Some((_, CoverResult::Image(source))) = old.result.get()
-            {
-                bytes = bytes.saturating_sub(source.stored_bytes());
-            }
-        }
-    }
-}
-
-struct CoverCandidate<F> {
-    tile: Tile,
-    photo: Option<F>,
-    urls: VecDeque<(String, bool)>,
-    failed: bool,
-}
-
-impl<F> CoverCandidate<F> {
-    fn new<const N: usize>(tile: Tile, photo: F, covers: [Option<String>; N], px: u32) -> Self {
-        let mut urls = VecDeque::new();
-        for url in covers.into_iter().flatten().map(|url| thumb(&url, px)) {
-            if !urls.iter().any(|(candidate, _)| candidate == &url) {
-                urls.push_back((url, false));
-            }
-        }
-        Self { tile, photo: Some(photo), urls, failed: false }
-    }
-
-    fn has_fallback(&self) -> bool {
-        self.tile.image.is_none() && !self.urls.is_empty()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CoverPlan {
-    px: u32,
-    skip_missing: bool,
-    needed: usize,
-    deadline: tokio::time::Instant,
-}
-
-async fn cover_round<F: Future<Output = Option<String>>>(
-    lb: &crate::lb::Lb, cache: &CoverCache, candidates: impl Stream<Item = CoverCandidate<F>>, plan: CoverPlan,
-) -> Vec<CoverCandidate<F>> {
-    let CoverPlan { px, skip_missing, needed, deadline } = plan;
-    let downloads = candidates.enumerate().map(|(index, mut candidate)| async move {
-        if candidate.tile.image.is_none() {
-            if let Some(photo) = candidate.photo.take() {
-                let photo_deadline = deadline.min(tokio::time::Instant::now() + PHOTO_LOOKUP_LIMIT);
-                match tokio::time::timeout_at(photo_deadline, photo).await {
-                    Ok(Some(source)) => {
-                        let url = thumb(&source, px);
-                        candidate.urls.retain(|(other, _)| other != &url);
-                        candidate.urls.push_front((url, false));
-                    }
-                    Ok(None) => {}
-                    Err(_) => candidate.failed = true,
-                }
-            }
-            if let Some((url, retry)) = candidate.urls.pop_front() {
-                let limit = if retry { COVER_TIMEOUT } else { COVER_ATTEMPT_LIMIT };
-                let attempt_deadline = deadline.min(tokio::time::Instant::now() + limit);
-                match tokio::time::timeout_at(attempt_deadline, cache.get(lb, url.clone(), px)).await {
-                    Ok(CoverResult::Image(image)) => candidate.tile.image = Some(image),
-                    Ok(CoverResult::Missing) => {}
-                    Ok(CoverResult::Unavailable) => candidate.failed = true,
-                    Err(_) => {
-                        candidate.failed = true;
-                        if !retry {
-                            candidate.urls.push_back((url, true));
-                        }
-                    }
-                }
-            }
-        }
-        (index, candidate)
-    }).buffer_unordered(COVER_CONCURRENCY);
-    tokio::pin!(downloads);
-    let mut ready = BTreeMap::new();
-    let mut finished = Vec::new();
-    let mut confirmed = 0;
-    let mut pending = false;
-    while let Some((index, candidate)) = downloads.next().await {
-        ready.insert(index, candidate);
-        while let Some(candidate) = ready.remove(&finished.len()) {
-            pending |= candidate.has_fallback();
-            if !pending && (!skip_missing || candidate.tile.image.is_some()) {
-                confirmed += 1;
-            }
-            finished.push(candidate);
-            if confirmed == needed {
-                return finished;
-            }
-        }
-    }
-    finished
-}
-
-async fn finish_covers<F: Future<Output = Option<String>>>(
-    lb: &crate::lb::Lb, cache: &CoverCache, candidates: Vec<CoverCandidate<F>>,
-    next: impl Future<Output = Vec<CoverCandidate<F>>>, plan: CoverPlan,
-) -> (Vec<Tile>, bool) {
-    // Advance metadata even while every download slot is busy. Both batches share the same slots.
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let next_batch = stream::once(async { receive.await.unwrap_or_default() }).flat_map(stream::iter);
-    let queue = stream::iter(candidates).chain(next_batch);
-    let (mut candidates, _) = tokio::join!(
-        cover_round(lb, cache, queue, plan),
-        async { let _ = send.send(next.await); },
-    );
-    while candidates.iter().any(CoverCandidate::has_fallback) && tokio::time::Instant::now() < plan.deadline {
-        candidates = cover_round(lb, cache, stream::iter(candidates), plan).await;
-    }
-    let mut unavailable = false;
-    let tiles = candidates.into_iter().filter_map(|candidate| {
-        if candidate.tile.image.is_none() {
-            unavailable |= candidate.failed || candidate.has_fallback();
-        }
-        (!plan.skip_missing || candidate.tile.image.is_some()).then_some(candidate.tile)
-    }).take(plan.needed).collect();
-    (tiles, unavailable)
-}
-
 fn chart_album_group<'a>(
     kind: Kind, album: Option<&str>, mapping: &'a Value, release: &'a Value,
 ) -> (bool, bool, Option<&'a str>) {
@@ -1182,10 +862,10 @@ fn chart_covers<'a>(
 ) -> (Option<&'a str>, [Option<String>; 4]) {
     let (page_is_album, lookup_is_album, group_id) = chart_album_group(kind, album, mapping, release);
     let group_cover = group_id.and_then(|id| groups.get(id)).and_then(cover_url);
-    let group_front = group_id.and_then(|id| crate::lb::uuid(&Value::String(id.to_owned())))
+    let group_front = group_id.and_then(|id| crate::names::uuid(&Value::String(id.to_owned())))
         .map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"));
     let page_cover = if page_is_album {
-        cover_url(release).or_else(|| crate::lb::uuid(&release["mbid"])
+        cover_url(release).or_else(|| crate::names::uuid(&release["mbid"])
             .map(|id| format!("https://coverartarchive.org/release/{id}/front-1200")))
     } else {
         None
@@ -1347,7 +1027,7 @@ fn rainbow(tiles: &mut [Tile]) {
 }
 
 /// Keep the same small, uncropped color sample used by the rainbow sort.
-fn average(image: &Pixmap) -> [f32; 3] {
+pub(crate) fn average(image: &Pixmap) -> [f32; 3] {
     let mut sample = Pixmap::new(8, 8).unwrap();
     let transform = Transform::from_scale(8. / image.width() as f32, 8. / image.height() as f32);
     sample.draw_pixmap(0, 0, image.as_ref(), &COVER_PAINT, transform, None);
@@ -1870,14 +1550,14 @@ mod tests {
                     "/missing" => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned(),
                     "/oversized" => format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n",
-                        super::COVER_BYTES + 1,
+                        crate::covers::COVER_BYTES + 1,
                     ),
                     "/corrupt" => "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc".to_owned(),
                     _ => format!("HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", png.len()),
                 };
                 socket.write_all(response.as_bytes()).await?;
                 if path == "/oversized" {
-                    let _ = socket.write_all(&vec![0; super::COVER_BYTES + 1]).await;
+                    let _ = socket.write_all(&vec![0; crate::covers::COVER_BYTES + 1]).await;
                     let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
                 } else if path == "/ok" {
                     socket.write_all(&png).await?;

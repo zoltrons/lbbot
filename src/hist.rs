@@ -16,7 +16,8 @@ use twilight_model::{
 use twilight_util::builder::embed::ImageSource;
 
 use crate::{
-    bot::{Art, Bot, COLOR, Ctx, Hc, Out, cache_get, cache_put, escape, reply},
+    art::{Art, cache_get, cache_put},
+    bot::{Bot, COLOR, Ctx, Hc, Out, escape, reply},
     db::{IdentityMatch, Kind, User},
     history::Entry,
     stats::{self, DAY},
@@ -230,7 +231,7 @@ pub(crate) fn since(o: &Opts, default_days: Option<i64>, default_label: &str) ->
 
 impl Bot {
     pub(crate) async fn hist(&self, ctx: &Ctx, user: &User, cmd: Hc, kind: Kind, arg: &str) -> Result<Out> {
-        let note = (!user.indexed).then_some("Your history is still downloading, so counts may be incomplete.");
+        let note = user.indexing_note();
         // The server iceberg reads the members' counters, not this user's history.
         if cmd == Hc::ServerIceberg {
             return match ctx.guild {

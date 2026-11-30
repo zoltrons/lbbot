@@ -1,6 +1,8 @@
+mod art;
 mod bot;
 mod card;
 mod chart;
+mod covers;
 mod crypto;
 mod db;
 mod draw;
@@ -13,6 +15,8 @@ mod history;
 mod ingest;
 mod lb;
 mod meta;
+mod roster;
+mod names;
 mod stats;
 mod suggest;
 mod tz;
