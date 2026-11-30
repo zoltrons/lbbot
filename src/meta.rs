@@ -264,6 +264,70 @@ impl Bot {
     }
 }
 
+/// The release to show for an album heard on a streaming service: an official digital release with a front cover,
+/// worldwide before a single country's, then the earliest. `None` when the group has no digital release with art.
+pub(crate) fn digital_release(releases: &[Value]) -> Option<&str> {
+    let digital = |r: &Value| {
+        r["media"].as_array().is_some_and(|m| !m.is_empty() && m.iter().all(|m| m["format"].as_str() == Some("Digital Media")))
+    };
+    releases.iter()
+        .filter(|r| digital(r) && r["cover-art-archive"]["front"].as_bool() == Some(true))
+        .min_by_key(|r| (r["status"].as_str() != Some("Official"), r["country"].as_str() != Some("XW"), r["date"].as_str().filter(|d| !d.is_empty()).unwrap_or("9999")))
+        .and_then(|r| r["id"].as_str())
+}
+
+impl Bot {
+    /// The album's digital release, chosen once and kept for everyone (see migration 0014): the release the player
+    /// named, else the one MusicBrainz links to its Spotify album, else the release group's digital release.
+    /// A lookup takes a few MusicBrainz requests at one a second, so it runs on its own and this returns what is
+    /// known now, and whether a lookup just started; a miss is looked up again after a day.
+    pub(crate) async fn album_release(&self, album: i32) -> (Option<String>, bool) {
+        let known = self.db().album_release(album).await.inspect_err(|e| tracing::warn!(error = ?e, "album release read failed"));
+        if let Ok(Some(release)) = known {
+            return (Some(release), false);
+        }
+        let claim = self.db().claim_album_release(album).await.inspect_err(|e| tracing::warn!(error = ?e, "album release claim failed"));
+        if let Ok(Some(hints)) = claim {
+            let ingest = self.ingest.clone();
+            tokio::spawn(async move {
+                match find_album_release(&ingest.lb, &hints).await {
+                    Ok(Some(release)) => {
+                        if let Err(e) = ingest.db.set_album_release(album, &release).await {
+                            tracing::warn!(error = ?e, "album release write failed");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::debug!(error = ?e, "album release lookup failed"),
+                }
+            });
+            return (None, true);
+        }
+        (None, false)
+    }
+}
+
+async fn find_album_release(lb: &crate::lb::Lb, hints: &crate::db::AlbumRelease) -> Result<Option<String>> {
+    // A named release without cover art still names its release group, whose digital releases may have one.
+    let mut group = hints.group_mbid.clone();
+    let mut candidates: Vec<String> = hints.release_hint.iter().cloned().collect();
+    if let Some(album) = &hints.spotify_album
+        && let Some(url) = lb.mb_spotify_releases(album).await?
+    {
+        let linked = url["relations"].as_array().into_iter().flatten().filter_map(|r| r["release"]["id"].as_str());
+        candidates.extend(linked.map(str::to_owned));
+    }
+    for id in candidates {
+        let release = lb.mb_release(&id).await?;
+        if release["cover-art-archive"]["front"].as_bool() == Some(true) {
+            return Ok(Some(id));
+        }
+        group = group.or_else(|| release["release-group"]["id"].as_str().map(str::to_owned));
+    }
+    let Some(group) = &group else { return Ok(None) };
+    let body = lb.mb_group_releases(group).await?;
+    Ok(digital_release(body["releases"].as_array().map_or(&[], Vec::as_slice)).map(str::to_owned))
+}
+
 fn merge_ranked_artists(counts: &[(i32, i64)], mbids: &HashMap<i32, String>) -> Vec<(i32, i64)> {
     let mut merged = HashMap::<&str, (i32, i64)>::new();
     let mut ranked = Vec::new();
@@ -325,6 +389,40 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use twilight_model::id::Id;
+
+    /// Hits the real MusicBrainz: `cargo test -- --ignored live_album_release --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_album_release() -> anyhow::Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let lb = crate::lb::Lb::new(String::new());
+        let hints = |group: Option<&str>, spotify: Option<&str>| crate::db::AlbumRelease {
+            group_mbid: group.map(Into::into), release_hint: None, spotify_album: spotify.map(Into::into),
+        };
+        // Section.80: the worldwide digital edition.
+        let section = super::find_album_release(&lb, &hints(Some("ceccd668-a928-4041-a3c3-99a5ce880de9"), None)).await?;
+        println!("Section.80 → {section:?}");
+        assert_eq!(section.as_deref(), Some("16687dd5-e875-4db5-9423-30fd80363c7e"));
+        // lovely (Billie Eilish & Khalid): MusicBrainz links the Spotify album to its release.
+        let lovely = super::find_album_release(&lb, &hints(None, Some("2sBB17RXTamvj7Ncps15AK"))).await?;
+        println!("lovely → {lovely:?}");
+        assert!(lovely.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn digital_release_prefers_official_worldwide_digital_with_art() {
+        let r = |id: &str, formats: &[&str], front: bool, country: &str, date: &str| serde_json::json!({"id": id, "status": "Official",
+            "country": country, "date": date, "cover-art-archive": {"front": front},
+            "media": formats.iter().map(|f| serde_json::json!({"format": f})).collect::<Vec<_>>()});
+        // Section.80: CD and digital editions, the digital ones worldwide and in the US.
+        let releases = [r("cd", &["CD"], true, "US", "2011-07-02"), r("us", &["Digital Media"], true, "US", "2011-07-02"),
+            r("xw", &["Digital Media"], true, "XW", "2011-07-02"), r("bare", &["Digital Media"], false, "XW", "2010")];
+        assert_eq!(super::digital_release(&releases), Some("xw"));
+        assert_eq!(super::digital_release(&releases[..2]), Some("us"));
+        assert_eq!(super::digital_release(&[r("mixed", &["CD", "Digital Media"], true, "XW", "2011")]), None);
+        assert_eq!(super::digital_release(&[r("old", &["Digital Media"], true, "US", "2009"), r("new", &["Digital Media"], true, "US", "2012")]), Some("old"));
+    }
 
     use super::*;
     use crate::lb::{Listen, TrackMetadata};

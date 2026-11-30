@@ -30,8 +30,12 @@ const EXPORT_VERIFICATION_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncStatus {
+    /// ListenBrainz reports as many rows as are stored.
     Current,
-    DifferentCount,
+    /// ListenBrainz reports more rows than are stored: a backdated import, or listens behind the cursor.
+    MissingRows,
+    /// ListenBrainz reports this many fewer rows: deletions there, which the stored history still has.
+    DeletedRows(i64),
     NeedsExport,
     Unverified,
 }
@@ -189,10 +193,9 @@ impl Ingest {
             }
             Err(error) => return Err(error),
         };
-        let total = i32::try_from(entries.len())?;
         // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
         let mut tx = self.db.begin_import(user_id).await?;
-        Db::write_listens(&mut tx, user_id, entries, false).await?;
+        let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
         Db::complete_import(&mut tx, user_id, verified_boundary).await?;
         tx.commit().await?;
         Ok(Some(total))
@@ -243,7 +246,7 @@ impl Ingest {
             let before = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
             let (entries, complete) = self.read_pages(
                 &fresh.lb_name, incremental_cursor(&fresh), fresh.export_boundary_verified, Prio::Command,
-                Some(tokio::time::Instant::now() + SCHEDULED_FETCH_LIMIT), &mut None,
+                Some(tokio::time::Instant::now() + SCHEDULED_FETCH_LIMIT), &mut None, MAX_INCREMENTAL_PAGES,
             ).await;
             added += self.store_new(fresh.id, entries).await?;
             match complete {
@@ -258,8 +261,12 @@ impl Ingest {
             let after = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
             if before == after {
                 self.mark_recent(fresh.id);
-                let stored = self.db.user(user.id).await?;
-                let status = if after == i64::from(stored.listens) { SyncStatus::Current } else { SyncStatus::DifferentCount };
+                let stored = self.db.user(user.id).await?.stored_rows();
+                let status = match after.cmp(&stored) {
+                    std::cmp::Ordering::Equal => SyncStatus::Current,
+                    std::cmp::Ordering::Greater => SyncStatus::MissingRows,
+                    std::cmp::Ordering::Less => SyncStatus::DeletedRows(stored - after),
+                };
                 return Ok((added, status));
             }
         }
@@ -286,6 +293,7 @@ impl Ingest {
         let mut last_failure = None;
         let (entries, complete) = self.read_pages(
             &user.lb_name, incremental_cursor(user), user.export_boundary_verified, prio, Some(deadline), &mut last_failure,
+            MAX_INCREMENTAL_PAGES,
         ).await;
         let n = self.store_new(user.id, entries).await?;
         match complete {
@@ -340,20 +348,21 @@ impl Ingest {
     }
 
     async fn pages(&self, lb_name: &str, after: i64, prio: Prio) -> Result<Vec<Entry>> {
-        let (entries, complete) = self.read_pages(lb_name, after.saturating_sub(1), false, prio, None, &mut None).await;
+        let (entries, complete) = self.read_pages(lb_name, after.saturating_sub(1), false, prio, None, &mut None, MAX_INCREMENTAL_PAGES).await;
         complete?;
         Ok(entries)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_pages(
         &self, lb_name: &str, cursor: i64, verified: bool, prio: Prio, deadline: Option<tokio::time::Instant>,
-        last_failure: &mut Option<RequestFailure>,
+        last_failure: &mut Option<RequestFailure>, max_pages: usize,
     ) -> (Vec<Entry>, Result<bool>) {
         let mut entries = Vec::new();
         let mut safe_through = cursor;
         let fetch = async {
             let mut pager = Pager::new(cursor);
-            for _ in 0..MAX_INCREMENTAL_PAGES {
+            for _ in 0..max_pages {
                 let page = self.lb.listens_after(lb_name, pager.cursor, prio, last_failure).await?;
                 let (fresh, done) = match pager.take(page) {
                     // The API accepts whole-second bounds. Fractional rows from the verified
@@ -588,6 +597,54 @@ impl Pager {
 
 /// Like fmbot, twice a day: fetches new listens for users who don't run commands, so WhoKnows lists show
 /// everyone's current counts. Users who ran a command meanwhile only cost one request.
+/// Rebuilds, one account at a time, histories stored before the current counting rules (`db::COUNTING_VERSION`).
+/// Listens are public, so this needs no token: accounts keep working on their old history until theirs is done.
+pub async fn rebuild_loop(ingest: Arc<Ingest>) {
+    let users = match ingest.db.outdated_users().await {
+        Ok(users) => users,
+        Err(error) => return tracing::warn!(?error, "rebuild: listing users failed"),
+    };
+    for user_id in users {
+        match ingest.rebuild(user_id).await {
+            Ok(Some(counted)) => tracing::info!(user_id, counted, "rebuilt history with the current counting rules"),
+            Ok(None) => {}
+            // The old history stays; the next start tries again.
+            Err(error) => tracing::warn!(user_id, ?error, "history rebuild failed"),
+        }
+    }
+}
+
+impl Ingest {
+    async fn rebuild(self: &Arc<Self>, user_id: i32) -> Result<Option<usize>> {
+        let user = self.db.user(user_id).await?;
+        if !user.indexed || user.counting_version >= crate::db::COUNTING_VERSION {
+            return Ok(None);
+        }
+        // A login, update or removal running for this account goes first; the next start rebuilds it.
+        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
+        let _permit = self.heavy.acquire().await?;
+        for _ in 0..2 {
+            let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            let (entries, complete) =
+                self.read_pages(&user.lb_name, 0, false, Prio::Background, None, &mut None, usize::MAX).await;
+            complete?;
+            let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            if before != after {
+                continue;
+            }
+            // A lower count can be pending deletions (see `verify_import`); fewer rows means paging missed some.
+            anyhow::ensure!(entries.len() as i64 >= after, "paging returned {} of {after} listens", entries.len());
+            let mut tx = self.db.begin_import(user_id).await?;
+            let counted = Db::write_listens(&mut tx, user_id, entries, false).await?;
+            Db::complete_import(&mut tx, user_id, false).await?;
+            tx.commit().await?;
+            self.mark_recent(user_id);
+            return Ok(Some(counted));
+        }
+        anyhow::bail!("the listen count changed during the rebuild")
+    }
+}
+
 pub async fn refresh_loop(ingest: Arc<Ingest>) {
     loop {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -760,7 +817,7 @@ mod tests {
         Listen {
             listened_at: ts as f64,
             recording_msid: Some(format!("m{msid}")),
-            track_metadata: TrackMetadata { artist_name: "A".into(), track_name: "T".into(), ..Default::default() },
+            track_metadata: TrackMetadata { artist_name: "A".into(), track_name: format!("T{msid}"), ..Default::default() },
         }
     }
 
@@ -989,13 +1046,13 @@ mod tests {
         let id = db.upsert_user(395, "failed-page-checkpoint", "token").await?;
         db.finish_index(id).await?;
         let listens: Vec<_> = (100..1100).map(|ts| serde_json::json!({
-            "listened_at": ts, "track_metadata": {"artist_name": "Checkpoint", "track_name": "Song"}
+            "listened_at": ts, "track_metadata": {"artist_name": "Checkpoint", "track_name": format!("Song {ts}")}
         })).collect();
         let page = serde_json::json!({"payload":{"listens":listens}}).to_string().leak();
         let responses = Box::leak(Box::new([
             (200, 20, &*page),
             (404, 20, r#"{"error":"unavailable"}"#),
-            (200, 20, r#"{"payload":{"listens":[{"listened_at":1099,"track_metadata":{"artist_name":"Checkpoint","track_name":"Song"}}]}}"#),
+            (200, 20, r#"{"payload":{"listens":[{"listened_at":1099,"track_metadata":{"artist_name":"Checkpoint","track_name":"Song 1099"}}]}}"#),
         ]));
         let (addr, server) = crate::lb::tests::fake_lb(responses).await;
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
@@ -1028,8 +1085,8 @@ mod tests {
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
             let response = |times: Vec<i64>| {
-                let listens: Vec<_> = times.into_iter().map(|ts| serde_json::json!({
-                    "listened_at": ts, "track_metadata": {"artist_name": "Checkpoint", "track_name": "Song"}
+                let listens: Vec<_> = times.into_iter().enumerate().map(|(i, ts)| serde_json::json!({
+                    "listened_at": ts, "track_metadata": {"artist_name": "Checkpoint", "track_name": format!("Song {ts} {i}")}
                 })).collect();
                 let body = serde_json::json!({"payload":{"listens":listens}}).to_string();
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{body}", body.len())
@@ -1134,6 +1191,54 @@ mod tests {
         assert!(matches!(ingest.update(&user, crate::lb::Prio::Command).await?, super::Refresh::Skipped));
         assert_eq!(ingest.sync(&user).await?, (0, super::SyncStatus::Current));
         assert_eq!(server.await?.len(), 4);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    /// Imports a real export and prints what counts: `EXPORT_ZIP=… cargo test -- --ignored real_export --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_export_counts() -> anyhow::Result<()> {
+        let (Ok(url), Ok(zip)) = (std::env::var("TEST_DATABASE_URL"), std::env::var("EXPORT_ZIP")) else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(409, "real-export", "token").await?;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
+        let entries = ingest.import_archive(std::fs::File::open(zip)?).await?;
+        let mut tx = db.begin_import(id).await?;
+        crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
+        tx.commit().await?;
+        let user = db.user(id).await?;
+        println!("rows {} counted {} skipped {} duplicates {}", user.stored_rows(), user.listens, user.skipped, user.duplicates);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rebuild_rewrites_an_old_history_from_public_listens() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(408, "rebuilt-history", "token").await?;
+        let old = db.intern(&[listen(10, 1), listen(11, 2)]).await?;
+        db.store(id, old, true).await?;
+        db.finish_index(id).await?;
+        sqlx::query("UPDATE users SET counting_version = 0 WHERE id = $1").bind(id).execute(&db.0).await?;
+        // The same play from two scrobblers, then a skip from Spotify's history.
+        let page = serde_json::json!({"payload": {"listens": [
+            {"listened_at": 300, "recording_msid": "c", "track_metadata": {"artist_name": "R", "track_name": "Skipped",
+                "additional_info": {"submission_client": "ListenBrainz Archive Importer", "ms_played": 5000, "duration_ms": 200_000}}},
+            {"listened_at": 105, "recording_msid": "b", "track_metadata": {"artist_name": "R", "track_name": "Song"}},
+            {"listened_at": 100, "recording_msid": "a", "track_metadata": {"artist_name": "R", "track_name": "Song"}},
+        ]}}).to_string().leak();
+        let count = r#"{"payload":{"count":3}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, count), (200, 20, &*page), (200, 20, count)]))).await;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
+        assert_eq!(db.outdated_users().await?, [id]);
+        assert_eq!(ingest.rebuild(id).await?, Some(1));
+        let user = db.user(id).await?;
+        assert_eq!((user.listens, user.skipped, user.duplicates, user.counting_version), (1, 1, 1, crate::db::COUNTING_VERSION));
+        assert!(db.outdated_users().await?.is_empty());
+        assert!(server.await?[1].1.contains("min_ts=1"));
+        assert_eq!(ingest.rebuild(id).await?, None, "a current history is left alone");
         db.delete_user(id).await?;
         Ok(())
     }
@@ -1348,7 +1453,7 @@ mod tests {
         let old = serde_json::json!({"listened_at":100.1,"recording_msid":"m1",
             "track_metadata":{"artist_name":"A","track_name":"T"}});
         let new = serde_json::json!({"listened_at":101,"recording_msid":"m2",
-            "track_metadata":{"artist_name":"A","track_name":"T"}});
+            "track_metadata":{"artist_name":"A","track_name":"U"}});
         let mut blocked = vec![old.clone(); PAGE - 1];
         blocked.insert(0, new.clone());
         let full = serde_json::json!({"payload":{"listens":blocked}}).to_string().leak();
@@ -1358,7 +1463,7 @@ mod tests {
         let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
         assert!(matches!(ingest.update(&db.user(id).await?, super::Prio::Command).await?, super::Refresh::Complete(1)));
         let user = db.user(id).await?;
-        assert_eq!((user.last_ts, user.listens, user.export_boundary_verified), (101, PAGE as i32 + 1, false));
+        assert_eq!((user.last_ts, user.stored_rows(), user.export_boundary_verified), (101, PAGE as i64 + 1, false));
         let requests = server.await?;
         assert!(requests[0].1.ends_with("min_ts=100"));
         assert!(requests[1].1.ends_with("?count=1000"));

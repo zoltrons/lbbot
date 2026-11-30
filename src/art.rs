@@ -162,17 +162,23 @@ impl Bot {
                 let q = format!("releasegroup:{} AND artist:{}", crate::lb::phrase(album.unwrap_or_default()), crate::lb::phrase(artist));
                 // If the name is spelled differently (Deluxe etc.) the search is empty; the playing track's cover is still this album's.
                 // Without a playing track (typed query) don't cache an empty result, or it blocks the listener's cover all day.
-                let searched = lb.mb_search("release-group", &q).await;
+                let (searched, (digital, pending)) = tokio::join!(lb.mb_search("release-group", &q), async {
+                    let Ok(Some((id, _))) = self.db().find(Kind::Album, artist, album).await else { return (None, false) };
+                    let (release, pending) = self.album_release(id).await;
+                    (release.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200")), pending)
+                });
                 let cover = crate::lb::cover_url(&mapping);
-                // If MusicBrainz is down, carry on with the playing track's cover; an incomplete result isn't cached.
-                let complete = searched.is_ok() && cover.is_some();
+                // If MusicBrainz is down, carry on with the playing track's cover; an incomplete result isn't cached,
+                // nor one made while the digital release is being looked up.
+                let complete = searched.is_ok() && cover.is_some() && !pending;
                 let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz album failed")).ok().flatten() else {
                     let url = mapping["release_group_mbid"].as_str().map(|m| crate::lb::page_url("album", m));
-                    return Ok((Art { cover, tags: None, url }, complete));
+                    return Ok((Art { cover: digital.or(cover), tags: None, url }, complete));
                 };
-                // If the playing track is from this album its mapping's cover surely exists; otherwise the release-group front cover.
+                // The digital release's cover first; if the playing track is from this album its mapping's cover surely
+                // exists; otherwise the release-group front cover.
                 let same = rg["id"].as_str().is_some_and(|id| mapping["release_group_mbid"].as_str() == Some(id));
-                let cover = same.then_some(cover).flatten().or_else(|| {
+                let cover = digital.or(same.then_some(cover).flatten()).or_else(|| {
                     rg["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"))
                 });
                 let url = rg["id"].as_str().map(|m| crate::lb::page_url("album", m));

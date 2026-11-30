@@ -88,11 +88,35 @@ pub struct TrackMetadata {
     pub artist_name: String,
     pub track_name: String,
     pub release_name: Option<String>,
-    /// MusicBrainz ids from the server-resolved mapping.
+    /// MusicBrainz ids: LB's mapping, else the ones the player sent.
     pub artist_mbid: Option<String>,
     pub recording_mbid: Option<String>,
+    /// The release group the player sent (taggers like Picard write it into files). LB's mapping has one too, but
+    /// it names the recording's usual album, not the one played: a single gets the album it later appeared on.
+    pub release_group_mbid: Option<String>,
+    /// The release the player sent, and Spotify's album id: hints for the album's digital release.
+    pub release_mbid: Option<String>,
+    pub spotify_album: Option<String>,
     /// Track length the player sent.
     pub length_ms: Option<i32>,
+    /// How long it actually played, when the player says.
+    pub played_ms: Option<i32>,
+    /// `listened_at` is when it stopped, not when it started: Spotify's streaming history, imported into LB.
+    pub listened_at_is_end: bool,
+}
+
+impl TrackMetadata {
+    /// Last.fm's scrobble rule: at least 30 s and at least half the track (or 4 minutes). Without a play time it counts.
+    pub fn skipped(&self) -> bool {
+        self.played_ms.is_some_and(|played| {
+            played < 30_000 || self.length_ms.is_some_and(|length| played < (length / 2).min(240_000))
+        })
+    }
+
+    /// Seconds from `listened_at` back to when the track started.
+    pub fn start_offset(&self) -> i64 {
+        if self.listened_at_is_end { i64::from(self.played_ms.unwrap_or(0)) / 1000 } else { 0 }
+    }
 }
 
 
@@ -635,6 +659,26 @@ impl Lb {
         // Plural key: artists, release-groups.
         let first = body[format!("{entity}s")].get(0).cloned();
         Ok(first.filter(|v| v["score"].as_i64().unwrap_or(0) >= 90))
+    }
+
+    /// The releases of a release group, with their formats, dates and whether the Cover Art Archive has a front.
+    pub async fn mb_group_releases(&self, group: &str) -> Result<Value> {
+        self.mb_get(&["release"], &[("release-group", group), ("inc", "media"), ("limit", "100")]).await
+    }
+
+    /// One release, with the same fields as `mb_group_releases` and its release group.
+    pub async fn mb_release(&self, release: &str) -> Result<Value> {
+        self.mb_get(&["release", release], &[("inc", "media release-groups")]).await
+    }
+
+    /// The releases MusicBrainz links to a Spotify album; `None` when it has no such link.
+    pub async fn mb_spotify_releases(&self, album: &str) -> Result<Option<Value>> {
+        let resource = format!("https://open.spotify.com/album/{album}");
+        match self.mb_get(&["url"], &[("resource", &resource), ("inc", "release-rels")]).await {
+            Ok(url) => Ok(Some(url)),
+            Err(e) if e.to_string().starts_with("musicbrainz 404") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Record of an artist with a known id: tags and links (including the Apple Music page).

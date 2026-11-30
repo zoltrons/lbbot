@@ -744,9 +744,13 @@ impl Bot {
                 Some(guard) => ingest.index_now(user_id, guard).await,
                 None => ingest.wait_for_index(user_id).await,
             };
+            let note = match ingest.db.user(user_id).await {
+                Ok(user) => user.uncounted_note(),
+                Err(_) => String::new(),
+            };
             let text = match result {
                 Ok(Some(n)) => format!(
-                    "Your history is downloaded: **{n}** listens. Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
+                    "Your history is downloaded: **{n}** listens.{note} Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
                 ),
                 Ok(None) => return,
                 Err(_) => "Your history import could not be verified or completed. Use `,update` to retry. Your encrypted token is still stored for the retry. Use `/remove` to delete your account data.".to_owned(),
@@ -869,18 +873,19 @@ impl Bot {
                 if self.ingest.is_busy(user.discord_hash) {
                     return Ok(reply("Your history is downloading now. It will be up to date when it finishes."));
                 }
-                Ok(match self.ingest.sync(&user).await? {
-                    (n, crate::ingest::SyncStatus::DifferentCount) => reply(format!(
-                        "Updated: {n} new listens. The total on ListenBrainz differs from the stored total. A backdated import, deletion or incomplete sync may explain the difference. Run `/login` again to download it fresh."
-                    )),
-                    (n, crate::ingest::SyncStatus::NeedsExport) => reply(format!(
-                        "Updated: {n} new listens. A single second filled a ListenBrainz page. Run `/login` to import the missing history."
-                    )),
-                    (n, crate::ingest::SyncStatus::Current) => reply(format!("Updated: {n} new listens. Total matches ListenBrainz.")),
-                    (n, crate::ingest::SyncStatus::Unverified) => reply(format!(
-                        "Updated: {n} new listens. The total could not be verified. Run the update again to check."
-                    )),
-                })
+                use crate::ingest::SyncStatus;
+                let (n, status) = self.ingest.sync(&user).await?;
+                let status = match status {
+                    SyncStatus::Current => "Every listen on ListenBrainz is stored.".to_owned(),
+                    SyncStatus::MissingRows => "ListenBrainz has more listens than are stored: a backdated import or an incomplete sync. Run `/login` again to download it fresh.".to_owned(),
+                    SyncStatus::DeletedRows(n) => format!(
+                        "ListenBrainz now has {n} fewer listens than are stored, likely deleted there; the stored history still has them. Run `/login` again to drop them."
+                    ),
+                    SyncStatus::NeedsExport => "A single second filled a ListenBrainz page. Run `/login` to import the missing history.".to_owned(),
+                    SyncStatus::Unverified => "The total could not be verified. Run the update again to check.".to_owned(),
+                };
+                let stored = self.db().user(user.id).await?;
+                Ok(reply(format!("Updated: {n} new listens, **{}** in total. {status}{}", stored.listens, stored.uncounted_note())))
             }
             Cmd::Np => {
                 let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(&user));
@@ -1332,7 +1337,8 @@ pub(crate) mod tests {
         let entry = db.intern(&[crate::lb::Listen { listened_at: 100.0, recording_msid: None,
             track_metadata: crate::lb::TrackMetadata { artist_name: "Legacy Count Artist".into(),
                 track_name: "Legacy song".into(), ..Default::default() } }]).await?[0];
-        db.store(id, vec![entry; 10], true).await?;
+        let plays = (0..10).map(|i| crate::history::Entry { ts: entry.ts + 600 * i, ..entry }).collect();
+        db.store(id, plays, true).await?;
         let artist = db.find(Kind::Artist, "Legacy Count Artist", None).await?.unwrap().0;
         assert_eq!(db.plays(Kind::Artist, artist, id, false).await?, 10);
         assert_eq!(db.find_mapped(Kind::Artist, "No Such Legacy Artist", None, &Value::Null).await?, IdentityMatch::Missing);

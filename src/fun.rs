@@ -612,8 +612,8 @@ mod tests {
         let h = Hist {
             listens: 2,
             entries: vec![
-                Entry { ts: 10, track: 1, album: 0, recording: 100, artist: 1000, source: 0 },
-                Entry { ts: 20, track: 1, album: 0, recording: 0, artist: 0, source: 0 },
+                Entry { ts: 10, track: 1, album: 0, recording: 100, artist: 1000, source: 0, ..Entry::default() },
+                Entry { ts: 20, track: 1, album: 0, recording: 0, artist: 0, source: 0, ..Entry::default() },
             ],
             artist: HashMap::from([(1, 10)]),
             artist_keys: HashMap::from([(1000, 10)]),

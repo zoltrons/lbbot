@@ -20,7 +20,18 @@ When `,update` restarts an unfinished import, or finds one already running after
 
 Incremental updates normally include the last stored second and reconcile overlapping records by recording MSID and occurrence count, with names as a fallback for older rows. Each pass fetches at most ten pages. If a single second fills a page and prevents progress, the bot reports the gap so the user can request a fresh export. Once the export covers that second, subsequent refreshes can continue after it.
 
-The bot refreshes active accounts at 06:00 and 14:00 UTC and when commands need recent data. The scheduled refresh covers users who listened in the last 30 days. `,update` compares the totals. Changes that preserve the same total can still require a fresh `/login` export.
+The bot refreshes active accounts at 06:00 and 14:00 UTC and when commands need recent data. The scheduled refresh covers users who listened in the last 30 days. `,update` compares the number of stored rows, counted or not, with LB's listen count. More rows on LB means a backdated import or a gap, which a fresh `/login` export fixes. Fewer usually means listens deleted on LB, which the stored history still has until the next `/login`. Changes that preserve the same total can still require a fresh `/login` export.
+
+## What counts as a listen
+
+LB keeps every row it was sent, and the bot stores all of them, but it counts them the way Last.fm, and therefore fmbot, would (`history::Uncounted`):
+
+- **Skips.** A row that played less than 30 seconds, or less than half the track (at most 4 minutes), isn't counted. Only players that report the time played can be judged: Spotify's streaming history imported into LB (`ms_played`) and scrobblers that send `duration_played`. A row without a play time counts.
+- **One play sent twice.** If the same track starts again before half of it (at least 30 seconds) could have played, the later row repeats the first one and isn't counted. Two scrobblers sending the same play give such pairs, and so does importing both a Last.fm history and Spotify's history for the same years. Spotify's history gives the time a track stopped, not when it started, so the bot moves those rows back by the time played before comparing. Two known, different recordings with the same title are namesakes, not one play.
+
+On one account with 41,222 rows, imported from Spotify's history and Last.fm and scrobbled live since, 33,711 counted: 3,255 rows were skips and 4,256 repeated a play.
+
+Every count uses only the counted rows: WhoKnows, charts, history commands, milestones and totals. `,update` and the import message say how many rows were left out and why. Histories stored before these rules are rebuilt once in the background from LB's public listens (`ingest::rebuild_loop`), one account at a time, without asking anyone to log in again. Commands use the old history until the new one is written.
 
 ## Matching names so counts line up
 
@@ -30,7 +41,11 @@ The artist is the primary artist only, as on Last.fm. The bot takes the first ar
 
 For the track title, the bot takes the MusicBrainz recording name when the listen is mapped and the raw title otherwise. It then removes `(feat. …)`, `(with …)` and remaster tags. "Live", "Remix" and "Acoustic" stay in the title, so those versions count as separate tracks, the same as on Last.fm.
 
-Album names lose edition tags such as "Deluxe", "Edition", "Expanded", "Anniversary", "Bonus Track" and "Remaster", so the deluxe and standard editions count as one album.
+Album names lose edition tags such as "Deluxe", "Edition", "Expanded", "Anniversary", "Bonus Track" and "Remaster", and the " - Single" and " - EP" that Apple and Spotify append, so the deluxe and standard editions, and a single sent with or without the suffix, count as one album.
+
+The album is the one the player sent, as on Last.fm. LB's mapping also names a release group, but it is the recording's usual album, not the one played: a single gets the album it later appeared on, a soundtrack song the artist's own album. On one account, grouping by that release group would have merged listens of 457 albums into others, so the bot doesn't use it for albums.
+
+When the player's files are tagged (Navidrome, Jellyfin and other players that read MusicBrainz tags), the listen carries the recording, artist and release group ids. The bot uses them when LB hasn't mapped the listen.
 
 All comparisons are case-insensitive. The same normalization runs on queries typed by hand, so `,wt Röyksopp feat. X - Tell Him (Remastered)` finds the same entry as the stored listens. The bot doesn't keep the raw names, and `,np` shows the normalized ones.
 
@@ -38,7 +53,7 @@ Some cases still split or merge wrongly:
 
 - Spelling differences like "Beyonce" and "Beyoncé" count as different artists.
 - Unmapped listens by artists with the same name cannot be separated reliably. Once multiple MusicBrainz identities are known, mapped listens stay separate and unmapped plays remain an unknown name-based group.
-- Albums are grouped by normalized name, not by MusicBrainz release group, so an album sent under two unrelated names ("II" and "2") stays split.
+- Albums are grouped by normalized name, so an album sent under two unrelated names ("II" and "2") stays split.
 
 ### MusicBrainz ids
 
@@ -54,13 +69,13 @@ The `artists`, `albums` and `tracks` tables are dictionaries that map normalized
 
 The `user_artists`, `user_albums` and `user_tracks` tables hold one play count per user and entity. Their primary key starts with the entity id, which makes "everyone who played X, sorted by plays" a single index lookup.
 
-The `history` table stores each user's full listen list, used by future time-based commands like streaks and discoveries. Listens are packed in chunks of up to 4,096. Each entry stores the time since the previous listen, the track ID and the album ID. Extended chunks also store the exact recording and artist IDs and a fingerprint of the ListenBrainz recording MSID when available. Each chunk is compressed with zstd (`src/history.rs`).
+The `history` table stores each user's full listen list, used by future time-based commands like streaks and discoveries. Listens are packed in chunks of up to 4,096. Each entry stores the time since the previous listen, the track ID and the album ID. Extended chunks also store the exact recording and artist IDs and a fingerprint of the ListenBrainz recording MSID when available, and, from format 2, whether the row counts. `users.listens` is the number of counted rows; `skipped` and `duplicates` hold the rest. Each chunk is compressed with zstd (`src/history.rs`).
 
 The `guild_members` table lists which registered users are in which Discord server, and `guilds` stores custom prefixes.
 
 Artists and tracks also have a MusicBrainz id, and tracks a length and a first release date (migration 0005). These are stored once per entity and shared by all users, so they cost a few bytes per distinct track, not per listen. Users have a time zone and their last `,obscurity` score.
 
-New listens are written in one transaction. The bot rewrites the last history chunk with the new listens appended and updates the play counters. When an incremental update includes the last stored second, the bot matches already stored listens by recording MSID and occurrence count, with track and album names as a fallback when an MSID is unavailable. Unmatched listens from that second are added. Artist counts are derived from the tracks, so every track play also counts once for that track's artist.
+New listens are written in one transaction. The bot rewrites the last history chunk with the new listens appended and updates the play counters. When an incremental update includes the last stored second, the bot matches already stored listens by recording MSID and occurrence count, with track and album names as a fallback when an MSID is unavailable. Unmatched listens from that second are added, then checked against the stored tail for repeated plays. Artist counts are derived from the tracks, so every track play also counts once for that track's artist.
 
 ## WhoKnows
 
@@ -81,6 +96,8 @@ MusicBrainz allows one request per second, so its requests wait in a separate qu
 The stats commands use LB's bulk endpoints, so one request covers 50 name lookups or 1000 ids: a command makes a handful of requests at most.
 
 Cover images, artist photos and tags on the cards come from LB's mapping, MusicBrainz, the Cover Art Archive, and Apple Music or Tidal artist pages. Results are cached in memory for 24 hours, up to 10,000 entries. A lookup that failed halfway isn't cached, so it gets retried on the next command.
+
+Most listens come from streaming services, so an album's cover is its digital release's (`Bot::album_release`), chosen once and stored for everyone: the release the player's tags name, else the release MusicBrainz links to the album's Spotify link, else the official digital release with a front cover in its release group, worldwide before a single country, the earliest first. A release without cover art leads to its release group instead. The lookup takes a few MusicBrainz requests, so it runs on its own after the first album card asks for it; that card uses the cover it had before and isn't cached, and later cards and charts use the digital one. Charts only read releases already chosen, so they never wait for MusicBrainz. An album nothing could be found for is looked up again after a day.
 
 ## The bot's avatar
 

@@ -1,15 +1,16 @@
 //! Compressed listening history. A chunk is listens in time order, each stored as
-//! timestamp delta, track ID and album ID as varints. Extended chunks also encode exact recording
-//! and artist IDs and a source fingerprint. Both formats compress the records using zstd.
+//! timestamp delta, track ID and album ID as varints. Extended chunks (format 1) also encode exact recording
+//! and artist IDs and a source fingerprint; format 2 adds whether the listen counts (see `Uncounted`).
+//! All formats compress the records using zstd.
 
-use std::io::Read;
+use std::{collections::HashMap, io::Read};
 
 use anyhow::{Context, Result, bail};
 
 pub const CHUNK: usize = 4096;
 const MAX_RAW: usize = CHUNK * 64;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Entry {
     pub ts: i64,
     pub track: i32,
@@ -20,17 +21,76 @@ pub struct Entry {
     pub artist: i32,
     /// Stable recording MSID fingerprint for boundary reconciliation. 0 means unavailable.
     pub source: u64,
+    /// Why ListenBrainz has this row but the bot doesn't count it; `None` for a counted listen.
+    pub uncounted: Option<Uncounted>,
+    /// Not stored, only known while a listen is written: seconds from the start of the play to `ts`
+    /// (see `TrackMetadata::start_offset`) and half the track's length, for `mark_repeats`.
+    pub started_before: u16,
+    pub half_length: u16,
 }
+
+/// A stored row that stays out of every count, so totals match what fmbot would show. It is kept so the
+/// row count still matches ListenBrainz and a re-sent row at the last stored second is recognized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uncounted {
+    /// Played less than 30 s or less than half the track (at most 4 min): Last.fm's scrobble rule.
+    Skip = 1,
+    /// Another row already counts this play: the same track starting within half its length.
+    Duplicate = 2,
+}
+
+/// Rows are equal when what is stored is: the write-time fields don't survive a round trip.
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        (self.ts, self.track, self.album, self.recording, self.artist, self.source, self.uncounted)
+            == (other.ts, other.track, other.album, other.recording, other.artist, other.source, other.uncounted)
+    }
+}
+
+impl Eq for Entry {}
 
 impl Entry {
     pub fn recording_key(&self) -> i32 {
         if self.recording == 0 { self.track } else { self.recording }
     }
+
+    pub fn counted(&self) -> bool {
+        self.uncounted.is_none()
+    }
+
+    fn start(&self) -> i64 {
+        self.ts - i64::from(self.started_before)
+    }
+}
+
+/// Marks `new` rows (in time order, after `stored`) that repeat a counted play: the same track starting again
+/// before half of it (at least 30 s) could have played. Two scrobblers sending one play, or Last.fm's import and
+/// Spotify's history both holding it, give such pairs; the first row counts.
+pub fn mark_repeats(stored: &[Entry], new: &mut [Entry]) {
+    const MIN_WINDOW: i64 = 30;
+    // By track name; rows of two known, different recordings are namesakes, not one play.
+    let mut last: HashMap<i32, (i64, i64, i32)> = HashMap::new();
+    let since = new.first().map_or(i64::MAX, |e| e.ts).saturating_sub(3600);
+    for e in stored.iter().filter(|e| e.counted() && e.ts >= since) {
+        last.insert(e.track, (e.start(), MIN_WINDOW, e.recording));
+    }
+    for e in new.iter_mut().filter(|e| e.counted()) {
+        let (start, window) = (e.start(), i64::from(e.half_length).max(MIN_WINDOW));
+        let repeat = last.get(&e.track).is_some_and(|&(previous, previous_window, recording)| {
+            (start - previous).abs() < window.max(previous_window) && (recording == e.recording || recording == 0 || e.recording == 0)
+        });
+        if repeat {
+            e.uncounted = Some(Uncounted::Duplicate);
+        } else {
+            last.insert(e.track, (start, window, e.recording));
+        }
+    }
 }
 
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
-    let extended = entries.iter().any(|e| e.recording != 0 || e.artist != 0 || e.source != 0);
-    let mut raw = Vec::with_capacity(entries.len() * if extended { 18 } else { 6 });
+    let flagged = entries.iter().any(|e| !e.counted());
+    let extended = flagged || entries.iter().any(|e| e.recording != 0 || e.artist != 0 || e.source != 0);
+    let mut raw = Vec::with_capacity(entries.len() * if extended { 19 } else { 6 });
     let mut prev = 0i64;
     for e in entries {
         put(&mut raw, (e.ts - prev) as u64);
@@ -41,13 +101,16 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
             put(&mut raw, e.artist as u64);
             put(&mut raw, e.source);
         }
+        if flagged {
+            put(&mut raw, e.uncounted.map_or(0, |u| u as u64));
+        }
         prev = e.ts;
     }
     let compressed = zstd::bulk::compress(&raw, 3).expect("zstd compress into Vec cannot fail");
     if extended {
         let mut versioned = Vec::with_capacity(compressed.len() + 1);
         // Legacy chunks start with zstd's frame magic, not this format byte.
-        versioned.push(1);
+        versioned.push(if flagged { 2 } else { 1 });
         versioned.extend(compressed);
         versioned
     } else {
@@ -56,7 +119,11 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
 }
 
 pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
-    let extended = data.first() == Some(&1);
+    let format = match data.first() {
+        Some(&f @ (1 | 2)) => f,
+        _ => 0,
+    };
+    let extended = format != 0;
     let payload = &data[usize::from(extended)..];
     anyhow::ensure!(!payload.is_empty(), "empty history chunk");
     let mut decoder = zstd::stream::Decoder::new(payload).context("history chunk is not valid zstd")?.take(MAX_RAW as u64 + 1);
@@ -74,6 +141,14 @@ pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
             entry.recording = get(&raw, &mut pos)? as i32;
             entry.artist = get(&raw, &mut pos)? as i32;
             entry.source = get(&raw, &mut pos)?;
+        }
+        if format == 2 {
+            entry.uncounted = match get(&raw, &mut pos)? {
+                0 => None,
+                1 => Some(Uncounted::Skip),
+                2 => Some(Uncounted::Duplicate),
+                other => bail!("unknown listen flag {other}"),
+            };
         }
         out.push(entry);
     }
@@ -119,8 +194,8 @@ mod tests {
     #[test]
     fn extended_v1_roundtrip_and_corruption() {
         let entries = vec![
-            Entry { ts: 1_700_000_000, track: 10, album: 2, recording: 0, artist: 55, source: u64::MAX },
-            Entry { ts: 1_700_000_000, track: 11, album: 0, recording: 99, artist: 0, source: 1 },
+            Entry { ts: 1_700_000_000, track: 10, album: 2, recording: 0, artist: 55, source: u64::MAX, ..Entry::default() },
+            Entry { ts: 1_700_000_000, track: 11, album: 0, recording: 99, artist: 0, source: 1, ..Entry::default() },
         ];
         assert_eq!(entries[0].recording_key(), 10);
         assert_eq!(entries[1].recording_key(), 99);
@@ -140,5 +215,51 @@ mod tests {
         let mut bad_long = vec![1];
         bad_long.extend(overlong);
         assert!(decode(&bad_long).is_err());
+    }
+
+    #[test]
+    fn flagged_rows_roundtrip_and_older_formats_still_decode() {
+        let v1 = encode(&[Entry { ts: 5, track: 1, recording: 7, ..Entry::default() }]);
+        assert_eq!(v1[0], 1, "an unflagged chunk keeps the older format");
+        let entries = vec![
+            Entry { ts: 10, track: 1, ..Entry::default() },
+            Entry { ts: 11, track: 1, uncounted: Some(Uncounted::Duplicate), ..Entry::default() },
+            Entry { ts: 90, track: 2, uncounted: Some(Uncounted::Skip), ..Entry::default() },
+        ];
+        let enc = encode(&entries);
+        assert_eq!(enc[0], 2);
+        assert_eq!(decode(&enc).unwrap(), entries);
+        assert!(!entries[1].counted() && entries[0].counted());
+        let mut raw = Vec::new();
+        for v in [1, 1, 0, 0, 0, 0, 9] { put(&mut raw, v); }
+        let mut bad = vec![2];
+        bad.extend(zstd::bulk::compress(&raw, 3).unwrap());
+        assert!(decode(&bad).is_err(), "an unknown flag is refused rather than counted");
+    }
+
+    #[test]
+    fn repeats_of_one_play_count_once() {
+        let row = |ts: i64, track: i32, started_before: u16, half_length: u16| Entry { ts, track, started_before, half_length, ..Entry::default() };
+        let mut new = vec![
+            row(1000, 1, 0, 100),   // Last.fm: started at 1000
+            row(1190, 1, 190, 100), // Spotify's history: stopped at 1190 after 190 s, so the same play
+            row(1200, 1, 0, 100),   // played again right after: a new play
+            row(1205, 2, 0, 0),     // another track
+            row(1220, 2, 0, 0),     // a second scrobbler 15 s later, no length known: within 30 s
+            row(1300, 3, 0, 0),
+        ];
+        new[5].uncounted = Some(Uncounted::Skip);
+        mark_repeats(&[], &mut new);
+        let flags: Vec<_> = new.iter().map(|e| e.uncounted).collect();
+        assert_eq!(flags, [None, Some(Uncounted::Duplicate), None, None, Some(Uncounted::Duplicate), Some(Uncounted::Skip)]);
+        // The stored tail counts: a re-sent play right after it is a repeat, one an hour later isn't looked at.
+        let stored = [row(5000, 7, 0, 0), row(1000, 8, 0, 0)];
+        let mut later = vec![row(5010, 7, 0, 0), row(5011, 8, 0, 0)];
+        mark_repeats(&stored, &mut later);
+        assert_eq!(later.iter().map(|e| e.uncounted).collect::<Vec<_>>(), [Some(Uncounted::Duplicate), None]);
+        // Two known recordings with one title are namesakes; an unmapped row of either is the same play.
+        let mut namesakes = vec![Entry { recording: 1, ..row(10, 4, 0, 0) }, Entry { recording: 2, ..row(10, 4, 0, 0) }, row(11, 4, 0, 0)];
+        mark_repeats(&[], &mut namesakes);
+        assert_eq!(namesakes.iter().map(|e| e.uncounted).collect::<Vec<_>>(), [None, None, Some(Uncounted::Duplicate)]);
     }
 }

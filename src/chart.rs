@@ -573,6 +573,13 @@ impl Bot {
         let px = cell(needed as u32);
         let skip_missing = c.skip || c.rainbow;
         let mut unavailable = false;
+        // Digital releases cards already looked up (see `Bot::album_release`); a chart doesn't wait for MusicBrainz.
+        let digital = if c.kind == Kind::Album {
+            let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).collect();
+            self.db().album_releases(&albums).await.inspect_err(|e| tracing::warn!(error = ?e, "album releases read failed")).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         let mut make_candidates = |(chunk, metadata): (&[(i32, u32)], Arc<ChartMetadata>), remaining| {
             let mut candidates = Vec::new();
             let ChartMetadata { found, releases, groups, incomplete } = &*metadata;
@@ -580,7 +587,9 @@ impl Bot {
             for (&(k, plays), mapping) in chunk.iter().zip(found) {
                 let release = mapping["recording_mbid"].as_str().and_then(|r| releases.get(r)).unwrap_or(&Value::Null);
                 let (artist, track, album) = names(&k);
-                let (group_id, covers) = chart_covers(c.kind, album, mapping, release, groups);
+                let (group_id, [a, b, c3, d]) = chart_covers(c.kind, album, mapping, release, groups);
+                let digital_cover = digital.get(&best[&k].1).map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
+                let covers = [digital_cover, a, b, c3, d];
                 if c.filtered() && !keep(c, group_id.and_then(|id| groups.get(id)), *incomplete) {
                     continue;
                 }

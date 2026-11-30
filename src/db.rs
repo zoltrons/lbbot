@@ -33,9 +33,34 @@ pub struct User {
     pub indexed: bool,
     /// IANA time zone name; `None` = UTC.
     pub tz: Option<String>,
+    /// Stored rows left out of the counts (see `history::Uncounted`).
+    pub skipped: i32,
+    pub duplicates: i32,
+    /// `COUNTING_VERSION` once the history follows the current counting rules.
+    pub counting_version: i16,
 }
 
+/// Bumped when the rules that decide which rows count change; older histories are rebuilt.
+pub const COUNTING_VERSION: i16 = 1;
+
 impl User {
+    /// Rows ListenBrainz holds for this account, counted or not; what its listen count compares with.
+    pub fn stored_rows(&self) -> i64 {
+        i64::from(self.listens) + i64::from(self.skipped) + i64::from(self.duplicates)
+    }
+
+    /// What ListenBrainz has that the counts leave out, as a sentence; empty when nothing is left out.
+    pub fn uncounted_note(&self) -> String {
+        let mut parts = Vec::new();
+        if self.skipped > 0 {
+            parts.push(format!("{} skips (under 30 s or half the track)", self.skipped));
+        }
+        if self.duplicates > 0 {
+            parts.push(format!("{} repeated rows of one play (two scrobblers, or Last.fm and Spotify imports)", self.duplicates));
+        }
+        if parts.is_empty() { String::new() } else { format!(" Not counted, as on Last.fm: {}.", parts.join(" and ")) }
+    }
+
     /// Footer note while the first import runs; replies about this account say so.
     pub fn indexing_note(&self) -> Option<&'static str> {
         (!self.indexed).then_some("This history is still downloading, so counts may be incomplete.")
@@ -49,6 +74,14 @@ pub struct TrackFacts {
     pub length_ms: Option<i32>,
     /// yyyymmdd; `None` = not looked up yet, 0 = unknown.
     pub released: Option<i32>,
+}
+
+/// What players said about an album (see `Db::claim_album_release`).
+#[derive(Debug, Default, sqlx::FromRow)]
+pub struct AlbumRelease {
+    pub group_mbid: Option<String>,
+    pub release_hint: Option<String>,
+    pub spotify_album: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -106,7 +139,7 @@ impl Db {
                 let mut counts = HashMap::new();
                 for chunk in chunks {
                     for entry in history::decode(&chunk)? {
-                        if entry.recording != 0 { *counts.entry(entry.recording).or_default() += 1; }
+                        if entry.counted() && entry.recording != 0 { *counts.entry(entry.recording).or_default() += 1; }
                     }
                 }
                 if !counts.is_empty() {
@@ -175,6 +208,12 @@ impl Db {
     pub async fn indexed_account(&self, user: &User) -> Result<Option<User>> {
         Ok(sqlx::query_as("SELECT * FROM users WHERE id = $1 AND lb_name = $2 AND indexed")
             .bind(user.id).bind(&user.lb_name).fetch_optional(&self.0).await?)
+    }
+
+    /// Indexed accounts whose stored history predates the current counting rules.
+    pub async fn outdated_users(&self) -> Result<Vec<i32>> {
+        Ok(sqlx::query_scalar("SELECT id FROM users WHERE indexed AND counting_version < $1 ORDER BY id")
+            .bind(COUNTING_VERSION).fetch_all(&self.0).await?)
     }
 
     pub async fn unindexed_users(&self) -> Result<Vec<i32>> {
@@ -299,6 +338,9 @@ impl Db {
         if let Err(e) = self.save_mapping(listens, &artists, &tracks).await {
             tracing::warn!(error = ?e, "storing mapping ids failed");
         }
+        if let Err(e) = self.save_album_hints(listens, &artists, &albums).await {
+            tracing::warn!(error = ?e, "storing album hints failed");
+        }
 
         let artist_ids = self.intern_identities("artists", listens.iter().filter_map(|l| {
             l.track_metadata.artist_mbid.as_deref().map(|mbid| (artist_of(l), mbid))
@@ -330,6 +372,9 @@ impl Db {
                 let track = tracks[&(a, m.track_name.clone())];
                 Entry {
                     ts: l.listened_at as i64,
+                    uncounted: m.skipped().then_some(history::Uncounted::Skip),
+                    started_before: m.start_offset().clamp(0, u16::MAX.into()) as u16,
+                    half_length: m.length_ms.map_or(0, |ms| (ms / 2000).clamp(0, u16::MAX.into()) as u16),
                     track,
                     album: m.release_name.as_ref().and_then(|n| albums.get(&(a, n.clone()))).copied().unwrap_or(0),
                     recording: identity(&track_ids, track, &m.recording_mbid),
@@ -403,6 +448,70 @@ impl Db {
         )
         .bind(&ids).bind(&mbids).bind(&lengths).execute(&self.0).await?;
         Ok(())
+    }
+
+    /// What players said about each album (see migration 0014), kept from the first listen that said it.
+    async fn save_album_hints(
+        &self, listens: &[Listen], artists: &HashMap<String, i32>, albums: &HashMap<(i32, String), i32>,
+    ) -> Result<()> {
+        // Sorted, so concurrent writers lock rows in the same order.
+        type Hints<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+        let mut hints: std::collections::BTreeMap<i32, Hints> = Default::default();
+        for l in listens {
+            let m = &l.track_metadata;
+            let Some(name) = &m.release_name else { continue };
+            let Some(&album) = albums.get(&(artists[&m.artist_name], name.clone())) else { continue };
+            if m.release_group_mbid.is_none() && m.release_mbid.is_none() && m.spotify_album.is_none() {
+                continue;
+            }
+            let row = hints.entry(album).or_default();
+            row.0 = row.0.or(m.release_group_mbid.as_deref());
+            row.1 = row.1.or(m.release_mbid.as_deref());
+            row.2 = row.2.or(m.spotify_album.as_deref());
+        }
+        if hints.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<i32> = hints.keys().copied().collect();
+        let groups: Vec<Option<&str>> = hints.values().map(|h| h.0).collect();
+        let releases: Vec<Option<&str>> = hints.values().map(|h| h.1).collect();
+        let spotify: Vec<Option<&str>> = hints.values().map(|h| h.2).collect();
+        sqlx::query(
+            "UPDATE albums a SET mbid = coalesce(a.mbid, x.g::uuid), release_hint = coalesce(a.release_hint, x.r::uuid),
+                 spotify_album = coalesce(a.spotify_album, x.s)
+             FROM unnest($1::int[], $2::text[], $3::text[], $4::text[]) x(id, g, r, s)
+             WHERE a.id = x.id AND ((a.mbid IS NULL AND x.g IS NOT NULL) OR (a.release_hint IS NULL AND x.r IS NOT NULL)
+                 OR (a.spotify_album IS NULL AND x.s IS NOT NULL))",
+        )
+        .bind(&ids).bind(&groups).bind(&releases).bind(&spotify).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// The digital release chosen for an album, if any yet.
+    pub async fn album_release(&self, album: i32) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT release::text FROM albums WHERE id = $1").bind(album).fetch_optional(&self.0).await?.flatten())
+    }
+
+    /// Claims the album's release lookup: its hints when it has some, no release yet and no lookup in the last day.
+    /// The claim is the check time, so concurrent cards start one lookup.
+    pub async fn claim_album_release(&self, album: i32) -> Result<Option<AlbumRelease>> {
+        Ok(sqlx::query_as(
+            "UPDATE albums SET release_checked = now()
+             WHERE id = $1 AND release IS NULL AND (mbid IS NOT NULL OR release_hint IS NOT NULL OR spotify_album IS NOT NULL)
+                 AND (release_checked IS NULL OR release_checked < now() - interval '1 day')
+             RETURNING mbid::text AS group_mbid, release_hint::text, spotify_album",
+        ).bind(album).fetch_optional(&self.0).await?)
+    }
+
+    pub async fn set_album_release(&self, album: i32, release: &str) -> Result<()> {
+        sqlx::query("UPDATE albums SET release = $2::uuid WHERE id = $1").bind(album).bind(release).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// Digital releases already chosen for these albums.
+    pub async fn album_releases(&self, albums: &[i32]) -> Result<HashMap<i32, String>> {
+        Ok(sqlx::query_as("SELECT id, release::text FROM albums WHERE id = ANY($1) AND release IS NOT NULL")
+            .bind(albums).fetch_all(&self.0).await?.into_iter().collect())
     }
 
     /// Sets the MusicBrainz id of artists that have none.
@@ -657,6 +766,7 @@ impl Db {
         if entries.is_empty() {
             return Ok(0);
         }
+        history::mark_repeats(&pending, &mut entries);
         pending.extend_from_slice(&entries);
         let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
         for (batch, chunks) in chunks.chunks(32).enumerate() {
@@ -671,7 +781,13 @@ impl Db {
         let mut albums: HashMap<i32, i32> = HashMap::new();
         let mut identities: HashMap<i32, i32> = HashMap::new();
         let mut recordings = HashMap::new();
+        let (mut skipped, mut duplicates) = (0, 0);
         for e in &entries {
+            match e.uncounted {
+                Some(history::Uncounted::Skip) => { skipped += 1; continue; }
+                Some(history::Uncounted::Duplicate) => { duplicates += 1; continue; }
+                None => {}
+            }
             if e.recording != 0 { *recordings.entry(e.recording).or_default() += 1; }
             *tracks.entry(e.track).or_default() += 1;
             if e.artist != 0 {
@@ -681,7 +797,9 @@ impl Db {
                 *albums.entry(e.album).or_default() += 1;
             }
         }
-        bump(tx, "user_tracks", "track_id", user_id, &tracks).await?;
+        if !tracks.is_empty() {
+            bump(tx, "user_tracks", "track_id", user_id, &tracks).await?;
+        }
         if !albums.is_empty() {
             bump(tx, "user_albums", "album_id", user_id, &albums).await?;
         }
@@ -702,16 +820,17 @@ impl Db {
         .bind(user_id).bind(&track_ids).bind(&track_plays).execute(&mut **tx).await?;
 
         let newest = entries.last().map(|e| e.ts).unwrap_or(0);
-        sqlx::query("UPDATE users SET last_ts = greatest(last_ts, $2), listens = listens + $3,
-                export_boundary_verified = export_boundary_verified AND last_ts >= $2 WHERE id = $1")
-            .bind(user_id).bind(newest).bind(entries.len() as i32).execute(&mut **tx).await?;
-        Ok(entries.len())
+        let counted = entries.len() as i32 - skipped - duplicates;
+        sqlx::query("UPDATE users SET last_ts = greatest(last_ts, $2), listens = listens + $3, skipped = skipped + $4,
+                duplicates = duplicates + $5, export_boundary_verified = export_boundary_verified AND last_ts >= $2 WHERE id = $1")
+            .bind(user_id).bind(newest).bind(counted).bind(skipped).bind(duplicates).execute(&mut **tx).await?;
+        Ok(counted as usize)
     }
 
     pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool) -> Result<()> {
         sqlx::query("UPDATE users SET indexed = true, lb_token = NULL, export_id = NULL, export_requested_at = NULL,
-                            export_boundary_verified = $2 WHERE id = $1")
-            .bind(user_id).bind(verified_boundary).execute(&mut **tx).await?;
+                            export_boundary_verified = $2, counting_version = $3 WHERE id = $1")
+            .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).execute(&mut **tx).await?;
         Ok(())
     }
 
@@ -840,7 +959,7 @@ impl Db {
                 let mut entries = Vec::with_capacity(rows.len() * CHUNK);
                 for (_, _, data) in rows.into_iter().rev() {
                     if let Some(data) = data {
-                        entries.extend(history::decode(&data)?);
+                        entries.extend(history::decode(&data)?.into_iter().filter(Entry::counted));
                     }
                 }
                 Ok(entries)
@@ -861,7 +980,7 @@ impl Db {
                 let (Some(seq), Some(data)) = (seq, data) else { break 'read };
                 let chunk = history::decode(&data)?;
                 let first = chunk.partition_point(|entry| entry.ts < from);
-                entries.extend(chunk[first..].iter().rev().copied());
+                entries.extend(chunk[first..].iter().rev().filter(|e| e.counted()).copied());
                 if first > 0 || seq == 0 {
                     break 'read;
                 }
@@ -894,14 +1013,17 @@ impl Db {
     pub async fn milestone(&self, user: &User, requested: Option<i64>) -> Result<Option<(i64, i64, Option<Entry>)>> {
         let mut tx = self.0.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
-        let total: Option<i32> = sqlx::query_scalar("SELECT listens FROM users WHERE id = $1 AND lb_name = $2")
+        let counts: Option<(i32, i32)> = sqlx::query_as("SELECT listens, skipped + duplicates FROM users WHERE id = $1 AND lb_name = $2")
             .bind(user.id).bind(&user.lb_name).fetch_optional(&mut *tx).await?;
-        let Some(total) = total.map(i64::from) else {
+        let Some((total, uncounted)) = counts.map(|(t, u)| (i64::from(t), u)) else {
             tx.commit().await?;
             return Ok(None);
         };
         let n = requested.unwrap_or_else(|| crate::stats::last_milestone(total));
-        let entry = if (1..=total).contains(&n) {
+        let entry = if !(1..=total).contains(&n) {
+            None
+        } else if uncounted == 0 {
+            // Every row counts, so the nth listen is the nth row: only its block is decoded.
             let i = (n - 1) as usize;
             let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
                 .bind(user.id).bind((i / CHUNK) as i32).fetch_optional(&mut *tx).await?;
@@ -910,7 +1032,20 @@ impl Db {
                 None => None,
             }
         } else {
-            None
+            use futures_util::TryStreamExt as _;
+            let mut blocks = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM history WHERE user_id = $1 ORDER BY seq")
+                .bind(user.id).fetch(&mut *tx);
+            let mut left = n;
+            let mut found = None;
+            while let Some(data) = blocks.try_next().await? {
+                let counted: Vec<Entry> = history::decode(&data)?.into_iter().filter(Entry::counted).collect();
+                if left <= counted.len() as i64 {
+                    found = Some(counted[(left - 1) as usize]);
+                    break;
+                }
+                left -= counted.len() as i64;
+            }
+            found
         };
         tx.commit().await?;
         Ok(Some((total, n, entry)))
@@ -1109,7 +1244,7 @@ async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
     sqlx::query("DELETE FROM user_artist_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artists WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
-    sqlx::query("UPDATE users SET listens = 0, last_ts = 0, obscurity = NULL, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE users SET listens = 0, skipped = 0, duplicates = 0, last_ts = 0, obscurity = NULL, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -1117,6 +1252,11 @@ async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
 mod tests {
     use super::*;
     use crate::lb::{Listen, TrackMetadata};
+
+    /// Rows a minute apart: plays of one track any closer are repeats of one play (see `history::mark_repeats`).
+    fn spaced(entries: Vec<Entry>) -> Vec<Entry> {
+        entries.into_iter().enumerate().map(|(i, e)| Entry { ts: e.ts + 60 * i as i64, ..e }).collect()
+    }
 
     fn listen(ts: i64, artist: &str, track: &str, album: Option<&str>) -> Listen {
         Listen {
@@ -1143,7 +1283,7 @@ mod tests {
             track_metadata: TrackMetadata { artist_name: "Exact Metadata Artist".into(),
                 track_name: "Mapped recording".into(), recording_mbid: Some(recording.into()),
                 artist_mbid: Some(artist.into()), length_ms: Some(600_000), ..Default::default() } }]).await?[0];
-        let legacy = Entry { ts: 101, artist: 0, recording: 0, ..entry };
+        let legacy = Entry { ts: 1000, artist: 0, recording: 0, ..entry };
         db.store(id, vec![entry, legacy], true).await?;
         // intern tolerates a failed base mapping write before creating the exact identity rows.
         sqlx::query("UPDATE tracks SET mbid = NULL, length_ms = NULL WHERE id = $1").bind(entry.track).execute(&db.0).await?;
@@ -1168,14 +1308,14 @@ mod tests {
         let id = db.upsert_user(351, "history-window", "token").await?;
         let first = db.intern(&[listen(100, "History Window", "Track", None)]).await?[0];
         let length = CHUNK * 6 + 1;
-        let entries: Vec<_> = (0..length).map(|i| Entry { ts: first.ts + i as i64, ..first }).collect();
+        let entries: Vec<_> = (0..length).map(|i| Entry { ts: first.ts + 60 * i as i64, ..first }).collect();
         db.store(id, entries.clone(), true).await?;
         let user = db.user(id).await?;
         db.add_members(352, &[(351, "History Window".into())]).await?;
         let start = CHUNK + 10;
         let cut = entries[start].ts;
         assert_eq!(db.history_since(&user, Some(352), cut).await?, Some((entries[start..].to_vec(), length as i32)));
-        assert_eq!(db.history_since(&user, None, first.ts + length as i64).await?, Some((Vec::new(), length as i32)));
+        assert_eq!(db.history_since(&user, None, entries[length - 1].ts + 1).await?, Some((Vec::new(), length as i32)));
         let boundary = (CHUNK + 1) as i64;
         assert_eq!(db.milestone(&user, Some(boundary)).await?, Some((length as i64, boundary, Some(entries[CHUNK]))));
         assert_eq!(db.milestone(&user, Some(0)).await?, Some((length as i64, 0, None)));
@@ -1437,7 +1577,7 @@ mod tests {
         let artists = [entries[0].artist, entries[1].artist];
         assert_eq!(db.member_artist_plays(402, &artists).await?.len(), 2);
         // Unmapped legacy listens remain separate when the name is ambiguous.
-        db.append_listens(id, vec![Entry { ts: 101, artist: 0, recording: 0, ..entries[0] }]).await?;
+        db.append_listens(id, vec![Entry { ts: 200, artist: 0, recording: 0, ..entries[0] }]).await?;
         let h = bot.load(&db.user(id).await?).await?.unwrap();
         assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Artist)).len(), 3);
         let base_artist = db.find(Kind::Artist, "Exact Namesakes", None).await?.unwrap().0;
@@ -1462,7 +1602,7 @@ mod tests {
         let exact = db.intern(&[first, second]).await?;
         let old = Entry { artist: 0, recording: 0, ..exact[0] };
         let entries = [vec![old; 30], vec![exact[0]; 20], vec![exact[1]; 40]].concat();
-        db.store(id, entries, true).await?;
+        db.store(id, spaced(entries), true).await?;
         let named = db.find(Kind::Artist, &branded, None).await?.unwrap().0;
         assert_eq!(db.server_artist_counts(405).await?.first(), Some(&(named, 50)));
         let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
@@ -1487,7 +1627,7 @@ mod tests {
         let mut other = listen(100, "Ranked Other", "Other", None);
         other.track_metadata.artist_mbid = Some("2758e04b-16f9-491e-b653-2ac5aa1ceb8c".into());
         let entries = db.intern(&[artist, other, listen(100, &alias, "Another Song", None)]).await?;
-        db.store(id, [vec![entries[0]; 30], vec![entries[1]; 40], vec![entries[2]; 20]].concat(), true).await?;
+        db.store(id, spaced([vec![entries[0]; 30], vec![entries[1]; 40], vec![entries[2]; 20]].concat()), true).await?;
         let candidates = db.server_artist_counts(406).await?;
         assert_eq!(candidates[0], (entries[1].artist, 40));
         let response: &'static str = format!(r#"[{{"index":0,"artist_credit_name":"{alias}","artist_mbids":["{mbid}"],"recording_mbid":"d08a3fd4-93c4-49fc-b3ac-827c543124c0"}}]"#).leak();
@@ -1652,8 +1792,65 @@ mod tests {
         // Appending the trailing listen again (same second and msid) must deduplicate across chunks.
         let overlap = db.intern(&[batch.last().unwrap().clone()]).await?;
         assert_eq!(db.append_listens(u, overlap).await?, 0);
-        assert_eq!(db.user(u).await?.listens, CHUNK as i32 + 2);
+        // All rows are kept; one track repeated within a second counts once.
+        assert_eq!(db.user(u).await?.stored_rows(), CHUNK as i64 + 2);
+        assert_eq!(db.user(u).await?.listens, 1);
         db.delete_user(u).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_and_repeats_are_stored_but_never_counted() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(407, "uncounted-rows", "token").await?;
+        let played = |ts: i64, track: &str, played_ms: Option<i32>| {
+            let mut l = listen(ts, "Uncounted Artist", track, Some("Album"));
+            l.track_metadata.length_ms = Some(200_000);
+            l.track_metadata.played_ms = played_ms;
+            l
+        };
+        // A full play, its copy from a second scrobbler, a 10 s skip, then a real replay.
+        let rows = db.intern(&[played(1000, "Song", None), played(1010, "Song", None), played(1300, "Other", Some(10_000)),
+            played(1400, "Song", Some(190_000))]).await?;
+        assert_eq!(rows[2].uncounted, Some(crate::history::Uncounted::Skip));
+        db.store(id, rows.clone(), true).await?;
+        let user = db.user(id).await?;
+        assert_eq!((user.listens, user.skipped, user.duplicates, user.stored_rows()), (2, 1, 1, 4));
+        assert_eq!(db.plays(Kind::Track, rows[0].track, id, false).await?, 2);
+        assert_eq!(db.plays(Kind::Track, rows[2].track, id, false).await?, 0);
+        assert_eq!(db.plays(Kind::Album, rows[0].album, id, false).await?, 2);
+        let artist = db.find(Kind::Artist, "Uncounted Artist", None).await?.unwrap().0;
+        assert_eq!(db.plays(Kind::Artist, artist, id, false).await?, 2);
+        let history = db.history(&user, None).await?.unwrap();
+        assert_eq!(history.iter().map(|e| e.ts).collect::<Vec<_>>(), [1000, 1400]);
+        assert_eq!(db.milestone(&user, Some(2)).await?.map(|m| m.2.map(|e| e.ts)), Some(Some(1400)));
+        assert!(user.uncounted_note().contains("1 skips") && user.uncounted_note().contains("1 repeated"));
+        // A re-sent copy right after the stored tail is a repeat too.
+        assert_eq!(db.append_listens(id, db.intern(&[played(1420, "Song", None)]).await?).await?, 0);
+        assert_eq!(db.user(id).await?.duplicates, 2);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn album_hints_are_kept_and_one_lookup_claims_them() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let artist = format!("Hinted Artist {}", std::process::id());
+        let mut tagged = listen(100, &artist, "Song", Some("Hinted Album"));
+        tagged.track_metadata.release_mbid = Some("d0b24c41-8562-47fb-bfe7-5f03397c41c7".into());
+        let mut spotify = listen(200, &artist, "Song", Some("Hinted Album"));
+        spotify.track_metadata.spotify_album = Some("7dUxfVqKIjBK0vqR1GxAjr".into());
+        let rows = db.intern(&[tagged, spotify]).await?;
+        assert_eq!(rows[0].album, rows[1].album);
+        let album = rows[0].album;
+        let hints = db.claim_album_release(album).await?.expect("hints to look up");
+        assert_eq!((hints.release_hint.as_deref(), hints.spotify_album.as_deref(), hints.group_mbid), (Some("d0b24c41-8562-47fb-bfe7-5f03397c41c7"), Some("7dUxfVqKIjBK0vqR1GxAjr"), None));
+        assert!(db.claim_album_release(album).await?.is_none(), "a second card doesn't start another lookup");
+        db.set_album_release(album, "16687dd5-e875-4db5-9423-30fd80363c7e").await?;
+        assert_eq!(db.album_release(album).await?.as_deref(), Some("16687dd5-e875-4db5-9423-30fd80363c7e"));
+        assert_eq!(db.album_releases(&[album]).await?[&album], "16687dd5-e875-4db5-9423-30fd80363c7e");
         Ok(())
     }
 }

@@ -23,26 +23,49 @@ pub(crate) struct RawMetadata {
 impl From<RawMetadata> for TrackMetadata {
     fn from(r: RawMetadata) -> Self {
         let named = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| clamp(s.to_owned()));
-        // Priority: the first credit in LB's mapping, then the client's artist list, then the raw credit before "feat.".
-        let artist = named(&r.mbid_mapping["artists"][0]["artist_credit_name"])
-            .or_else(|| named(&r.additional_info["artist_names"][0]))
-            .unwrap_or_else(|| r.artist_name.clone());
-        let mapped_track = named(&r.mbid_mapping["recording_name"]);
-        let artist_mbid = named(&r.mbid_mapping["artists"][0]["artist_credit_name"]).and_then(|_| uuid(&r.mbid_mapping["artists"][0]["artist_mbid"]));
-        let recording_mbid = uuid(&r.mbid_mapping["recording_mbid"]);
-        let track = mapped_track.unwrap_or(r.track_name);
-        // Players send `duration_ms`, or `duration` in seconds.
         let info = &r.additional_info;
-        let ms = info["duration_ms"].as_f64().or_else(|| info["duration"].as_f64().map(|s| s * 1000.0));
+        let mapped_artist = named(&r.mbid_mapping["artists"][0]["artist_credit_name"]);
+        let client_artist = named(&info["artist_names"][0]);
+        // Priority: the first credit in LB's mapping, then the client's artist list, then the raw credit before "feat.".
+        // An id comes with the name it belongs to: the mapping's with the mapping's credit, the player's with its list.
+        let artist_mbid = match (&mapped_artist, &client_artist) {
+            (Some(_), _) => uuid(&r.mbid_mapping["artists"][0]["artist_mbid"]),
+            (None, Some(_)) => uuid(&info["artist_mbids"][0]),
+            (None, None) => None,
+        };
+        let artist = mapped_artist.or(client_artist).unwrap_or_else(|| r.artist_name.clone());
+        let mapped_track = named(&r.mbid_mapping["recording_name"]);
+        let recording_mbid = uuid(&r.mbid_mapping["recording_mbid"]).or_else(|| uuid(&info["recording_mbid"]));
+        let track = mapped_track.unwrap_or(r.track_name);
+        // Players send `duration_ms`, or `duration` in seconds; the same for the time played.
+        let ms = |ms: &str, secs: &str| {
+            info[ms].as_f64().or_else(|| info[secs].as_f64().map(|s| s * 1000.0))
+                .filter(|ms| (0.0..=86_400_000.0).contains(ms)).map(|ms| ms as i32)
+        };
+        let archive = info["submission_client"].as_str().is_some_and(|c| c == SPOTIFY_HISTORY_IMPORTER);
         Self {
             artist_name: artist_key(&artist),
             track_name: title_key(&track),
             release_name: r.release_name.map(|a| album_key(&a)),
             artist_mbid,
             recording_mbid,
-            length_ms: ms.filter(|ms| (1000.0..=86_400_000.0).contains(ms)).map(|ms| ms as i32),
+            release_group_mbid: uuid(&info["release_group_mbid"]),
+            release_mbid: uuid(&info["release_mbid"]),
+            spotify_album: info["spotify_album_id"].as_str().and_then(spotify_album),
+            length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
+            played_ms: ms("ms_played", "duration_played"),
+            listened_at_is_end: archive && info["ms_played"].is_number(),
         }
     }
+}
+
+/// LB's importer for Spotify's extended streaming history. It sends `ms_played` and the time the track stopped.
+const SPOTIFY_HISTORY_IMPORTER: &str = "ListenBrainz Archive Importer";
+
+/// The id in a Spotify album link, `https://open.spotify.com/album/<22 letters and digits>`.
+fn spotify_album(url: &str) -> Option<String> {
+    let id = url.strip_prefix("https://open.spotify.com/album/")?.split(['?', '/']).next()?;
+    (id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
 }
 
 /// A MusicBrainz id in canonical form, lowercase. Anything else is `None`: one bad id would make Postgres refuse
@@ -77,7 +100,13 @@ pub fn title_key(title: &str) -> String {
 
 /// Strips edition suffixes from an album title: "Album (Deluxe Edition)" → "Album".
 pub fn album_key(album: &str) -> String {
-    strip_tags(album, &[], &["remaster", "deluxe", "edition", "expanded", "anniversary", "bonus track"])
+    let name = strip_tags(album, &[], &["remaster", "deluxe", "edition", "expanded", "anniversary", "bonus track"]);
+    // Apple and Spotify add " - Single" / " - EP" to the title; other players send the bare one.
+    let lower = name.to_ascii_lowercase();
+    match [" - single", " - ep"].iter().find(|s| lower.ends_with(*s)) {
+        Some(s) if name.len() > s.len() => name[..name.len() - s.len()].trim_end().to_owned(),
+        _ => name,
+    }
 }
 
 /// Removes `(...)`/`[...]` groups and a trailing ` - ...` suffix when the inside starts with `prefixes` or contains `words`.
@@ -220,5 +249,39 @@ mod tests {
         assert_eq!(super::main_artist("Rosalía, The Weeknd"), "Rosalía");
         assert_eq!(super::main_artist("Charli XCX x Lorde"), "Charli XCX");
         assert_eq!(super::main_artist("Twenty One Pilots"), "Twenty One Pilots");
+    }
+
+    #[test]
+    fn players_ids_play_time_and_spotify_history() {
+        let meta = |v: serde_json::Value| serde_json::from_value::<TrackMetadata>(v).unwrap();
+        // Navidrome: unmapped, but the files are tagged.
+        let (rec, artist, group) =
+            ("5339459c-d3b2-44c8-bf30-11feb9d2db87", "381086ea-f511-4aba-bdf9-71c753dc5077", "ceccd668-a928-4041-a3c3-99a5ce880de9");
+        let m = meta(serde_json::json!({"artist_name": "Kendrick Lamar", "track_name": "HiiiPoWeR", "release_name": "Section.80",
+            "additional_info": {"artist_mbids": [artist], "artist_names": ["Kendrick Lamar"], "duration_ms": 279_860,
+                "recording_mbid": rec, "release_group_mbid": group, "submission_client": "navidrome"}}));
+        assert_eq!((m.recording_mbid.as_deref(), m.artist_mbid.as_deref(), m.release_group_mbid.as_deref()), (Some(rec), Some(artist), Some(group)));
+        assert!(!m.skipped() && m.start_offset() == 0, "no play time: it counts");
+        // A player's artist id doesn't go with the mapping's (possibly different) credit.
+        let m = meta(serde_json::json!({"artist_name": "X", "track_name": "Y",
+            "mbid_mapping": {"artists": [{"artist_credit_name": "Mapped"}]}, "additional_info": {"artist_mbids": [artist], "artist_names": ["X"]}}));
+        assert_eq!(m.artist_mbid, None);
+        // Spotify's history: `listened_at` is the end; a 20 s play is a skip, as is less than half a 3 min track.
+        let spotify = |played: i64| meta(serde_json::json!({"artist_name": "A", "track_name": "T",
+            "additional_info": {"submission_client": "ListenBrainz Archive Importer", "ms_played": played, "duration_ms": 180_000}}));
+        assert!(spotify(20_000).skipped() && spotify(80_000).skipped() && !spotify(95_000).skipped());
+        assert_eq!(spotify(95_000).start_offset(), 95);
+        // multi-scrobbler: seconds, and a long track needs 4 minutes.
+        let live = |played: i64, duration: i64| meta(serde_json::json!({"artist_name": "A", "track_name": "T",
+            "additional_info": {"submission_client": "multi-scrobbler", "duration": duration, "duration_played": played}}));
+        assert!(!live(215, 221).skipped() && live(239, 1200).skipped() && !live(240, 1200).skipped());
+        assert_eq!(live(215, 221).start_offset(), 0);
+        let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T", "additional_info": {
+            "spotify_album_id": "https://open.spotify.com/album/7dUxfVqKIjBK0vqR1GxAjr", "release_mbid": "D0B24C41-8562-47fb-bfe7-5f03397c41c7"}}));
+        assert_eq!((m.spotify_album.as_deref(), m.release_mbid.as_deref()), (Some("7dUxfVqKIjBK0vqR1GxAjr"), Some("d0b24c41-8562-47fb-bfe7-5f03397c41c7")));
+        assert_eq!(super::spotify_album("https://open.spotify.com/album/x'; DROP"), None);
+        assert_eq!(super::album_key("INDUSTRY BABY - Single"), "INDUSTRY BABY");
+        assert_eq!(super::album_key("Lights Up - EP"), "Lights Up");
+        assert_eq!(super::album_key("Single - EP"), "Single");
     }
 }
