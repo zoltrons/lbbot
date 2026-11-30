@@ -775,7 +775,16 @@ impl Db {
         if entries.is_empty() {
             return Ok(0);
         }
-        history::mark_repeats(&pending, &mut entries);
+        // Repeats look back an hour, which can reach past a last chunk that has only just started.
+        let earlier = match pending.first() {
+            Some(first) if seq > 0 && entries[0].ts - first.ts < 3600 => {
+                let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
+                    .bind(user_id).bind(seq - 1).fetch_one(&mut **tx).await?;
+                history::decode(&data)?
+            }
+            _ => Vec::new(),
+        };
+        history::mark_repeats(&[earlier, pending.clone()].concat(), &mut entries);
         pending.extend_from_slice(&entries);
         let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
         for (batch, chunks) in chunks.chunks(32).enumerate() {
@@ -1871,6 +1880,26 @@ mod tests {
         db.set_album_release(album, "16687dd5-e875-4db5-9423-30fd80363c7e").await?;
         assert_eq!(db.album_release(album).await?.as_deref(), Some("16687dd5-e875-4db5-9423-30fd80363c7e"));
         assert_eq!(db.album_releases(&[album]).await?[&album], "16687dd5-e875-4db5-9423-30fd80363c7e");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repeat_right_after_a_chunk_boundary_is_found() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(410, "chunk-boundary-repeat", "token").await?;
+        let artist = format!("Boundary Artist {}", std::process::id());
+        let rows = db.intern(&[listen(0, &artist, "Filler", None), listen(0, &artist, "Last", None)]).await?;
+        // "Last" ends a full first chunk; the second chunk holds one other play.
+        let mut first: Vec<Entry> = (0..CHUNK as i64 - 1).map(|i| Entry { ts: 60 * i, track: rows[0].track + 1_000_000 + i as i32, ..rows[0] }).collect();
+        let end = 60 * CHUNK as i64;
+        first.push(Entry { ts: end, ..rows[1] });
+        first.push(Entry { ts: end + 5, track: rows[0].track, ..rows[0] });
+        db.store(id, first, true).await?;
+        // A second scrobbler's copy of "Last" arrives in a later update.
+        assert_eq!(db.append_listens(id, vec![Entry { ts: end + 10, ..rows[1] }]).await?, 0);
+        assert_eq!(db.user(id).await?.duplicates, 1);
+        db.delete_user(id).await?;
         Ok(())
     }
 }

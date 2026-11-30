@@ -42,7 +42,7 @@ impl From<RawMetadata> for TrackMetadata {
         let mapped_name = named(&r.mbid_mapping["recording_name"]);
         let other_version = mapped_name.as_ref().is_some_and(|mapped| {
             let (mapped, raw) = (title_key(mapped).to_lowercase(), raw_title.to_lowercase());
-            mapped != raw && mapped.starts_with(&raw)
+            !raw.is_empty() && mapped != raw && mapped.starts_with(&raw)
         });
         let mapped_track = mapped_name.filter(|_| !other_version);
         let mapped_recording = if other_version { None } else { uuid(&r.mbid_mapping["recording_mbid"]) };
@@ -332,5 +332,7 @@ mod tests {
         assert_eq!(meta("Song (Live)", "Song (Live) [Remastered]").track_name, "Song (Live)");
         // A player's tag the mapping leaves out isn't kept: "[Explicit]" would split the song.
         assert_eq!(meta("Song [Explicit]", "Song").track_name, "Song");
+        // A blank title from the player takes the mapping's.
+        assert_eq!(meta("  ", "Real Title").track_name, "Real Title");
     }
 }

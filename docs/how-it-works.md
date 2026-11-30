@@ -31,7 +31,7 @@ LB keeps every row it was sent, and the bot stores all of them, but it counts th
 
 On one account with 41,222 rows, imported from Spotify's history and Last.fm and scrobbled live since, 33,711 counted: 3,255 rows were skips and 4,256 repeated a play.
 
-Every count uses only the counted rows: WhoKnows, charts, history commands, milestones and totals. `,update` and the import message say how many rows were left out and why. Histories stored before these rules are rebuilt once in the background from LB's public listens (`ingest::rebuild_loop`), one account at a time, without asking anyone to log in again. Commands use the old history until the new one is written.
+Every count uses only the counted rows: WhoKnows, charts, history commands, milestones and totals. `,update` and the import message say how many rows were left out and why. Histories stored before these rules are rebuilt once in the background from LB's public listens (`ingest::rebuild_loop`), one account at a time, without asking anyone to log in again. Commands use the old history until the new one is written. An account busy with a login or update is tried again 10 minutes later; one whose paging came back short keeps its old history until the next start.
 
 ## Matching names so counts line up
 
