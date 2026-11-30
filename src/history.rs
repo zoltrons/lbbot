@@ -24,7 +24,7 @@ pub struct Entry {
     /// Why ListenBrainz has this row but the bot doesn't count it; `None` for a counted listen.
     pub uncounted: Option<Uncounted>,
     /// Not stored, only known while a listen is written: seconds from the start of the play to `ts`
-    /// (see `TrackMetadata::start_offset`) and half the track's length, for `mark_repeats`.
+    /// (see `TrackMetadata::start_offset`) and half the track's length up to 4 minutes, for `mark_repeats`.
     pub started_before: u16,
     pub half_length: u16,
 }
@@ -64,25 +64,26 @@ impl Entry {
 }
 
 /// Marks `new` rows (in time order, after `stored`) that repeat a counted play: the same track starting again
-/// before half of it (at least 30 s) could have played. Two scrobblers sending one play, or Last.fm's import and
+/// before half of it (at least 30 s, at most 4 minutes) could have played. Two scrobblers sending one play, or Last.fm's import and
 /// Spotify's history both holding it, give such pairs; the first row counts.
 pub fn mark_repeats(stored: &[Entry], new: &mut [Entry]) {
     const MIN_WINDOW: i64 = 30;
-    // By track name; rows of two known, different recordings are namesakes, not one play.
+    // By track name. Rows of two known, different artists are namesakes, not one play. Different recordings of
+    // one artist's title are not: LB maps two scrobblers' copies of one play to different recordings of the song.
     let mut last: HashMap<i32, (i64, i64, i32)> = HashMap::new();
     let since = new.first().map_or(i64::MAX, |e| e.ts).saturating_sub(3600);
     for e in stored.iter().filter(|e| e.counted() && e.ts >= since) {
-        last.insert(e.track, (e.start(), MIN_WINDOW, e.recording));
+        last.insert(e.track, (e.start(), MIN_WINDOW, e.artist));
     }
     for e in new.iter_mut().filter(|e| e.counted()) {
         let (start, window) = (e.start(), i64::from(e.half_length).max(MIN_WINDOW));
-        let repeat = last.get(&e.track).is_some_and(|&(previous, previous_window, recording)| {
-            (start - previous).abs() < window.max(previous_window) && (recording == e.recording || recording == 0 || e.recording == 0)
+        let repeat = last.get(&e.track).is_some_and(|&(previous, previous_window, artist)| {
+            (start - previous).abs() < window.max(previous_window) && (artist == e.artist || artist == 0 || e.artist == 0)
         });
         if repeat {
             e.uncounted = Some(Uncounted::Duplicate);
         } else {
-            last.insert(e.track, (start, window, e.recording));
+            last.insert(e.track, (start, window, e.artist));
         }
     }
 }
@@ -257,9 +258,12 @@ mod tests {
         let mut later = vec![row(5010, 7, 0, 0), row(5011, 8, 0, 0)];
         mark_repeats(&stored, &mut later);
         assert_eq!(later.iter().map(|e| e.uncounted).collect::<Vec<_>>(), [Some(Uncounted::Duplicate), None]);
-        // Two known recordings with one title are namesakes; an unmapped row of either is the same play.
-        let mut namesakes = vec![Entry { recording: 1, ..row(10, 4, 0, 0) }, Entry { recording: 2, ..row(10, 4, 0, 0) }, row(11, 4, 0, 0)];
+        // Two known artists with one name are namesakes; an unmapped row of either is the same play, and so is
+        // one artist's title mapped to two recordings.
+        let mut namesakes = vec![Entry { artist: 1, ..row(10, 4, 0, 0) }, Entry { artist: 2, ..row(10, 4, 0, 0) }, row(11, 4, 0, 0),
+            Entry { artist: 1, recording: 8, ..row(500, 4, 0, 0) }, Entry { artist: 1, recording: 9, ..row(500, 4, 0, 0) }];
         mark_repeats(&[], &mut namesakes);
-        assert_eq!(namesakes.iter().map(|e| e.uncounted).collect::<Vec<_>>(), [None, None, Some(Uncounted::Duplicate)]);
+        assert_eq!(namesakes.iter().map(|e| e.uncounted).collect::<Vec<_>>(),
+            [None, None, Some(Uncounted::Duplicate), None, Some(Uncounted::Duplicate)]);
     }
 }

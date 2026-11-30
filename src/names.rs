@@ -34,8 +34,18 @@ impl From<RawMetadata> for TrackMetadata {
             (None, None) => None,
         };
         let artist = mapped_artist.or(client_artist).unwrap_or_else(|| r.artist_name.clone());
-        let mapped_track = named(&r.mbid_mapping["recording_name"]);
-        let recording_mbid = uuid(&r.mbid_mapping["recording_mbid"]).or_else(|| uuid(&info["recording_mbid"]));
+        let raw_title = title_key(&r.track_name);
+        // LB's mapping sometimes picks another version of the song: "Somebody That I Used to Know" becomes its Tiësto
+        // remix, "Intro" becomes "Intro II". When its title only adds to the player's, the player's title and
+        // recording count, not that version's.
+        let mapped_name = named(&r.mbid_mapping["recording_name"]);
+        let other_version = mapped_name.as_ref().is_some_and(|mapped| {
+            let (mapped, raw) = (title_key(mapped).to_lowercase(), raw_title.to_lowercase());
+            mapped != raw && mapped.starts_with(&raw)
+        });
+        let mapped_track = mapped_name.filter(|_| !other_version);
+        let mapped_recording = if other_version { None } else { uuid(&r.mbid_mapping["recording_mbid"]) };
+        let recording_mbid = mapped_recording.or_else(|| uuid(&info["recording_mbid"]));
         let track = mapped_track.unwrap_or(r.track_name);
         // Players send `duration_ms`, or `duration` in seconds; the same for the time played.
         let ms = |ms: &str, secs: &str| {
@@ -283,5 +293,21 @@ mod tests {
         assert_eq!(super::album_key("INDUSTRY BABY - Single"), "INDUSTRY BABY");
         assert_eq!(super::album_key("Lights Up - EP"), "Lights Up");
         assert_eq!(super::album_key("Single - EP"), "Single");
+    }
+
+    #[test]
+    fn a_mapping_to_another_version_keeps_the_players_title() {
+        let meta = |raw: &str, mapped: &str| serde_json::from_value::<TrackMetadata>(serde_json::json!({"artist_name": "A", "track_name": raw,
+            "mbid_mapping": {"recording_name": mapped, "recording_mbid": "e97f805a-ab48-4c52-855e-07049142113d"}})).unwrap();
+        let m = meta("Somebody That I Used To Know", "Somebody That I Used to Know (Tiësto remix)");
+        assert_eq!((m.track_name.as_str(), m.recording_mbid), ("Somebody That I Used To Know", None));
+        assert_eq!(meta("Intro", "Intro II").track_name, "Intro");
+        // The same title in MusicBrainz's spelling, or a remaster tag, still takes the mapping.
+        let m = meta("dont fear the reaper", "Don't Fear the Reaper");
+        assert_eq!((m.track_name.as_str(), m.recording_mbid.is_some()), ("Don't Fear the Reaper", true));
+        assert_eq!(meta("Tell Him - 2022 Remaster", "Tell Him").track_name, "Tell Him");
+        assert_eq!(meta("Song (Live)", "Song (Live) [Remastered]").track_name, "Song (Live)");
+        // A player's tag the mapping leaves out isn't kept: "[Explicit]" would split the song.
+        assert_eq!(meta("Song [Explicit]", "Song").track_name, "Song");
     }
 }

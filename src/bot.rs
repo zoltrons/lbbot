@@ -1,6 +1,6 @@
 //! Discord side: prefix and slash commands are parsed into the same `Cmd` and run by `run`.
 
-use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}, time::Instant};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -879,7 +879,7 @@ impl Bot {
                     SyncStatus::Current => "Every listen on ListenBrainz is stored.".to_owned(),
                     SyncStatus::MissingRows => "ListenBrainz has more listens than are stored: a backdated import or an incomplete sync. Run `/login` again to download it fresh.".to_owned(),
                     SyncStatus::DeletedRows(n) => format!(
-                        "ListenBrainz now has {n} fewer listens than are stored, likely deleted there; the stored history still has them. Run `/login` again to drop them."
+                        "ListenBrainz's listen counter shows {n} fewer than the listens it returns. Its counter often runs a little behind; listens you deleted there also stay here until you run `/login` again."
                     ),
                     SyncStatus::NeedsExport => "A single second filled a ListenBrainz page. Run `/login` to import the missing history.".to_owned(),
                     SyncStatus::Unverified => "The total could not be verified. Run the update again to check.".to_owned(),
@@ -1187,6 +1187,8 @@ const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[tokio::test]

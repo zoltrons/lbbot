@@ -34,7 +34,8 @@ pub enum SyncStatus {
     Current,
     /// ListenBrainz reports more rows than are stored: a backdated import, or listens behind the cursor.
     MissingRows,
-    /// ListenBrainz reports this many fewer rows: deletions there, which the stored history still has.
+    /// ListenBrainz's counter reports this many fewer rows. On every account checked it ran a little behind the
+    /// listens LB returns (0.05–0.25%); deletions there, which the stored history keeps, also lower it.
     DeletedRows(i64),
     NeedsExport,
     Unverified,

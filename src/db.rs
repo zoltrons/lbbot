@@ -374,7 +374,8 @@ impl Db {
                     ts: l.listened_at as i64,
                     uncounted: m.skipped().then_some(history::Uncounted::Skip),
                     started_before: m.start_offset().clamp(0, u16::MAX.into()) as u16,
-                    half_length: m.length_ms.map_or(0, |ms| (ms / 2000).clamp(0, u16::MAX.into()) as u16),
+                    // Last.fm counts a play after half the track or 4 minutes, so a replay can start that soon.
+                    half_length: m.length_ms.map_or(0, |ms| (ms / 2000).clamp(0, 240) as u16),
                     track,
                     album: m.release_name.as_ref().and_then(|n| albums.get(&(a, n.clone()))).copied().unwrap_or(0),
                     recording: identity(&track_ids, track, &m.recording_mbid),
@@ -1826,8 +1827,17 @@ mod tests {
         assert_eq!(history.iter().map(|e| e.ts).collect::<Vec<_>>(), [1000, 1400]);
         assert_eq!(db.milestone(&user, Some(2)).await?.map(|m| m.2.map(|e| e.ts)), Some(Some(1400)));
         assert!(user.uncounted_note().contains("1 skips") && user.uncounted_note().contains("1 repeated"));
+        // A 10 minute track restarted after 4½ minutes is a second play: Last.fm counts one after 4 minutes.
+        let mut long = played(5000, "Long", None);
+        long.track_metadata.length_ms = Some(600_000);
+        let mut again = long.clone();
+        again.listened_at = 5270.0;
+        let long_rows = db.intern(&[long, again]).await?;
+        assert_eq!(long_rows[0].half_length, 240);
+        db.append_listens(id, long_rows).await?;
+        assert_eq!(db.user(id).await?.listens, 4);
         // A re-sent copy right after the stored tail is a repeat too.
-        assert_eq!(db.append_listens(id, db.intern(&[played(1420, "Song", None)]).await?).await?, 0);
+        assert_eq!(db.append_listens(id, db.intern(&[played(5280, "Long", None)]).await?).await?, 0);
         assert_eq!(db.user(id).await?.duplicates, 2);
         db.delete_user(id).await?;
         Ok(())

@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use resvg::tiny_skia::{Color, Pixmap, PixmapMut, Transform};
 use futures_util::{StreamExt as _, stream};
 use serde_json::Value;
-use tokio::sync::OnceCell;
 use twilight_model::{
     application::{
         command::{Command, CommandType},
@@ -40,7 +39,7 @@ use crate::{
     draw::{FALLBACK, SANS, xml},
     hist::{capitalized, kind_word, mention, now, with_note},
     history::Entry,
-    lb::{cover_url, thumb},
+    lb::cover_url,
     names::album_key,
     stats::{self, DAY},
 };
@@ -1066,6 +1065,9 @@ fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::OnceCell;
+
+    use crate::lb::thumb;
 
     async fn download_tiles<const N: usize>(
         lb: &crate::lb::Lb, cache: &CoverCache,
