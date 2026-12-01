@@ -415,6 +415,9 @@ pub(crate) mod tests {
         let lovely = super::find_album_release(&lb, &hints(None, Some("2sBB17RXTamvj7Ncps15AK"))).await?;
         println!("lovely → {lovely:?}");
         assert!(lovely.is_some());
+        // Flower in a Hurricane: too new for LB's metadata, found on MusicBrainz from the Spotify album alone.
+        let flower = super::find_album_release(&lb, &hints(None, Some("1V8Qu6CwkBfYucnCWxynq8"))).await?;
+        assert_eq!(flower.as_deref(), Some("1a37fb3d-abe6-4ebd-ac5f-0131cd6ed430"));
         Ok(())
     }
 

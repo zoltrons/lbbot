@@ -58,6 +58,8 @@ const SCAN: usize = 200;
 /// MusicBrainz takes 1 request/s and the bot's queue turns away anything more than 2 s ahead, so a chart fetches at most
 /// this many artist photos it hasn't cached; the rest show the artist's most played album until a later chart caches them.
 const NEW_PHOTOS: usize = 3;
+/// Albums with no cover from LB whose digital release a chart starts looking up on MusicBrainz (one request a second).
+const NEW_RELEASES: usize = 3;
 const COVER_BUDGET: Duration = Duration::from_secs(20);
 const METADATA_REQUEST_LIMIT: Duration = Duration::from_secs(4);
 /// Four charts per user in 40 seconds. Metadata shares the ListenBrainz request queue.
@@ -552,7 +554,7 @@ impl Bot {
         let deadline = fetch_started + COVER_BUDGET;
         // Per album: the digital release cards already chose (see `Bot::album_release`; a chart doesn't wait for
         // MusicBrainz), and the release group the player named, which decides whose covers belong to the album.
-        let stored = if c.kind == Kind::Album {
+        let stored = if c.kind != Kind::Artist {
             let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).collect();
             self.db().album_covers(&albums).await.inspect_err(|e| tracing::warn!(error = ?e, "album covers read failed")).unwrap_or_default()
         } else {
@@ -577,6 +579,7 @@ impl Bot {
         let lb = &self.ingest.lb;
         let mut tiles = Vec::new();
         let mut photo_fetches = NEW_PHOTOS;
+        let mut release_lookups = Vec::new();
         let px = cell(needed as u32);
         let skip_missing = c.skip || c.rainbow;
         let mut unavailable = false;
@@ -590,14 +593,21 @@ impl Bot {
                 let (digital, album_group) = stored.get(&best[&k].1).map_or((None, None), |(r, g)| (r.as_deref(), g.as_deref()));
                 let (group_id, [a, b, c3, d]) = chart_covers(c.kind, album, album_group, mapping, release, groups);
                 let digital_cover = digital.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
-                let covers = [digital_cover, a, b, c3, d];
+                // An album shows its digital release first; a track its own release's cover, then its album's.
+                let covers = if c.kind == Kind::Album { [digital_cover, a, b, c3, d] } else { [a, b, c3, d, digital_cover] };
                 if c.filtered() && !keep(c, group_id.and_then(|id| groups.get(id)), *incomplete) {
                     continue;
+                }
+                // LB's metadata trails MusicBrainz by weeks: a new release has no cover there yet, but MusicBrainz finds
+                // its digital release from the player's Spotify link. The next chart shows what this one starts.
+                if covers.iter().all(Option::is_none) && best[&k].1 != 0 && release_lookups.len() < NEW_RELEASES {
+                    release_lookups.push(best[&k].1);
                 }
                 let lines = match c.kind {
                     Kind::Artist => vec![artist_names.get(&k).cloned().unwrap_or_default()],
                     Kind::Album => album_names.get(&k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
-                    Kind::Track => track_names.get(&k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
+                    // A track's key can be a merged identity; the names were read for its most played recording.
+                    Kind::Track => track_names.get(&best[&k].0).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                 };
                 // A known recording must not send its artist back through a name search.
                 let known_recording = facts.get(&best[&k].0).and_then(|f| f.mbid.as_ref());
@@ -641,6 +651,9 @@ impl Bot {
             }
         }
         unavailable |= covers_unavailable;
+        for album in release_lookups {
+            self.album_release(album).await;
+        }
         if tiles.is_empty() {
             let text = if unavailable {
                 "Chart data is temporarily unavailable. Try again shortly.".to_owned()
