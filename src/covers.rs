@@ -216,6 +216,9 @@ impl CoverCache {
             CoverResult::Image(source) => Some(source.stored_bytes()),
             _ => None,
         }).sum::<usize>();
+        if bytes <= COVER_CACHE_BYTES && cache.len() <= COVER_ENTRIES {
+            return;
+        }
         let source = |cell: &Cover| match &cell.result.get()?.1 {
             CoverResult::Image(source) => Some(source.clone()),
             _ => None,

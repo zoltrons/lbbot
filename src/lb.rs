@@ -1003,8 +1003,6 @@ pub fn tags(v: &Value) -> Option<String> {
     (!names.is_empty()).then(|| names.join(" - "))
 }
 
-/// A smaller copy of a cover or photo URL made in this file: the Cover Art Archive has 250 and 500px thumbnails,
-/// Apple any size. Other URLs (Tidal's 750px photos) stay as they are.
 async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), ImageFetchError> {
     let parsed = Url::parse(url).map_err(|e| ImageFetchError::Invalid(e.into()))?;
     if !cfg!(test) && !is_public_url(&parsed) {
@@ -1033,6 +1031,8 @@ async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Resu
     Ok((kind, bytes))
 }
 
+/// A smaller copy of a cover or photo URL made in this file: the Cover Art Archive has 250 and 500px thumbnails,
+/// Apple any size. Other URLs (Tidal's 750px photos) stay as they are.
 pub fn thumb(url: &str, px: u32) -> String {
     let size = if px <= 250 { 250 } else { 500 };
     // A known image skips coverartarchive.org's redirect, as ListenBrainz's own cover grids do.
