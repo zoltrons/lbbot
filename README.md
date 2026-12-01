@@ -89,6 +89,8 @@ export MCP_TOKEN=...                        # the value from the VPS's .env
 claude mcp add --transport http lbbot-prod http://127.0.0.1:8787/mcp --header "Authorization: Bearer $MCP_TOKEN"
 ```
 
+To connect by a LAN address instead, change `127.0.0.1:8787:8787` in docker-compose.yml to that address (e.g. `192.168.1.10:8787:8787`) and list it in `MCP_ALLOWED_HOSTS` (comma-separated); the server refuses any other `Host`. The token then crosses the network as plain HTTP, so only do this on a network you trust.
+
 The buffers are cleared on restart.
 
 [docs/how-it-works.md](docs/how-it-works.md) explains how history is fetched, how names are matched and how the data is stored.

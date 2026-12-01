@@ -20,6 +20,7 @@ services:
       # Development MCP server (logs, timings, Discord cards); off while MCP_TOKEN is empty.
       MCP_TOKEN: ${MCP_TOKEN:-}
       MCP_ADDR: 0.0.0.0:8787
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
     # Only the VPS itself can reach it; connect through an SSH tunnel (see README).
     ports:
       - "127.0.0.1:8787:8787"

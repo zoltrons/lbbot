@@ -29,12 +29,15 @@ pub struct Dev {
     bot: Arc<Bot>,
 }
 
-/// Serves `/mcp` on `listener` until the process ends.
-pub async fn serve(listener: tokio::net::TcpListener, bot: Arc<Bot>, token: String) -> Result<()> {
+/// Serves `/mcp` on `listener` until the process ends. `hosts` are `Host` values accepted besides loopback,
+/// for reaching the server by a LAN address or name (`MCP_ALLOWED_HOSTS`).
+pub async fn serve(listener: tokio::net::TcpListener, bot: Arc<Bot>, token: String, hosts: Vec<String>) -> Result<()> {
+    let mut config = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default();
+    config.allowed_hosts.extend(hosts);
     let service = StreamableHttpService::new(
         move || Ok(Dev { bot: bot.clone() }),
         LocalSessionManager::default().into(),
-        Default::default(),
+        config,
     );
     // Comparing hashes keeps the check constant-time.
     let expected = blake3::hash(format!("Bearer {token}").as_bytes());
@@ -293,7 +296,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}/mcp", listener.local_addr()?);
         let token = "t".repeat(MIN_TOKEN_LEN);
-        tokio::spawn(serve(listener, bot, token.clone()));
+        tokio::spawn(serve(listener, bot, token.clone(), vec!["mcp.test".into()]));
         let http = reqwest::Client::new();
         let post = |body: Value, auth: Option<&str>| {
             let mut req = http.post(&endpoint).header("accept", "application/json, text/event-stream").json(&body);
@@ -306,6 +309,10 @@ mod tests {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}});
         assert_eq!(post(init.clone(), None).await?.status(), 401);
         assert_eq!(post(init.clone(), Some("wrong")).await?.status(), 401);
+        let with_host = |host: &'static str| http.post(&endpoint).header("host", host).header("accept", "application/json, text/event-stream")
+            .bearer_auth(&token).json(&init).send();
+        assert_eq!(with_host("evil.test:80").await?.status(), 403, "a Host outside the list is refused");
+        assert!(with_host("mcp.test:8787").await?.status().is_success(), "a listed Host is accepted on any port");
         let resp = post(init, Some(&token)).await?;
         assert!(resp.status().is_success());
         let session = resp.headers().get("mcp-session-id").map(|v| v.to_str().unwrap().to_owned());

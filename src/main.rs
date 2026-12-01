@@ -108,10 +108,12 @@ async fn main() -> Result<()> {
         anyhow::ensure!(token.len() >= mcp::MIN_TOKEN_LEN, "MCP_TOKEN must be at least {} characters", mcp::MIN_TOKEN_LEN);
         let addr = env::var("MCP_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("MCP_ADDR {addr}"))?;
-        tracing::info!(%addr, "MCP server listening");
+        let hosts: Vec<String> = env::var("MCP_ALLOWED_HOSTS").unwrap_or_default()
+            .split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned).collect();
+        tracing::info!(%addr, ?hosts, "MCP server listening");
         let bot = bot.clone();
         tokio::spawn(async move {
-            if let Err(e) = mcp::serve(listener, bot, token).await {
+            if let Err(e) = mcp::serve(listener, bot, token, hosts).await {
                 tracing::error!(error = ?e, "MCP server failed");
             }
         });
