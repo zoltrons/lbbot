@@ -305,8 +305,16 @@ async fn timed(req: RequestBuilder) -> reqwest::Result<Response> {
     let span = tracing::info_span!("http", route, status = tracing::field::Empty);
     async {
         let resp = client.execute(req).await;
-        if let Ok(r) = &resp {
-            tracing::Span::current().record("status", r.status().as_u16());
+        // Warned inside the span so telemetry counts the failure against this request. The error's text
+        // holds the URL, so only its kind is logged; 404 and 410 are expected answers for covers.
+        match &resp {
+            Ok(r) => {
+                tracing::Span::current().record("status", r.status().as_u16());
+                if r.status().is_server_error() {
+                    tracing::warn!(status = r.status().as_u16(), "outside request failed");
+                }
+            }
+            Err(e) => tracing::warn!(timeout = e.is_timeout(), connect = e.is_connect(), "outside request failed"),
         }
         resp
     }.instrument(span).await
@@ -436,7 +444,7 @@ impl Lb {
                     if attempt + 1 == attempts {
                         return Err(e.into());
                     }
-                    tracing::warn!(error = %e, "listenbrainz request failed, retrying");
+                    tracing::warn!(timeout = e.is_timeout(), connect = e.is_connect(), "listenbrainz request failed, retrying");
                     tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
                     continue;
                 }

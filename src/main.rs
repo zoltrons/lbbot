@@ -277,6 +277,18 @@ async fn run_roster(
     }
 }
 
+/// Discord's name for an event; the gateway's own messages have none, so they get one here.
+fn gateway_event_label(kind: twilight_model::gateway::event::EventType) -> &'static str {
+    use twilight_model::gateway::event::EventType;
+    match kind {
+        EventType::GatewayHeartbeatAck => "GATEWAY_HEARTBEAT_ACK",
+        EventType::GatewayClose => "GATEWAY_CLOSE",
+        EventType::GatewayReconnect => "GATEWAY_RECONNECT",
+        EventType::GatewayInvalidateSession => "GATEWAY_INVALIDATE_SESSION",
+        other => other.name().unwrap_or("OTHER"),
+    }
+}
+
 async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
     let wanted = EventTypeFlags::READY
         | EventTypeFlags::GUILD_CREATE
@@ -304,7 +316,7 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
         let Some(item) = item else { break };
         let received = std::time::Instant::now();
         if let Ok(event) = &item {
-            telemetry::gateway_event(event.kind().name().unwrap_or("OTHER"));
+            telemetry::gateway_event(gateway_event_label(event.kind()));
         }
         match item {
             Ok(twilight_gateway::Event::GatewayHeartbeatAck) => {

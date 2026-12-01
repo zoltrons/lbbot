@@ -92,7 +92,7 @@ struct LogsArgs {
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 struct TimingArgs {
-    /// Span name: command, request (Discord REST), http (ListenBrainz, MusicBrainz, covers), db, job. Default all.
+    /// Span name: command, request (Discord REST, from twilight-http), http (ListenBrainz, MusicBrainz, covers), db. Default all.
     name: Option<String>,
     /// Case-insensitive part of the label: command name, route or query summary.
     label: Option<String>,
