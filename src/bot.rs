@@ -2,7 +2,7 @@
 
 use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}, time::Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde_json::Value;
 use twilight_gateway::{Event, MessageSender};
 use twilight_http::Client;
@@ -24,7 +24,7 @@ use twilight_model::{
     },
     guild::Permissions,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
-    id::{AnonymizableId, Id, marker::ApplicationMarker},
+    id::{AnonymizableId, Id, marker::{ApplicationMarker, ChannelMarker}},
     oauth::ApplicationIntegrationType,
     user::User,
 };
@@ -461,6 +461,26 @@ pub(crate) fn display_name(user: &User, nick: Option<&str>) -> String {
     nick.or(user.global_name.as_deref()).unwrap_or(&user.name).to_owned()
 }
 
+/// What an interaction is, for telemetry: the slash command or the custom id's prefix (ids after `:` stay out).
+fn interaction_label(i: &Interaction) -> String {
+    match &i.data {
+        Some(InteractionData::ApplicationCommand(d)) if i.kind == InteractionType::ApplicationCommandAutocomplete => format!("autocomplete:{}", d.name),
+        Some(InteractionData::ApplicationCommand(d)) => d.name.clone(),
+        Some(InteractionData::MessageComponent(d)) => format!("button:{}", d.custom_id.split(':').next().unwrap_or_default()),
+        Some(InteractionData::ModalSubmit(d)) => format!("modal:{}", d.custom_id.split(':').next().unwrap_or_default()),
+        _ => format!("{:?}", i.kind),
+    }
+}
+
+/// Runs a command's handler in its span and logs a failure there, so telemetry counts it against the command.
+async fn traced(span: tracing::Span, handler: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    use tracing::Instrument as _;
+    if let Err(e) = handler.instrument(span.clone()).await {
+        span.in_scope(|| tracing::error!(error = ?e, "command reply failed"));
+    }
+    Ok(())
+}
+
 /// The server id only when the bot itself is installed there; a user-installed interaction in another server has no roster.
 fn interaction_guild(i: &Interaction) -> Option<i64> {
     let guild = i.guild_id?;
@@ -516,7 +536,10 @@ impl Bot {
     async fn handle_event(&self, event: Event, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
         match event {
             Event::MessageCreate(msg) => self.on_message(&msg, received).await,
-            Event::InteractionCreate(i) => self.on_interaction(&i, sender, received, login_guard).await,
+            Event::InteractionCreate(i) => {
+                let span = self.command_span(interaction_label(&i), "interaction", i.author_id().map(|u| u.get() as i64), received);
+                traced(span, self.on_interaction(&i, sender, received, login_guard)).await
+            }
             event => self.on_roster_event(event, sender).await,
         }
     }
@@ -543,7 +566,46 @@ impl Bot {
         };
         let name = name.split([' ', '(', '{']).next().unwrap_or_default();
         tracing::info!(user = %self.db().1.log_id(msg.author.id.get() as i64), cmd = name, "text command");
+        let span = self.command_span(name.to_owned(), "text", Some(msg.author.id.get() as i64), received);
+        traced(span, self.reply_text(msg, guild, &prefix, cmd, name, received)).await
+    }
 
+    /// One span per command, so telemetry times it and groups its Discord, HTTP and database work under it.
+    fn command_span(&self, cmd: String, via: &'static str, user: Option<i64>, received: Instant) -> tracing::Span {
+        let user = user.map(|u| self.db().1.log_id(u)).unwrap_or_default();
+        tracing::info_span!("command", cmd = %cmd, via, user = %user, queued_ms = received.elapsed().as_millis() as u64)
+    }
+
+    /// For the MCP server: runs a text command (no prefix) as the bot owner and posts the reply in `channel`.
+    /// Returns the command's trace id. Commands that change the owner's account or settings are refused (text commands can't set a prefix).
+    pub(crate) async fn run_as_owner(&self, channel: Id<ChannelMarker>, text: &str) -> Result<Option<u64>> {
+        let owner = self.owner.context("the application owner is unknown")?;
+        let text = text.trim();
+        let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let cmd = parse_text(&word.to_lowercase(), rest.trim()).with_context(|| format!("unknown command {word:?}"))?;
+        anyhow::ensure!(
+            !matches!(cmd, Cmd::Login | Cmd::Remove { .. } | Cmd::Privacy | Cmd::FeaturedBlock | Cmd::Timezone(Some(_))),
+            "{word:?} changes the owner's account or settings; run it in Discord"
+        );
+        let guild = self.http.channel(channel).await?.model().await?.guild_id.map(|g| g.get() as i64);
+        let user = self.http.user(Id::new(owner as u64)).await?.model().await?;
+        let received = Instant::now();
+        let ctx = Ctx { received, discord_id: owner, guild, name: display_name(&user, None) };
+        let span = self.command_span(word.to_lowercase(), "mcp", Some(owner), received);
+        let trace = crate::telemetry::trace_id(&span);
+        let prefix = self.prefix(guild);
+        use tracing::Instrument as _;
+        async {
+            let out = self.run_text(&ctx, &prefix, cmd).await;
+            let sent = self.http.create_message(channel).flags(V2).components(&out.card()).attachments(&out.files).await;
+            // Logged inside the span, so telemetry counts the failure against the command.
+            sent.inspect_err(|e| tracing::error!(error = ?e, "command reply failed"))?;
+            anyhow::Ok(())
+        }.instrument(span).await?;
+        Ok(trace)
+    }
+
+    async fn reply_text(&self, msg: &Message, guild: Option<i64>, prefix: &str, cmd: Cmd, name: &str, received: Instant) -> Result<()> {
         let ctx = Ctx {
             received,
             discord_id: msg.author.id.get() as i64,
@@ -551,7 +613,7 @@ impl Bot {
             name: display_name(&msg.author, msg.member.as_ref().and_then(|m| m.nick.as_deref())),
         };
         let typing = self.http.create_typing_trigger(msg.channel_id);
-        let response = self.run_text(&ctx, &prefix, cmd);
+        let response = self.run_text(&ctx, prefix, cmd);
         tokio::pin!(response);
         let out: Out = tokio::select! {
             out = &mut response => out,

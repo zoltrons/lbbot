@@ -40,4 +40,5 @@ Display names in each server are stored in plain text, because WhoKnows lists sh
 - Keep `.env` readable only by the account that runs the bot, and don't expose the Postgres port to the internet. The provided `docker-compose.yml` doesn't publish it.
 - Use a long random `POSTGRES_PASSWORD`.
 - If `DISCORD_TOKEN` leaks, reset it in the Discord Developer Portal. The old token stops working immediately. If `LB_TOKEN` leaks, reset it on listenbrainz.org/settings.
+- The optional MCP server (`MCP_TOKEN`) can read logs and post messages as the bot. It needs a token of at least 32 characters, compared in constant time, and only accepts requests addressed to a loopback host. Keep its port off the internet and reach it through an SSH tunnel. When run as the owner, commands that change the owner's account or settings are refused.
 - Logs contain the hourly avatar user's ListenBrainz username and short hashes of Discord ids (see [PRIVACY.md](PRIVACY.md)). Limit how long they are kept.

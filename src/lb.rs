@@ -290,6 +290,28 @@ fn is_public_url(url: &Url) -> bool {
     lower != "localhost" && !lower.ends_with(".localhost") && !lower.ends_with(".local") && !lower.ends_with(".internal")
 }
 
+/// Sends with an `http` span (host, route, status) so telemetry times every outside request.
+/// The span ends with the response headers; reading the body is not included.
+async fn timed(req: RequestBuilder) -> reqwest::Result<Response> {
+    use tracing::Instrument as _;
+    let (client, req) = req.build_split();
+    let req = req?;
+    // Image and page URLs differ per item; grouping them by host keeps their timings comparable.
+    let host = req.url().host_str().unwrap_or_default();
+    let route = match host {
+        "api.listenbrainz.org" | "musicbrainz.org" | "itunes.apple.com" => format!("{host}{}", crate::telemetry::route(req.url().path())),
+        _ => host.to_owned(),
+    };
+    let span = tracing::info_span!("http", route, status = tracing::field::Empty);
+    async {
+        let resp = client.execute(req).await;
+        if let Ok(r) = &resp {
+            tracing::Span::current().record("status", r.status().as_u16());
+        }
+        resp
+    }.instrument(span).await
+}
+
 async fn read_body(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>> {
     anyhow::ensure!(resp.content_length().unwrap_or(0) <= max_bytes as u64, "response exceeds {max_bytes} bytes");
     let mut bytes = Vec::new();
@@ -393,7 +415,7 @@ impl Lb {
             };
             drop(waiting);
             let mut probe = ProbeGuard::new(&self.gate, &self.quota_changed, window, is_probe);
-            let resp = req.try_clone().context("request not cloneable")?.send().await;
+            let resp = timed(req.try_clone().context("request not cloneable")?).await;
             probe.disarm();
             let resp = match resp {
                 Ok(r) => r,
@@ -626,7 +648,7 @@ impl Lb {
         url.path_segments_mut().expect("has path").pop_if_empty().extend(path);
         url.query_pairs_mut().extend_pairs(query).append_pair("fmt", "json");
         self.wait_for_musicbrainz_slot().await?;
-        let resp = self.http.get(url).send().await?;
+        let resp = timed(self.http.get(url)).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = read_body(resp, 64 << 10).await.unwrap_or_default();
@@ -674,7 +696,7 @@ impl Lb {
     pub async fn itunes_artist_image(&self, artist: &str) -> Result<Option<String>> {
         let mut url = Url::parse("https://itunes.apple.com/search").expect("static url");
         url.query_pairs_mut().append_pair("term", artist).append_pair("entity", "musicArtist").append_pair("limit", "1");
-        let resp = self.http.get(url).send().await?;
+        let resp = timed(self.http.get(url)).await?;
         if !resp.status().is_success() {
             bail!("itunes search {}", resp.status());
         }
@@ -695,7 +717,7 @@ impl Lb {
     pub async fn page_photo(&self, page: &str) -> Result<Option<String>> {
         let url = Url::parse(page)?;
         anyhow::ensure!(cfg!(test) || is_public_url(&url), "blocked artist page {page}");
-        let resp = self.http.get(url).send().await?;
+        let resp = timed(self.http.get(url)).await?;
         if !resp.status().is_success() {
             bail!("artist page {page}: {}", resp.status());
         }
@@ -1008,7 +1030,7 @@ async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Resu
     if !cfg!(test) && !is_public_url(&parsed) {
         return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url {url}")));
     }
-    let mut resp = http.get(parsed).send().await?.error_for_status()?;
+    let mut resp = timed(http.get(parsed)).await?.error_for_status()?;
     let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default()
         .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     if kind == "text/html" {

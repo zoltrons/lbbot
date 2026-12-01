@@ -17,6 +17,12 @@ services:
       LB_TOKEN: ${LB_TOKEN}
       DATABASE_URL: postgres://lbbot:${POSTGRES_PASSWORD}@db/lbbot
       RUST_LOG: ${RUST_LOG:-info}
+      # Development MCP server (logs, timings, Discord cards); off while MCP_TOKEN is empty.
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      MCP_ADDR: 0.0.0.0:8787
+    # Only the VPS itself can reach it; connect through an SSH tunnel (see README).
+    ports:
+      - "127.0.0.1:8787:8787"
     depends_on:
       db:
         condition: service_healthy

@@ -14,18 +14,20 @@ mod iceberg;
 mod history;
 mod ingest;
 mod lb;
+mod mcp;
 mod meta;
 mod roster;
 mod names;
 mod stats;
 mod suggest;
+mod telemetry;
 mod tz;
 
 use std::{env, sync::Arc};
 
 use anyhow::{Context, Result};
 use twilight_gateway::{ConfigBuilder, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 use twilight_model::gateway::{
     payload::outgoing::{UpdatePresence, update_presence::UpdatePresencePayload},
     presence::{Activity, ActivityType, Status},
@@ -37,7 +39,11 @@ fn var(name: &str) -> Result<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
+    // RUST_LOG picks what goes to stdout; telemetry keeps its own fixed set for the MCP server.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())))
+        .with(telemetry::layer().with_filter(EnvFilter::new(telemetry::FILTER)))
+        .init();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let token = var("DISCORD_TOKEN")?;
@@ -95,6 +101,20 @@ async fn main() -> Result<()> {
         roster_gate: Default::default(),
         index_notifications: Default::default(),
     });
+
+    // Empty counts as unset: docker-compose always passes the variable.
+    if let Some(token) = env::var("MCP_TOKEN").ok().filter(|t| !t.is_empty()) {
+        anyhow::ensure!(token.len() >= mcp::MIN_TOKEN_LEN, "MCP_TOKEN must be at least {} characters", mcp::MIN_TOKEN_LEN);
+        let addr = env::var("MCP_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
+        let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("MCP_ADDR {addr}"))?;
+        tracing::info!(%addr, "MCP server listening");
+        let bot = bot.clone();
+        tokio::spawn(async move {
+            if let Err(e) = mcp::serve(listener, bot, token).await {
+                tracing::error!(error = ?e, "MCP server failed");
+            }
+        });
+    }
 
     let intents = gateway_intents();
     let total = http.gateway().authed().await?.model().await?.shards;
@@ -267,7 +287,11 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
         | EventTypeFlags::MEMBER_REMOVE
         | EventTypeFlags::MEMBER_UPDATE
         | EventTypeFlags::MESSAGE_CREATE
-        | EventTypeFlags::INTERACTION_CREATE;
+        | EventTypeFlags::INTERACTION_CREATE
+        | EventTypeFlags::GATEWAY_HEARTBEAT_ACK
+        | EventTypeFlags::GATEWAY_RECONNECT
+        | EventTypeFlags::GATEWAY_INVALIDATE_SESSION
+        | EventTypeFlags::RESUMED;
     let (guild_events, ordered) = tokio::sync::mpsc::channel(ROSTER_QUEUE);
     let capacity = Arc::new(tokio::sync::Semaphore::new(ROSTER_QUEUE));
     let roster = run_roster(bot.clone(), shard.id(), shard.sender(), ordered);
@@ -279,8 +303,21 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
         };
         let Some(item) = item else { break };
         let received = std::time::Instant::now();
+        if let Ok(event) = &item {
+            telemetry::gateway_event(event.kind().name().unwrap_or("OTHER"));
+        }
         match item {
+            Ok(twilight_gateway::Event::GatewayHeartbeatAck) => {
+                telemetry::shard(&shard);
+            }
+            Ok(event @ (twilight_gateway::Event::GatewayClose(_) | twilight_gateway::Event::GatewayReconnect
+                | twilight_gateway::Event::GatewayInvalidateSession(_) | twilight_gateway::Event::Resumed)) => {
+                tracing::info!(shard = shard.id().number(), event = ?event.kind(), "gateway connection change");
+                telemetry::shard(&shard);
+            }
             Ok(twilight_gateway::Event::Ready(ready)) => {
+                tracing::info!(shard = shard.id().number(), guilds = ready.guilds.len(), "shard ready");
+                telemetry::shard(&shard);
                 let live_guilds: std::collections::HashSet<i64> = ready.guilds.iter().map(|g| g.id.get() as i64).collect();
                 let bot = bot.clone();
                 let (shard_number, shard_total) = (shard.id().number(), shard.id().total());
@@ -307,7 +344,10 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
                 let Some(guild) = event.guild_id().map(|id| id.get() as i64) else { continue };
                 send_roster_event(&bot, &guild_events, &capacity, event, received, guild)?;
             }
-            Err(e) => tracing::warn!(error = ?e, "gateway error"),
+            Err(e) => {
+                tracing::warn!(error = ?e, "gateway error");
+                telemetry::shard(&shard);
+            }
         }
     }
     drop(guild_events);
