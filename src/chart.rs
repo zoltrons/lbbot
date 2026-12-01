@@ -1322,7 +1322,7 @@ mod tests {
         let cache = CoverCache::default();
         let source = Arc::new(CoverSource {
             kind: "image/png".into(), bytes: Vec::new(),
-            tile: Mutex::new((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250))),
+            tile: Mutex::new(Some((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250)))),
             resize: Default::default(),
         });
         cache.0.lock().unwrap().insert(url.into(), Arc::new(CoverEntry {
@@ -1348,7 +1348,7 @@ mod tests {
         let url = "http://127.0.0.1:1/cover";
         let source = Arc::new(CoverSource {
             kind: "image/png".into(), bytes: Vec::new(),
-            tile: Mutex::new((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250))),
+            tile: Mutex::new(Some((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250)))),
             resize: Default::default(),
         });
         let entry = CoverEntry {
@@ -1380,16 +1380,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/cover", listener.local_addr()?);
         let server = tokio::spawn(async move {
+            // One slow answer: the retry must join the download the first attempt left running, not start over.
             let (mut first, _) = listener.accept().await?;
             let mut request = [0; 1024];
             assert!(first.read(&mut request).await? > 0);
-            let (mut second, _) = listener.accept().await?;
-            assert!(second.read(&mut request).await? > 0);
             tokio::time::sleep(COVER_ATTEMPT_LIMIT + Duration::from_millis(150)).await;
             let png = crate::draw::encode_opaque_png(Pixmap::new(250, 250).unwrap())?;
             let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
-            second.write_all(header.as_bytes()).await?;
-            second.write_all(&png).await?;
+            first.write_all(header.as_bytes()).await?;
+            first.write_all(&png).await?;
+            assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(), "a second download started");
             anyhow::Ok(())
         });
         let lb = crate::lb::Lb::with_base(&url, String::new());
@@ -1402,6 +1402,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_full_cover_cache_drops_decoded_tiles_before_downloads() {
+        let mut cache = HashMap::new();
+        let tile = CoverImage::new(Pixmap::new(300, 300).unwrap(), 300);
+        let count = COVER_CACHE_BYTES / tile.pixels.data().len() + 10;
+        for i in 0..count {
+            let source = Arc::new(CoverSource {
+                kind: "image/jpeg".into(), bytes: vec![0; 1000],
+                tile: Mutex::new(Some((300, tile.clone()))), resize: Default::default(),
+            });
+            cache.insert(format!("{i}"), Arc::new(CoverEntry {
+                result: OnceCell::new_with(Some((Instant::now(), CoverResult::Image(source)))),
+                ..Default::default()
+            }));
+        }
+        CoverCache::prune(&mut cache);
+        assert_eq!(cache.len(), count);
+        let tiles = cache.values().filter(|cell| matches!(&cell.result.get().unwrap().1,
+            CoverResult::Image(source) if source.prepared_tile(300).is_some())).count();
+        assert!(tiles > 0 && tiles < count, "{tiles} of {count} tiles kept");
+    }
+
     #[tokio::test]
     async fn a_full_wave_of_slow_covers_leaves_time_for_later_cached_art() {
         let lb = crate::lb::Lb::with_base("http://127.0.0.1:1", String::new());
@@ -1410,7 +1432,7 @@ mod tests {
         let source = Arc::new(CoverSource {
             kind: "image/png".into(),
             bytes: Vec::new(),
-            tile: Mutex::new((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250))),
+            tile: Mutex::new(Some((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250)))),
             resize: Default::default(),
         });
         let entry = CoverEntry {
@@ -1479,7 +1501,7 @@ mod tests {
             let pixmap = Pixmap::new(250, 250).unwrap();
             let source = Arc::new(CoverSource {
                 kind: "image/png".into(), bytes: crate::draw::encode_opaque_png(pixmap.clone())?,
-                tile: Mutex::new((cell(49), CoverImage::new(pixmap, cell(49)))), resize: Default::default(),
+                tile: Mutex::new(Some((cell(49), CoverImage::new(pixmap, cell(49))))), resize: Default::default(),
             });
             let url = "http://127.0.0.1:1/cover";
             let lb = crate::lb::Lb::with_base(url, String::new());

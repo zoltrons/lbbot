@@ -19,7 +19,9 @@ pub(crate) const COVER_CONCURRENCY: usize = 24;
 pub(crate) const PHOTO_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
 pub(crate) const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(1);
 pub(crate) const COVER_TIMEOUT: Duration = Duration::from_secs(3);
-pub(crate) const COVER_CACHE_BYTES: usize = 16 << 20;
+/// Compressed covers (~50 KB each at 500 px) plus the decoded tiles still held; tiles go first when it fills.
+pub(crate) const COVER_CACHE_BYTES: usize = 48 << 20;
+const COVER_ENTRIES: usize = 1024;
 
 pub(crate) struct CoverImage {
     pub(crate) pixels: Pixmap,
@@ -64,19 +66,23 @@ pub(crate) enum CoverResult<T = CoverImage> {
 pub(crate) struct CoverSource {
     pub(crate) kind: String,
     pub(crate) bytes: Vec<u8>,
-    // Keep the last prepared size for repeated charts without holding a bitmap for every grid size.
-    pub(crate) tile: Mutex<(u32, Arc<CoverImage>)>,
+    // The last prepared size, for repeated charts; dropped before the bytes when the cache fills.
+    pub(crate) tile: Mutex<Option<(u32, Arc<CoverImage>)>>,
     pub(crate) resize: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CoverSource {
     pub(crate) fn prepared_tile(&self, px: u32) -> Option<Arc<CoverImage>> {
-        let (size, tile) = &*self.tile.lock().unwrap();
-        (*size == px || (tile.pixels.width() < *size && tile.pixels.width() <= px)).then(|| tile.clone())
+        let (size, tile) = self.tile.lock().unwrap().clone()?;
+        (size == px || (tile.pixels.width() < size && tile.pixels.width() <= px)).then_some(tile)
+    }
+
+    fn tile_bytes(&self) -> usize {
+        self.tile.lock().unwrap().as_ref().map_or(0, |(_, tile)| tile.pixels.data().len())
     }
 
     pub(crate) fn stored_bytes(&self) -> usize {
-        self.bytes.len() + self.tile.lock().unwrap().1.pixels.data().len()
+        self.bytes.len() + self.tile_bytes()
     }
 }
 
@@ -102,7 +108,7 @@ impl CoverCache {
     pub(crate) async fn get(&self, lb: &crate::lb::Lb, url: String, px: u32) -> CoverResult {
         let cell = {
             let mut cache = self.0.lock().unwrap();
-            if cache.len() >= 256 {
+            if cache.len() >= COVER_ENTRIES {
                 cache.retain(|_, cell| cell.result.get().is_some() || Arc::strong_count(cell) > 1);
             }
             let cell = cache.entry(url.clone()).or_default();
@@ -119,33 +125,33 @@ impl CoverCache {
             cell.clone()
         };
         if cell.result.get().is_none() {
-            let load = async {
+            let (cache, cell, url, fetch) = (self.clone(), cell.clone(), url.clone(), lb.image_bytes(&url, COVER_BYTES));
+            let load = async move {
                 let guard = cell.load.clone().lock_owned().await;
                 if cell.result.get().is_some() {
                     return;
                 }
-                match lb.image_bytes(&url, COVER_BYTES).await {
+                match fetch.await {
                     Ok((kind, bytes)) => {
-                        if let Ok(permit) = self.1.clone().acquire_owned().await {
-                            let cache = self.clone();
+                        if let Ok(permit) = cache.1.clone().acquire_owned().await {
                             let entry = cell.clone();
-                            let url = url.clone();
-                            // Once downloaded, publish from the worker even if the chart stops waiting.
                             let _ = tokio::task::spawn_blocking(move || {
                                 let (_guard, _permit) = (guard, permit);
                                 let image = crate::draw::decode_cover(&kind, &bytes)
                                     .map(|image| Arc::new(CoverSource {
-                                        kind, bytes, tile: Mutex::new((px, CoverImage::new(image, px))), resize: Default::default(),
+                                        kind, bytes, tile: Mutex::new(Some((px, CoverImage::new(image, px)))), resize: Default::default(),
                                     }))
                                     .map_err(crate::lb::ImageFetchError::Invalid);
                                 cache.publish_cover(&url, &entry, image);
                             }).await;
                         }
                     }
-                    Err(error) => self.publish_cover(&url, &cell, Err(error)),
+                    Err(error) => cache.publish_cover(&url, &cell, Err(error)),
                 }
             };
-            if tokio::time::timeout(COVER_TIMEOUT, load).await.is_err() {
+            // Cover hosts often take 1.5-2 s; a caller that stops waiting must not cancel the download, so its retry
+            // (or the next chart) joins it instead of starting over. reqwest's own timeout bounds the task.
+            if tokio::time::timeout(COVER_TIMEOUT, tokio::spawn(load)).await.is_err() {
                 return CoverResult::Unavailable;
             }
         }
@@ -172,7 +178,7 @@ impl CoverCache {
                 let image = crate::draw::decode_cover(&source.kind, &source.bytes)?;
                 let tile = CoverImage::new(image, px);
                 let mut entries = cache.0.lock().unwrap();
-                *source.tile.lock().unwrap() = (px, tile.clone());
+                *source.tile.lock().unwrap() = Some((px, tile.clone()));
                 Self::prune(&mut entries);
                 Ok(tile)
             }).await?
@@ -210,7 +216,19 @@ impl CoverCache {
             CoverResult::Image(source) => Some(source.stored_bytes()),
             _ => None,
         }).sum::<usize>();
-        while bytes > COVER_CACHE_BYTES || cache.len() > 256 {
+        let source = |cell: &Cover| match &cell.result.get()?.1 {
+            CoverResult::Image(source) => Some(source.clone()),
+            _ => None,
+        };
+        // Decoding a cached JPEG takes milliseconds; downloading it again takes seconds.
+        let mut tiles: Vec<_> = cache.values().filter_map(|cell| Some((cell.result.get()?.0, source(cell)?)))
+            .filter(|(_, source)| source.tile_bytes() > 0).collect();
+        tiles.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        while bytes > COVER_CACHE_BYTES && let Some((_, source)) = tiles.pop() {
+            bytes -= source.tile_bytes();
+            *source.tile.lock().unwrap() = None;
+        }
+        while bytes > COVER_CACHE_BYTES || cache.len() > COVER_ENTRIES {
             let Some(oldest) = cache.iter().filter_map(|(url, cell)| Some((cell.result.get()?.0, url)))
                 .min_by_key(|(at, _)| *at).map(|(_, url)| url.clone()) else { break };
             if let Some(old) = cache.remove(&oldest)

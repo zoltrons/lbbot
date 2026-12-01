@@ -513,32 +513,12 @@ impl Lb {
         }).await?
     }
 
-    pub(crate) async fn image_bytes(&self, url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), ImageFetchError> {
-        let parsed = Url::parse(url).map_err(|e| ImageFetchError::Invalid(e.into()))?;
-        if !cfg!(test) && !is_public_url(&parsed) {
-            return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url {url}")));
-        }
-        let mut resp = self.http.get(parsed).send().await?.error_for_status()?;
-        let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default()
-            .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        if kind == "text/html" {
-            return Err(ImageFetchError::Unavailable(anyhow::anyhow!("cover {url} returned HTML")));
-        }
-        if !matches!(kind.as_str(), "image/jpeg" | "image/png") {
-            return Err(ImageFetchError::Invalid(anyhow::anyhow!("cover {url} has content-type {kind:?}")));
-        }
-        let too_large = || ImageFetchError::Invalid(anyhow::anyhow!("cover {url} exceeds {max_bytes} bytes"));
-        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            if chunk.len() > max_bytes - bytes.len() {
-                return Err(too_large());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((kind, bytes))
+    /// Owns its client, so a chart can let a slow download finish after it stops waiting.
+    pub(crate) fn image_bytes(
+        &self, url: &str, max_bytes: usize,
+    ) -> impl Future<Output = Result<(String, Vec<u8>), ImageFetchError>> + Send + 'static {
+        let (http, url) = (self.http.clone(), url.to_owned());
+        async move { image_bytes(http, &url, max_bytes).await }
     }
 
     /// Returns the owner's username when the token is valid.
@@ -1025,11 +1005,48 @@ pub fn tags(v: &Value) -> Option<String> {
 
 /// A smaller copy of a cover or photo URL made in this file: the Cover Art Archive has 250 and 500px thumbnails,
 /// Apple any size. Other URLs (Tidal's 750px photos) stay as they are.
+async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), ImageFetchError> {
+    let parsed = Url::parse(url).map_err(|e| ImageFetchError::Invalid(e.into()))?;
+    if !cfg!(test) && !is_public_url(&parsed) {
+        return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url {url}")));
+    }
+    let mut resp = http.get(parsed).send().await?.error_for_status()?;
+    let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default()
+        .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if kind == "text/html" {
+        return Err(ImageFetchError::Unavailable(anyhow::anyhow!("cover {url} returned HTML")));
+    }
+    if !matches!(kind.as_str(), "image/jpeg" | "image/png") {
+        return Err(ImageFetchError::Invalid(anyhow::anyhow!("cover {url} has content-type {kind:?}")));
+    }
+    let too_large = || ImageFetchError::Invalid(anyhow::anyhow!("cover {url} exceeds {max_bytes} bytes"));
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.len() > max_bytes - bytes.len() {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((kind, bytes))
+}
+
 pub fn thumb(url: &str, px: u32) -> String {
+    let size = if px <= 250 { 250 } else { 500 };
+    // A known image skips coverartarchive.org's redirect, as ListenBrainz's own cover grids do.
+    if let Some((release, id)) = url.strip_prefix("https://coverartarchive.org/release/")
+        .and_then(|rest| rest.strip_suffix("-1200.jpg")?.split_once('/'))
+        && let Some(release) = uuid(&Value::String(release.to_owned()))
+        && id.parse::<u64>().is_ok()
+    {
+        return format!("https://archive.org/download/mbid-{release}/mbid-{release}-{id}_thumb{size}.jpg");
+    }
     if url.starts_with("https://coverartarchive.org/")
         && let Some((head, tail)) = url.rsplit_once("-1200")
     {
-        return format!("{head}-{}{tail}", if px <= 250 { 250 } else { 500 });
+        return format!("{head}-{size}{tail}");
     }
     match url.strip_suffix("/1200x1200cc.jpg") {
         Some(base) if Url::parse(url).ok().is_some_and(|u| is_mzstatic_url(&u)) => format!("{base}/{px}x{px}cc.jpg"),
@@ -1126,6 +1143,8 @@ pub(crate) mod tests {
         assert!(super::cover_url(&serde_json::json!({"caa_release_mbid": r1, "caa_id": -1})).is_none());
         assert!(super::cover_url(&serde_json::json!({})).is_none());
         assert_eq!(super::thumb("https://coverartarchive.org/release/a-1200b/5-1200.jpg", 300), "https://coverartarchive.org/release/a-1200b/5-500.jpg");
+        assert_eq!(super::thumb(&format!("https://coverartarchive.org/release/{r1}/5-1200.jpg"), 300),
+            format!("https://archive.org/download/mbid-{r1}/mbid-{r1}-5_thumb500.jpg"));
         assert_eq!(super::thumb("https://coverartarchive.org/release-group/r/front-1200", 200), "https://coverartarchive.org/release-group/r/front-250");
         assert_eq!(super::thumb("https://is1.mzstatic.com/image/thumb/x/1200x1200cc.jpg", 300), "https://is1.mzstatic.com/image/thumb/x/300x300cc.jpg");
         assert_eq!(super::thumb("https://evil.example/.mzstatic.com/1200x1200cc.jpg", 300), "https://evil.example/.mzstatic.com/1200x1200cc.jpg");
