@@ -651,9 +651,12 @@ impl Ingest {
             let (entries, complete) = self.read_pages(&user.lb_name, cursor, false, Prio::Background, None, &mut None, usize::MAX).await;
             read += entries.len();
             match complete {
-                // Only the credits matter here: skip the listens of a second that fills a page and read on after it.
+                // A second that fills a page: read the one page the API gives for it, then go on after it. The rest of
+                // that second is only in an export, which needs the account's token, long gone after its import.
                 Err(error) if let Some(&PagingLimit::SaturatedSecond(ts)) = error.downcast_ref() && ts > cursor => {
-                    tracing::warn!(user_id, second = ts, "credited artists: skipped a second with more listens than a page");
+                    let page = self.lb.listens_after(&user.lb_name, ts - 1, Prio::Background, &mut None).await?;
+                    read += self.db.intern(&page).await?.len();
+                    tracing::warn!(user_id, second = ts, "credited artists: read only the first page of a full second");
                     cursor = ts;
                 }
                 result => { result?; break; }
