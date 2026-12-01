@@ -323,7 +323,10 @@ async fn find_album_release(lb: &crate::lb::Lb, hints: &crate::db::AlbumRelease)
     }
     for id in candidates {
         let release = lb.mb_release(&id).await?;
-        if release["cover-art-archive"]["front"].as_bool() == Some(true) {
+        // A Spotify link or a player's tag can name a release of another album with the same title.
+        let in_group = hints.group_mbid.as_deref()
+            .is_none_or(|g| release["release-group"]["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(g)));
+        if in_group && release["cover-art-archive"]["front"].as_bool() == Some(true) {
             return Ok(Some(id));
         }
         group = group.or_else(|| release["release-group"]["id"].as_str().map(str::to_owned));
@@ -447,6 +450,7 @@ pub(crate) mod tests {
 
     pub(crate) fn bot(db: crate::db::Db, lb: crate::lb::Lb) -> Bot {
         Bot {
+            me: std::sync::Weak::new(),
             http: Arc::new(twilight_http::Client::new(String::new())),
             app_id: Id::new(1),
             ingest: crate::ingest::Ingest::new(db, lb),

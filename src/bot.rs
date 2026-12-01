@@ -41,6 +41,8 @@ const SETTINGS: &str = "[listenbrainz.org/settings](https://listenbrainz.org/set
 pub(crate) const COLOR: u32 = 0x353070;
 
 pub struct Bot {
+    /// This bot, for work that must outlive the command that started it (see `art`). Empty in most tests.
+    pub me: std::sync::Weak<Bot>,
     pub http: Arc<Client>,
     pub app_id: Id<ApplicationMarker>,
     pub ingest: Arc<Ingest>,
@@ -988,33 +990,40 @@ impl Bot {
                 if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
                     return Ok(crate::hist::roster_pending());
                 }
-                let (artist, name, now) = match self.subject(&user, kind, query).await? {
+                // The refresh only adds listens, so it runs beside the LB call that names the subject.
+                let (subject, refreshed) = tokio::join!(self.subject(&user, kind, query), self.ingest.refresh_for_command(&user));
+                if let Err(e) = refreshed {
+                    tracing::warn!(error = ?e, "update during wk failed");
+                }
+                let (artist, name, now) = match subject? {
                     Ok(s) => s,
                     Err(e) => return Ok(e),
                 };
-                if let Err(e) = self.ingest.refresh_for_command(&user).await {
-                    tracing::warn!(error = ?e, "update during wk failed");
-                }
-                let (id, title) = match self.db().find_mapped(kind, &artist, name.as_deref(), &now.1).await? {
+                let (track, album) = match kind {
+                    Kind::Artist => (now.0.clone(), None),
+                    Kind::Album => (now.0.clone(), name.as_deref()),
+                    Kind::Track => (name.clone(), None),
+                };
+                // The card image needs only the names; it loads while the identity is read.
+                let (art, found) = tokio::join!(
+                    self.art(kind, &artist, track.as_deref(), album, now.1.clone()),
+                    self.db().find_mapped(kind, &artist, name.as_deref(), &now.1),
+                );
+                let (id, title) = match found? {
                     IdentityMatch::Found(id, title) => (id, title),
                     IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved()),
                     IdentityMatch::Missing => {
-                        let mut text = format!("No one on the bot has listened to **{}**.", escape(&name.unwrap_or(artist)));
+                        let mut text = format!("No one on the bot has listened to **{}**.", escape(name.as_deref().unwrap_or(&artist)));
                         if let Some(note) = indexing_note {
                             text = format!("{text} {note}");
                         }
                         return Ok(reply(text));
                     }
                 };
-                let (track, album) = match kind {
-                    Kind::Artist => (now.0, None),
-                    Kind::Album => (now.0, name.as_deref()),
-                    Kind::Track => (name.clone(), None),
-                };
                 if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
                     return Ok(crate::hist::roster_pending());
                 }
-                let mut art = self.art(kind, &artist, track.as_deref(), album, now.1).await;
+                let mut art = art;
                 let counts = async {
                     tokio::try_join!(self.db().who_knows(kind, id, guild), self.db().plays(kind, id, user.id, global))
                 };

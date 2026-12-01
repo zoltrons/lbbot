@@ -62,7 +62,6 @@ pub struct Lb {
     /// Requests left in the current window, and when the window ends.
     gate: SyncMutex<Quota>,
     quota_changed: Notify,
-    request_interval: Duration,
     commands_waiting: AtomicUsize,
     /// The operator's own LB token (`LB_TOKEN`), for metadata endpoints that require one. Users' tokens
     /// are only used for their own export.
@@ -154,12 +153,16 @@ struct Quota {
     window: u64,
     probes: u8,
     extra_used: bool,
-    next: Instant,
 }
+
+/// Requests of each LB window that background work leaves to commands, so a long import never makes one wait.
+const COMMAND_RESERVE: u32 = 8;
+/// LB's documented quota per IP and 10 s window, for a response without rate-limit headers.
+const WINDOW_REQUESTS: u64 = 30;
 
 impl Quota {
     fn new(now: Instant) -> Self {
-        Self { remaining: None, reset: now, window: 0, probes: 0, extra_used: false, next: now }
+        Self { remaining: None, reset: now, window: 0, probes: 0, extra_used: false }
     }
 
     fn reserve(&mut self, now: Instant, prio: Prio) -> Option<(u64, bool)> {
@@ -178,6 +181,9 @@ impl Quota {
             return Some((self.window, true));
         }
         let remaining = self.remaining.as_mut()?;
+        if prio == Prio::Background && *remaining <= COMMAND_RESERVE {
+            return None;
+        }
         *remaining = remaining.checked_sub(1)?;
         Some((self.window, false))
     }
@@ -353,8 +359,7 @@ impl Lb {
             .build()
             .expect("reqwest client");
         let base = Url::parse(base).expect("valid base url");
-        let request_interval = if cfg!(test) && base.scheme() == "http" { Duration::ZERO } else { Duration::from_secs(1) };
-        Self { http, base, request_interval, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
+        Self { http, base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
     }
 
     /// Path segments are encoded one by one: MusicBrainz usernames can contain `/`, `?` and `#`.
@@ -402,20 +407,11 @@ impl Lb {
                 changed.as_mut().enable();
                 let step = {
                     let mut gate = self.gate.lock().unwrap();
-                    let now = Instant::now();
-                    if now < gate.next {
-                        Err(Ok(gate.next))
-                    } else if let Some((window, is_probe)) = gate.reserve(now, prio) {
-                        gate.next = now + self.request_interval;
-                        Ok((window, is_probe))
-                    } else {
-                        Err(Err(gate.reset))
-                    }
+                    gate.reserve(Instant::now(), prio).ok_or(gate.reset)
                 };
                 match step {
                     Ok(slot) => break slot,
-                    Err(Ok(at)) => tokio::time::sleep_until(at).await,
-                    Err(Err(until)) => tokio::select! {
+                    Err(until) => tokio::select! {
                         _ = &mut changed => {}
                         _ = tokio::time::sleep_until(until) => {}
                     },
@@ -466,7 +462,7 @@ impl Lb {
                 }
                 continue;
             }
-            let remaining = header("x-ratelimit-remaining").unwrap_or(1).min(u64::from(u32::MAX)) as u32;
+            let remaining = header("x-ratelimit-remaining").unwrap_or(WINDOW_REQUESTS).min(u64::from(u32::MAX)) as u32;
             self.gate.lock().unwrap().observe(window, remaining, reset, is_probe);
             self.quota_changed.notify_waiters();
             match status {
@@ -1325,23 +1321,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn paced_lb_requests_share_one_slot_across_priorities() {
-        use std::time::{Duration, Instant};
-        const ANSWER: &str = r#"{"payload":{"count":5}}"#;
-        let (addr, server) = fake_lb(&[(200, 20, ANSWER), (200, 19, ANSWER)]).await;
-        let mut lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
-        lb.request_interval = Duration::from_millis(100);
-        let start = Instant::now();
-        let (first, second) = tokio::join!(
-            lb.listen_count("background", super::Prio::Background),
-            lb.listen_count("command", super::Prio::Command),
-        );
-        assert_eq!((first.unwrap(), second.unwrap()), (5, 5));
-        assert!(start.elapsed() >= lb.request_interval);
-        assert_eq!(server.await.unwrap().len(), 2);
-    }
-
-    #[tokio::test]
     async fn export_rechecks_the_list_after_an_uncertain_creation() {
         const COMPLETE: &str = r#"[{"export_id":3,"status":"completed","start_time":null,"end_time":null}]"#;
         let (addr, server) = fake_lb(&[(200, 20, "[]"), (503, 19, "{}"), (200, 18, COMPLETE)]).await;
@@ -1413,6 +1392,21 @@ pub(crate) mod tests {
         assert!(quota.reserve(limit, super::Prio::Background).is_none());
         quota.observe(next, 1, limit + std::time::Duration::from_secs(1), p3);
         assert_eq!(quota.reserve(limit, super::Prio::Command), Some((next, false)));
+    }
+
+    #[test]
+    fn background_work_leaves_part_of_each_window_to_commands() {
+        use super::Prio::{Background, Command};
+        let now = tokio::time::Instant::now();
+        let mut quota = super::Quota::new(now);
+        let (window, probe) = quota.reserve(now, Background).unwrap();
+        quota.observe(window, super::COMMAND_RESERVE + 1, now + std::time::Duration::from_secs(10), probe);
+        assert_eq!(quota.reserve(now, Background), Some((window, false)));
+        assert!(quota.reserve(now, Background).is_none());
+        for _ in 0..super::COMMAND_RESERVE {
+            assert_eq!(quota.reserve(now, Command), Some((window, false)));
+        }
+        assert!(quota.reserve(now, Command).is_none());
     }
 
     #[test]
