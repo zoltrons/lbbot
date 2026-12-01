@@ -174,9 +174,11 @@ impl Bot {
                 Err(e) => return Ok(e.into()),
             }
         };
-        let key = h.key(Kind::Artist);
         let entries: std::borrow::Cow<'_, [Entry]> = match artist {
-            Some(a) => std::borrow::Cow::Owned(h.entries.iter().filter(|e| key(e) == Some(a)).copied().collect()),
+            Some(a) => {
+                let of_artist = h.counts_for(Kind::Artist, a);
+                std::borrow::Cow::Owned(h.entries.iter().filter(|e| of_artist(e)).copied().collect())
+            }
             None => std::borrow::Cow::Borrowed(&h.entries),
         };
         let civil = |t: i64| stats::civil(h.tz.day(t));
@@ -307,7 +309,7 @@ impl Bot {
     /// A 0-100 score of how little known your top 50 artists are, and the ranking among members who ran it.
     pub(crate) async fn obscurity(&self, ctx: &Ctx, user: &User, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
         let (from, label) = since(o, None, "all time");
-        let plays = stats::top(stats::range(&h.entries, from, i64::MAX), |e| h.artist_identity(e)).into_iter()
+        let plays = stats::top(stats::range(&h.entries, from, i64::MAX), |e| h.artist_identities(e)).into_iter()
             .map(|(id, count)| (id, i64::from(count))).collect();
         let (top, mbids) = self.ranked_artists(plays, 50).await?;
         let pop = self.popularity("artist", &mbids.values().map(String::as_str).collect::<Vec<_>>()).await?;
@@ -539,7 +541,7 @@ mod tests {
         let entries: Vec<_> = rows.iter().copied().enumerate()
             .flat_map(|(i, entry)| std::iter::repeat_n(entry, if i < 200 { 2 } else { 1 }))
             .collect();
-        let history = Hist { listens: entries.len() as i32, entries, artist: HashMap::new(), artist_keys: HashMap::new(), recording_keys: HashMap::new(), tz: crate::tz::Tz::new(None) };
+        let history = Hist { listens: entries.len() as i32, entries, artist: HashMap::new(), credits: HashMap::new(), artist_keys: HashMap::new(), recording_keys: HashMap::new(), tz: crate::tz::Tz::new(None) };
         let response: &'static str = serde_json::json!((0..200).map(|i| serde_json::json!({
             "recording_mbid": recording(i), "total_listen_count": if i == 1 { 1 } else { 10 }, "total_user_count": 1
         })).collect::<Vec<_>>()).to_string().leak();
@@ -616,6 +618,7 @@ mod tests {
                 Entry { ts: 20, track: 1, album: 0, recording: 0, artist: 0, source: 0, ..Entry::default() },
             ],
             artist: HashMap::from([(1, 10)]),
+            credits: HashMap::new(),
             artist_keys: HashMap::from([(1000, 10)]),
             recording_keys: HashMap::from([(100, 1)]),
             tz: crate::tz::Tz::new(None),

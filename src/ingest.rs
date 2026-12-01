@@ -626,7 +626,37 @@ pub async fn rebuild_loop(ingest: Arc<Ingest>) {
     }
 }
 
+/// Once per account indexed before credits were stored: reads its listens from ListenBrainz again, only so that
+/// `Db::intern` stores the tracks' credited artists (migration 0016). History and counters aren't touched: the
+/// counters read the credits when queried. An account that fails is tried again on the next start.
+pub async fn credits_loop(ingest: Arc<Ingest>) {
+    let users = match ingest.db.unscanned_credit_users().await {
+        Ok(users) => users,
+        Err(error) => return tracing::warn!(?error, "credits: listing users failed"),
+    };
+    for user_id in users {
+        match ingest.scan_credits(user_id).await {
+            Ok(read) => tracing::info!(user_id, read, "read credited artists"),
+            Err(error) => tracing::warn!(user_id, ?error, "reading credited artists failed"),
+        }
+    }
+}
+
 impl Ingest {
+    async fn scan_credits(&self, user_id: i32) -> Result<usize> {
+        let user = self.db.user(user_id).await?;
+        let _permit = self.heavy.acquire().await?;
+        let (entries, complete) = self.read_pages(&user.lb_name, 0, false, Prio::Background, None, &mut None, usize::MAX).await;
+        match complete {
+            // A second with more listens than a page stays that way: every start would read the account again. The
+            // pages read already stored their credits; the rest fill in as those tracks are played.
+            Err(error) if error.is::<PagingLimit>() => tracing::warn!(user_id, %error, "credited artists read in part"),
+            result => { result?; }
+        }
+        self.db.mark_credits_scanned(user_id).await?;
+        Ok(entries.len())
+    }
+
     async fn rebuild(self: &Arc<Self>, user_id: i32) -> Result<Option<usize>> {
         let user = self.db.user(user_id).await?;
         if !user.indexed || user.counting_version >= crate::db::COUNTING_VERSION {

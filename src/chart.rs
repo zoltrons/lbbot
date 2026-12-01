@@ -509,7 +509,7 @@ impl Bot {
             };
             let slice: Vec<Entry> = stats::range(&h.entries, from, i64::MAX)
                 .iter()
-                .filter(|e| c.artist.is_none_or(|a| h.artist.get(&e.track) == Some(&a)))
+                .filter(|e| c.artist.is_none_or(|a| h.credits_artist(e, a)))
                 .copied()
                 .collect();
             let mut ranked = stats::top(&slice, h.key(c.kind));
