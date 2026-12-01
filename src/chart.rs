@@ -60,7 +60,6 @@ const SCAN: usize = 200;
 const NEW_PHOTOS: usize = 3;
 const COVER_BUDGET: Duration = Duration::from_secs(20);
 const METADATA_REQUEST_LIMIT: Duration = Duration::from_secs(4);
-const METADATA_TTL: Duration = Duration::from_secs(15 * 60);
 /// Four charts per user in 40 seconds. Metadata shares the ListenBrainz request queue.
 const PER_WINDOW: u8 = 4;
 const WINDOW: std::time::Duration = std::time::Duration::from_secs(40);
@@ -551,15 +550,24 @@ impl Bot {
         };
         let fetch_started = tokio::time::Instant::now();
         let deadline = fetch_started + COVER_BUDGET;
+        // Per album: the digital release cards already chose (see `Bot::album_release`; a chart doesn't wait for
+        // MusicBrainz), and the release group the player named, which decides whose covers belong to the album.
+        let stored = if c.kind == Kind::Album {
+            let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).collect();
+            self.db().album_covers(&albums).await.inspect_err(|e| tracing::warn!(error = ?e, "album covers read failed")).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         let mut metadata_requests = Vec::new();
         for chunk in ranked.chunks(50) {
+            let groups: Vec<_> = chunk.iter().map(|(k, _)| stored.get(&best[k].1).and_then(|(_, group)| group.as_deref())).collect();
             let keys: Vec<_> = chunk.iter().map(|(k, _)| best[k]).collect();
             let items: Vec<_> = chunk.iter().map(|(k, _)| names(k)).collect();
             let known: Vec<_> = keys.iter().zip(chunk).map(|((track, _), (artist, _))| {
                 (facts.get(track).and_then(|f| f.mbid.as_deref()), artist_mbids.get(artist).map(String::as_str))
             }).collect();
             metadata_requests.push(async move {
-                let metadata = self.chart_metadata(c.kind, c.filtered(), keys, &items, &known, deadline).await;
+                let metadata = self.chart_metadata(c.kind, c.filtered(), &groups, keys, &items, &known, deadline).await;
                 (chunk, metadata)
             });
         }
@@ -572,13 +580,6 @@ impl Bot {
         let px = cell(needed as u32);
         let skip_missing = c.skip || c.rainbow;
         let mut unavailable = false;
-        // Digital releases cards already looked up (see `Bot::album_release`); a chart doesn't wait for MusicBrainz.
-        let digital = if c.kind == Kind::Album {
-            let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).collect();
-            self.db().album_releases(&albums).await.inspect_err(|e| tracing::warn!(error = ?e, "album releases read failed")).unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
         let mut make_candidates = |(chunk, metadata): (&[(i32, u32)], Arc<ChartMetadata>), remaining| {
             let mut candidates = Vec::new();
             let ChartMetadata { found, releases, groups, incomplete } = &*metadata;
@@ -586,8 +587,9 @@ impl Bot {
             for (&(k, plays), mapping) in chunk.iter().zip(found) {
                 let release = mapping["recording_mbid"].as_str().and_then(|r| releases.get(r)).unwrap_or(&Value::Null);
                 let (artist, track, album) = names(&k);
-                let (group_id, [a, b, c3, d]) = chart_covers(c.kind, album, mapping, release, groups);
-                let digital_cover = digital.get(&best[&k].1).map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
+                let (digital, album_group) = stored.get(&best[&k].1).map_or((None, None), |(r, g)| (r.as_deref(), g.as_deref()));
+                let (group_id, [a, b, c3, d]) = chart_covers(c.kind, album, album_group, mapping, release, groups);
+                let digital_cover = digital.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
                 let covers = [digital_cover, a, b, c3, d];
                 if c.filtered() && !keep(c, group_id.and_then(|id| groups.get(id)), *incomplete) {
                     continue;
@@ -710,12 +712,50 @@ fn chart_artist_mapping(mut mapping: Value, artist_mbid: Option<&str>) -> Value 
     mapping
 }
 
-type ChartMetadataKey = (Kind, bool, Vec<(i32, i32)>, Vec<(Option<String>, Option<String>)>);
+type Answers<K> = Mutex<HashMap<K, (Instant, Value)>>;
 
+/// LB's answers per item, so a chart whose ranking moved only asks about the new entries.
 #[derive(Default)]
 pub(crate) struct ChartCache {
     covers: CoverCache,
-    metadata: Mutex<HashMap<ChartMetadataKey, (Instant, Arc<ChartMetadata>)>>,
+    /// (artist, track, album) → the lookup's mapping.
+    lookups: Answers<(String, String, Option<String>)>,
+    /// Recording id → the release its page shows.
+    releases: Answers<String>,
+    /// Release group id → its record.
+    groups: Answers<String>,
+}
+
+/// The answers `cache` holds for `keys`, plus one `fetch` for the rest. Only found answers are kept, so an item
+/// without a match yet, or a failed request, is asked again by the next chart.
+async fn answers<K: Eq + std::hash::Hash + Clone, F: Future<Output = (HashMap<K, Value>, bool)>>(
+    cache: &Answers<K>, keys: impl IntoIterator<Item = K>, fetch: impl FnOnce(Vec<K>) -> F,
+) -> (HashMap<K, Value>, bool) {
+    let mut out = HashMap::new();
+    let mut missing = Vec::new();
+    {
+        let cache = cache.lock().unwrap();
+        for key in keys {
+            match crate::art::cache_get(&cache, &key) {
+                Some(value) => { out.insert(key, value); }
+                None if !missing.contains(&key) => missing.push(key),
+                None => {}
+            }
+        }
+    }
+    if missing.is_empty() {
+        return (out, false);
+    }
+    let (got, failed) = fetch(missing).await;
+    let mut cache = cache.lock().unwrap();
+    let now = Instant::now();
+    for (key, value) in got {
+        if !value.is_null() {
+            crate::art::cache_put(&mut cache, key.clone(), value.clone(), now);
+            out.insert(key, value);
+        }
+    }
+    (out, failed)
 }
 
 struct ChartMetadata {
@@ -726,22 +766,30 @@ struct ChartMetadata {
 }
 
 impl Bot {
+    #[allow(clippy::too_many_arguments)]
     async fn chart_metadata(
-        &self, kind: Kind, filtered: bool, keys: Vec<(i32, i32)>, items: &[(&str, &str, Option<&str>)],
+        &self, kind: Kind, filtered: bool, album_groups: &[Option<&str>], keys: Vec<(i32, i32)>, items: &[(&str, &str, Option<&str>)],
         known: &[(Option<&str>, Option<&str>)], deadline: tokio::time::Instant,
     ) -> Arc<ChartMetadata> {
-        let key = (kind, filtered, keys, known.iter().map(|(recording, artist)| (recording.map(str::to_owned), artist.map(str::to_owned))).collect());
-        if let Some((_, metadata)) = self.chart_cache.metadata.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < METADATA_TTL) {
-            return metadata.clone();
-        }
         let lb = &self.ingest.lb;
+        let lookup_many = |wanted: Vec<_>| async move {
+            let items: Vec<_> = wanted.iter().map(|(a, t, r): &(String, String, Option<String>)| (a.as_str(), t.as_str(), r.as_deref())).collect();
+            let (found, failed) = chart_request(deadline, lb.lookup_many(&items)).await;
+            // A lookup without a match isn't an answer to keep: it is asked again until LB has one.
+            let matched = |r: Value| if r["recording_mbid"].is_string() || r["artist_mbids"][0].is_string() { r } else { Value::Null };
+            (wanted.iter().cloned().zip(found.into_iter().map(matched)).collect::<HashMap<_, _>>(), failed)
+        };
+        let owned = |&(artist, track, album): &(&str, &str, Option<&str>)| (artist.to_owned(), track.to_owned(), album.map(str::to_owned));
         // For artists and tracks, a known recording is authoritative.
         // Album lookups still include the album name to distinguish compilations and editions.
-        let lookup: Vec<_> = items.iter().zip(known).map(|(&item, &(id, _))| {
-            if kind != Kind::Album && id.is_some() { ("", "", None) } else { item }
+        let lookup: Vec<_> = items.iter().zip(known).map(|(item, &(id, _))| {
+            (kind == Kind::Album || id.is_none()).then(|| owned(item))
+                .filter(|(artist, track, album)| crate::lb::lookup_release(artist, track, album.as_deref()).is_some())
         }).collect();
-        let (mut found, mut incomplete) = chart_request(deadline, lb.lookup_many(&lookup)).await;
-        found.resize(items.len(), Value::Null);
+        let (looked_up, mut incomplete) = answers(&self.chart_cache.lookups, lookup.iter().flatten().cloned(), lookup_many).await;
+        let mut found: Vec<Value> = lookup.iter()
+            .map(|key| key.as_ref().and_then(|key| looked_up.get(key)).cloned().unwrap_or_default())
+            .collect();
         for (mapping, &(recording, artist)) in found.iter_mut().zip(known) {
             let wrong_recording = kind != Kind::Album && recording.is_some_and(|id| {
                 mapping["recording_mbid"].as_str().is_some_and(|found| !found.eq_ignore_ascii_case(id))
@@ -751,7 +799,7 @@ impl Bot {
             }
         }
         if found.iter().any(|r| r["recording_mbid"].is_string() || r["artist_mbids"][0].is_string()) {
-            let tracks: Vec<_> = key.2.iter().map(|&(track, _)| track).collect();
+            let tracks: Vec<_> = keys.iter().map(|&(track, _)| track).collect();
             let db = self.db().clone();
             let mappings = found.clone();
             let save_deadline = deadline.min(tokio::time::Instant::now() + METADATA_REQUEST_LIMIT);
@@ -761,24 +809,27 @@ impl Bot {
                 }
             });
         }
-        let mut recordings: Vec<_> = found.iter().zip(known)
-            .filter_map(|(mapping, &(id, _))| mapping["recording_mbid"].as_str().or(id))
+        let recordings: Vec<String> = found.iter().zip(known)
+            .filter_map(|(mapping, &(id, _))| mapping["recording_mbid"].as_str().or(id).map(str::to_owned))
             .collect();
-        recordings.sort_unstable();
-        recordings.dedup();
-        let (releases, failed) = chart_request(deadline, lb.recording_releases(&recordings)).await;
+        let (releases, failed) = answers(&self.chart_cache.releases, recordings, |wanted| async move {
+            let ids: Vec<&str> = wanted.iter().map(String::as_str).collect();
+            chart_request(deadline, lb.recording_releases(&ids)).await
+        }).await;
         incomplete |= failed;
         if kind == Kind::Track {
-            let fallback: Vec<_> = items.iter().zip(known).map(|(&item, &(id, _))| {
+            let fallback: Vec<_> = items.iter().zip(known).map(|(item, &(id, _))| {
                 let missing = id.is_some_and(|id| {
                     let release = releases.get(id).unwrap_or(&Value::Null);
                     !has_cover_id(release)
                 });
-                if missing { item } else { ("", "", None) }
+                missing.then(|| owned(item))
+                    .filter(|(artist, track, album)| crate::lb::lookup_release(artist, track, album.as_deref()).is_some())
             }).collect();
-            if fallback.iter().any(|(artist, _, _)| !artist.is_empty()) {
-                let (fallback, failed) = chart_request(deadline, lb.lookup_many(&fallback)).await;
+            if fallback.iter().any(Option::is_some) {
+                let (looked_up, failed) = answers(&self.chart_cache.lookups, fallback.iter().flatten().cloned(), lookup_many).await;
                 incomplete |= failed;
+                let fallback = fallback.iter().map(|key| key.as_ref().and_then(|key| looked_up.get(key)).cloned().unwrap_or_default());
                 for ((mapping, candidate), &(id, artist)) in found.iter_mut().zip(fallback).zip(known) {
                     if crate::meta::matches_artist(&candidate, artist)
                         && candidate["recording_mbid"].as_str().is_some_and(|recording| Some(recording) == id)
@@ -796,31 +847,23 @@ impl Bot {
                 mapping["recording_mbid"] = id.into();
             }
         }
-        let groups = if filtered {
-            let mut ids: Vec<_> = found.iter().zip(items).filter_map(|(mapping, &(_, _, album))| {
+        // An album's own group cover is the one LB shows for it, so album charts always read their groups.
+        let groups = if filtered || kind == Kind::Album {
+            let ids: Vec<String> = found.iter().zip(items).enumerate().filter_map(|(i, (mapping, &(_, _, album)))| {
                 let release = mapping["recording_mbid"].as_str().and_then(|id| releases.get(id)).unwrap_or(&Value::Null);
-                chart_album_group(kind, album, mapping, release).2
+                let group = album_groups.get(i).copied().flatten();
+                chart_album_group(kind, album, group, mapping, release).2.map(str::to_owned)
             }).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            let (groups, failed) = chart_request(deadline, lb.release_groups(&ids)).await;
+            let (groups, failed) = answers(&self.chart_cache.groups, ids, |wanted| async move {
+                let ids: Vec<&str> = wanted.iter().map(String::as_str).collect();
+                chart_request(deadline, lb.release_groups(&ids)).await
+            }).await;
             incomplete |= failed;
             groups
         } else {
             HashMap::new()
         };
-        let metadata = Arc::new(ChartMetadata { found, releases, groups, incomplete });
-        if incomplete {
-            return metadata;
-        }
-        let mut cache = self.chart_cache.metadata.lock().unwrap();
-        if cache.len() >= 64
-            && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone())
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(key, (Instant::now(), metadata.clone()));
-        metadata
+        Arc::new(ChartMetadata { found, releases, groups, incomplete })
     }
 }
 
@@ -840,13 +883,21 @@ async fn chart_request<T: Default>(deadline: tokio::time::Instant, request: impl
 }
 
 
+/// Whether the track page's release and the name lookup's release are this album, and the album's release group.
+/// The group the player named for the album (`album_group`) is certain: a release of another group is a different
+/// album that shares the name, such as a cover compilation called "The Wall".
 fn chart_album_group<'a>(
-    kind: Kind, album: Option<&str>, mapping: &'a Value, release: &'a Value,
+    kind: Kind, album: Option<&str>, album_group: Option<&'a str>, mapping: &'a Value, release: &'a Value,
 ) -> (bool, bool, Option<&'a str>) {
-    let title = album.map(|title| album_key(title).to_lowercase());
-    let matches_title = |name: &Value| {
-        name.as_str().zip(title.as_ref()).is_some_and(|(name, title)| album_key(name).to_lowercase() == *title)
+    // Letters and digits only: MusicBrainz writes "E•MO•TION" for the "Emotion" a player sends. A title of symbols
+    // only ("÷") is compared whole.
+    let key = |name: &str| {
+        let name = album_key(name).to_lowercase();
+        let letters: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+        if letters.is_empty() { name } else { letters }
     };
+    let title = album.map(key).filter(|title| !title.is_empty());
+    let matches_title = |name: &Value| name.as_str().zip(title.as_ref()).is_some_and(|(name, title)| key(name) == *title);
     let lookup_title_matches = matches_title(&mapping["release_name"]);
     let page_title_matches = matches_title(&release["name"]);
     let lookup_is_album = kind != Kind::Album || lookup_title_matches
@@ -856,6 +907,10 @@ fn chart_album_group<'a>(
             .is_some_and(|(matched, page)| !matched.eq_ignore_ascii_case(page));
     let page_is_album = kind != Kind::Album || (!conflicting_group && (page_title_matches
         || (lookup_title_matches && release["name"].is_null() && same_album(mapping, release))));
+    if kind == Kind::Album && let Some(group) = album_group {
+        let in_group = |v: &Value| v["release_group_mbid"].as_str().is_none_or(|g| g.eq_ignore_ascii_case(group));
+        return (page_is_album && in_group(release), lookup_is_album && in_group(mapping), Some(group));
+    }
     let group_id = (if page_is_album { release["release_group_mbid"].as_str() } else { None })
         .or_else(|| if lookup_is_album { mapping["release_group_mbid"].as_str() } else { None });
     (page_is_album, lookup_is_album, group_id)
@@ -866,9 +921,10 @@ fn has_cover_id(metadata: &Value) -> bool {
 }
 
 fn chart_covers<'a>(
-    kind: Kind, album: Option<&str>, mapping: &'a Value, release: &'a Value, groups: &HashMap<String, Value>,
+    kind: Kind, album: Option<&str>, album_group: Option<&'a str>, mapping: &'a Value, release: &'a Value,
+    groups: &HashMap<String, Value>,
 ) -> (Option<&'a str>, [Option<String>; 4]) {
-    let (page_is_album, lookup_is_album, group_id) = chart_album_group(kind, album, mapping, release);
+    let (page_is_album, lookup_is_album, group_id) = chart_album_group(kind, album, album_group, mapping, release);
     let group_cover = group_id.and_then(|id| groups.get(id)).and_then(cover_url);
     let group_front = group_id.and_then(|id| crate::names::uuid(&Value::String(id.to_owned())))
         .map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"));
@@ -1079,6 +1135,30 @@ mod tests {
     }
 
 
+    #[test]
+    fn an_album_shows_only_covers_of_the_group_the_player_named() {
+        let (group, other) = ("f2026101-945b-3d05-9ef4-aa718fc3feef", "78e1e9c9-ba17-4937-ad41-5d53d6bc44b0");
+        let page = serde_json::json!({"name": "The Wall", "mbid": "081823f7-573c-43e9-a25a-541ecc832706", "release_group_mbid": other});
+        let groups = HashMap::from([(group.to_owned(),
+            serde_json::json!({"caa_release_mbid": "57af82e7-3bea-4789-ab4f-d2084555c2fb", "caa_id": 20640052040_i64}))]);
+        let (id, covers) = chart_covers(Kind::Album, Some("The Wall"), Some(group), &Value::Null, &page, &groups);
+        assert_eq!(id, Some(group));
+        assert_eq!(covers.into_iter().flatten().collect::<Vec<_>>(), [
+            "https://coverartarchive.org/release/57af82e7-3bea-4789-ab4f-d2084555c2fb/20640052040-1200.jpg".to_owned(),
+            format!("https://coverartarchive.org/release-group/{group}/front-1200"),
+        ], "the other group's release with the same title is not this album");
+    }
+
+    #[test]
+    fn album_titles_match_without_punctuation() {
+        let page = serde_json::json!({"name": "E•MO•TION", "caa_release_mbid": "9a252c10-8c68-47bb-913a-26c90dba8b2e", "caa_id": 11611145608_i64});
+        let (_, covers) = chart_covers(Kind::Album, Some("Emotion"), None, &Value::Null, &page, &HashMap::new());
+        assert!(covers[1].is_some());
+        let page = serde_json::json!({"name": "÷", "caa_release_mbid": "9a252c10-8c68-47bb-913a-26c90dba8b2e", "caa_id": 1_i64});
+        let (_, covers) = chart_covers(Kind::Album, Some("÷"), None, &Value::Null, &page, &HashMap::new());
+        assert!(covers[1].is_some(), "a title of symbols only still matches itself");
+    }
+
     #[tokio::test]
     async fn known_artist_rejects_namesake_recordings_before_display_and_storage() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
@@ -1100,19 +1180,19 @@ mod tests {
             "caa_release_mbid":ARTIST_A,"caa_id":42}}}).to_string();
         let lookup: &'static str = Box::leak(lookup.into_boxed_str());
         let releases: &'static str = Box::leak(releases.into_boxed_str());
-        let responses = Box::leak(vec![(200, 10, lookup), (200, 10, releases), (200, 10, lookup)].into_boxed_slice());
+        let responses = Box::leak(vec![(200, 10, lookup), (200, 10, releases)].into_boxed_slice());
         let (addr, server) = crate::lb::tests::fake_lb(responses).await;
         let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         let items = [("Chart Artist Rejection", "Shared Title", None)];
         let deadline = tokio::time::Instant::now() + COVER_BUDGET;
-        // A later known artist must not reuse an earlier unverified name match from the cache.
-        let unverified = bot.chart_metadata(Kind::Artist, false, vec![(entry.track,0)], &items, &[(None,None)], deadline).await;
+        // A cached name match is checked against a later known artist like a fresh one.
+        let unverified = bot.chart_metadata(Kind::Artist, false, &[], vec![(entry.track,0)], &items, &[(None,None)], deadline).await;
         assert_eq!(unverified.found[0]["recording_mbid"], RECORDING_A);
-        let verified = bot.chart_metadata(Kind::Artist, false, vec![(entry.track,0)], &items, &[(None,Some(ARTIST_B))], deadline).await;
+        let verified = bot.chart_metadata(Kind::Artist, false, &[], vec![(entry.track,0)], &items, &[(None,Some(ARTIST_B))], deadline).await;
         assert!(!verified.incomplete);
         assert!(verified.found[0].is_null());
         assert!(verified.releases.is_empty());
-        let (_, covers) = chart_covers(Kind::Artist, None, &verified.found[0], &Value::Null, &verified.groups);
+        let (_, covers) = chart_covers(Kind::Artist, None, None, &verified.found[0], &Value::Null, &verified.groups);
         assert!(covers.iter().all(Option::is_none));
         let photo = chart_artist_mapping(verified.found[0].clone(), Some(ARTIST_B));
         assert_eq!(photo["artist_mbids"][0], ARTIST_B);
@@ -1124,8 +1204,7 @@ mod tests {
         crate::meta::save_found(&db, &[entry.track], &[right]).await?;
         assert_eq!(db.track_facts(&[entry.track]).await?[&entry.track].mbid.as_deref(), Some(RECORDING_B));
         let seen = server.await?;
-        assert_eq!(seen.len(), 3);
-        assert!(seen[2].1.starts_with("/1/metadata/lookup/"), "new artist identity must invalidate the unverified cache entry");
+        assert_eq!(seen.len(), 2, "the second chart reuses the cached answer");
         Ok(())
     }
 
@@ -1142,7 +1221,7 @@ mod tests {
         }"#;
         let (addr, server) = crate::lb::tests::fake_lb(&[(200, 10, RELEASES)]).await;
         let bot = crate::meta::tests::bot(db, crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
-        let metadata = bot.chart_metadata(Kind::Artist, false, vec![(1,0),(2,0)],
+        let metadata = bot.chart_metadata(Kind::Artist, false, &[], vec![(1,0),(2,0)],
             &[("Same Artist","Same Song",None),("Same Artist","Same Song",None)],
             &[(Some(A), None),(Some(B), None)], tokio::time::Instant::now()+Duration::from_secs(3)).await;
         assert!(!metadata.incomplete);
@@ -1163,20 +1242,20 @@ mod tests {
         let release = "e97f805a-ab48-4c52-855e-07049142113d";
         let group = "e97f805a-ab48-4c52-855e-07049142113e";
         let page = serde_json::json!({"mbid": release, "name": album, "release_group_mbid": group});
-        let (_, covers) = chart_covers(Kind::Album, Some(album), &Value::Null, &page, &HashMap::new());
+        let (_, covers) = chart_covers(Kind::Album, Some(album), None, &Value::Null, &page, &HashMap::new());
         let links: Vec<_> = covers.into_iter().flatten().map(|url| thumb(&url, 154)).collect();
         assert_eq!(links, [
             format!("https://coverartarchive.org/release/{release}/front-250"),
             format!("https://coverartarchive.org/release-group/{group}/front-250"),
         ]);
-        let (_, covers) = chart_covers(Kind::Album, Some("Compilation"), &Value::Null, &page, &HashMap::new());
+        let (_, covers) = chart_covers(Kind::Album, Some("Compilation"), None, &Value::Null, &page, &HashMap::new());
         assert!(covers.into_iter().all(|url| url.is_none()));
         let original = serde_json::json!({"release_name":album, "release_mbid":release, "release_group_mbid":group});
-        let (matched_group, covers) = chart_covers(Kind::Album, Some("Compilation"), &original, &page, &HashMap::new());
+        let (matched_group, covers) = chart_covers(Kind::Album, Some("Compilation"), None, &original, &page, &HashMap::new());
         assert!(matched_group.is_none());
         assert!(covers.into_iter().all(|url| url.is_none()));
         let same_release = serde_json::json!({"release_mbid":release, "caa_release_mbid":release, "caa_id": 42});
-        let (_, covers) = chart_covers(Kind::Album, Some(album), &same_release, &page, &HashMap::new());
+        let (_, covers) = chart_covers(Kind::Album, Some(album), None, &same_release, &page, &HashMap::new());
         assert_eq!(covers[2], cover_url(&same_release));
     }
 
@@ -1204,7 +1283,7 @@ mod tests {
         let mut blocker = db.0.begin().await?;
         sqlx::query("SELECT id FROM tracks WHERE id = $1 FOR UPDATE").bind(track).fetch_one(&mut *blocker).await?;
         let metadata = tokio::time::timeout(Duration::from_secs(2), bot.chart_metadata(
-            Kind::Track, false, vec![(track, 0)], &[("Chart Mapping Write Test", &title, None)], &[(None, None)],
+            Kind::Track, false, &[], vec![(track, 0)], &[("Chart Mapping Write Test", &title, None)], &[(None, None)],
             tokio::time::Instant::now() + COVER_BUDGET,
         )).await;
         blocker.rollback().await?;
@@ -1254,17 +1333,17 @@ mod tests {
             anyhow::Ok(())
         });
         let cached_miss = bot.chart_metadata(
-            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[(None, None)],
+            Kind::Track, false, &[], vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[(None, None)],
             tokio::time::Instant::now() + COVER_BUDGET,
         ).await;
         assert!(!cached_miss.incomplete);
         assert!(cached_miss.found[0]["recording_mbid"].is_null());
         let metadata = bot.chart_metadata(
-            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[(Some(id), None)],
+            Kind::Track, false, &[], vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[(Some(id), None)],
             tokio::time::Instant::now() + COVER_BUDGET,
         ).await;
         assert!(!metadata.incomplete);
-        let (_, covers) = chart_covers(Kind::Track, None, &metadata.found[0], &metadata.releases[id], &metadata.groups);
+        let (_, covers) = chart_covers(Kind::Track, None, None, &metadata.found[0], &metadata.releases[id], &metadata.groups);
         assert_eq!(covers.into_iter().flatten().collect::<Vec<_>>(), [
             format!("https://coverartarchive.org/release/{cover_id}/42-1200.jpg"),
             format!("https://coverartarchive.org/release/{release_id}/front-1200"),
@@ -1782,12 +1861,12 @@ mod tests {
             ("original".into(), serde_json::json!({"date": "1999"})),
             ("remake".into(), serde_json::json!({"date": "2024"})),
         ]);
-        let (group, covers) = chart_covers(Kind::Album, Some("Same Title"), &lookup, &page, &groups);
+        let (group, covers) = chart_covers(Kind::Album, Some("Same Title"), None, &lookup, &page, &groups);
         assert_eq!(group, Some("original"));
         assert!(covers[1].is_none());
         assert!(covers[2].as_deref().unwrap().contains(&format!("/{r1}/")));
         assert!(keep(&parse(Kind::Album, "r:1999").0, group.and_then(|id| groups.get(id)), false));
-        assert_eq!(chart_album_group(Kind::Track, Some("Same Title"), &lookup, &page).2, Some("remake"));
+        assert_eq!(chart_album_group(Kind::Track, Some("Same Title"), None, &lookup, &page).2, Some("remake"));
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub struct Art {
 /// For each in-memory cache: card images and tags, popularity.
 pub(crate) const ART_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 const ART_CACHE_MAX: usize = 10_000;
+/// How long a card waits for its image before showing what it already knows.
+const ART_WAIT: Duration = Duration::from_secs(2);
 
 impl Bot {
     /// Card image and tags, from the cache or `fetch_art`. An error doesn't break the card and isn't cached.
@@ -41,10 +43,18 @@ impl Bot {
                     Kind::Track => ("track", &mapping["recording_mbid"], crate::lb::cover_url(&mapping)),
                 };
                 let fallback = Art { cover, tags: None, url: mbid.as_str().map(|id| crate::lb::page_url(page, id)) };
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key),
-                ).await.unwrap_or(fallback)
+                let found = if let Some(bot) = self.me.upgrade() {
+                    // MusicBrainz plus an Apple page often take more than the wait; the lookup still finishes and
+                    // fills the cache, so the next card has it instead of timing out again.
+                    let (artist, track, album) = (artist.to_owned(), track.map(str::to_owned), album.map(str::to_owned));
+                    let task = tokio::spawn(async move {
+                        bot.fetch_art_cached(kind, &artist, track.as_deref(), album.as_deref(), mapping, key, name_key).await
+                    });
+                    tokio::time::timeout(ART_WAIT, task).await.ok().and_then(Result::ok)
+                } else {
+                    tokio::time::timeout(ART_WAIT, self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key)).await.ok()
+                };
+                found.unwrap_or(fallback)
             }
         };
         // Without an id the title still links somewhere: a ListenBrainz search.
@@ -284,6 +294,33 @@ mod tests {
         assert_eq!(art.url, Some(crate::lb::page_url("track", track_id)));
         assert!(bot.art_cache.lock().unwrap().is_empty());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_slow_art_lookup_still_fills_the_cache() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = Arc::new_cyclic(|me| crate::bot::Bot { me: me.clone(), ..crate::meta::tests::bot(db, lb) });
+        let (track, release) = ("e97f805a-ab48-4c52-855e-07049142113d", "e97f805a-ab48-4c52-855e-07049142113f");
+        let body = format!(r#"{{"{track}":{{"release":{{"caa_release_mbid":"{release}","caa_id":7}}}}}}"#);
+        let server = tokio::spawn(async move {
+            reply_after(listener, async { tokio::time::sleep(ART_WAIT + Duration::from_millis(300)).await; Ok(()) }, &body).await
+        });
+        let mapping = serde_json::json!({"recording_mbid": track});
+        let first = bot.art(Kind::Track, "Artist", Some("Track"), None, mapping.clone()).await;
+        assert_eq!(first.cover, None, "the card must not wait for the slow lookup");
+        server.await??;
+        let cached = format!("https://coverartarchive.org/release/{release}/7-1200.jpg");
+        for _ in 0..50 {
+            if bot.art(Kind::Track, "Artist", Some("Track"), None, mapping.clone()).await.cover.as_deref() == Some(cached.as_str()) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the finished lookup was not cached");
     }
 
     #[test]
