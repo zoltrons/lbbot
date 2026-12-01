@@ -654,12 +654,17 @@ impl Ingest {
                 // A second that fills a page: read the one page the API gives for it, then go on after it. The rest of
                 // that second is only in an export, which needs the account's token, long gone after its import.
                 // After `cursor = ts` the second's fractional listens can fill a page again: then step one more
-                // second, so the cursor always moves on.
+                // second, so the cursor always moves on. The pager drops listens in the cursor's own second, so
+                // that second's fractional listens are read here; its whole-second ones no request can return.
                 Err(error) if let Some(&PagingLimit::SaturatedSecond(ts)) = error.downcast_ref() => {
                     let page = self.lb.listens_after(&user.lb_name, cursor.max(ts - 1), Prio::Background, &mut None).await?;
                     read += self.db.intern(&page).await?.len();
                     tracing::warn!(user_id, second = ts, "credited artists: read only the first page of a full second");
-                    cursor = if ts > cursor { ts } else { cursor + 1 };
+                    cursor = if ts > cursor { ts } else {
+                        let next = self.lb.listens_after(&user.lb_name, cursor + 1, Prio::Background, &mut None).await?;
+                        read += self.db.intern(&next).await?.len();
+                        cursor + 1
+                    };
                 }
                 result => { result?; break; }
             }
@@ -1250,25 +1255,29 @@ mod tests {
             let listen = format!(r#"{{"listened_at":{ts},"track_metadata":{{"artist_name":"Full Second","track_name":"Same"}}}}"#);
             Box::leak(format!(r#"{{"payload":{{"listens":[{}]}}}}"#, vec![listen; crate::lb::PAGE].join(",")).into_boxed_str())
         };
-        const LAST: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"Scan Main","track_name":"After",
+        // In the second after the cursor steps to: the pager alone would drop it.
+        const LAST: &str = r#"{"payload":{"listens":[{"listened_at":101.5,"track_metadata":{"artist_name":"Scan Main","track_name":"After",
             "mbid_mapping":{"artists":[{"artist_credit_name":"Scan Main"},{"artist_credit_name":"Scan Guest"}],
             "recording_name":"After","recording_mbid":"5da64f24-f9a1-4800-aaee-000000000301"}}}]}}"#;
         let (whole, fraction) = (page("100"), page("100.5"));
-        // Reads: the second fills a page (twice, as the pager meets it), its one page; the fraction, its one page; the rest.
-        let responses: &'static [(u16, u32, &'static str)] = Box::leak(Box::new(
-            [(200, 50, whole), (200, 50, whole), (200, 50, whole), (200, 50, fraction), (200, 50, fraction), (200, 50, LAST)]));
+        // Reads: the second fills a page (twice, as the pager meets it), its one page; the fraction, its one page, the
+        // next second's page; the rest.
+        let responses: &'static [(u16, u32, &'static str)] = Box::leak(Box::new([(200, 50, whole), (200, 50, whole),
+            (200, 50, whole), (200, 50, fraction), (200, 50, fraction), (200, 50, LAST), (200, 50, LAST)]));
         let (addr, server) = crate::lb::tests::fake_lb(responses).await;
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        // Credits outlive accounts: a row from an earlier run would make the check below pass without a read.
+        sqlx::query("DELETE FROM track_credits WHERE recording = '5da64f24-f9a1-4800-aaee-000000000301'").execute(&db.0).await?;
         let id = db.upsert_user(354, "credit-scan", "token").await?;
         db.finish_index(id).await?;
         sqlx::query("UPDATE users SET credits_scanned = false WHERE id = $1").bind(id).execute(&db.0).await?;
         let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         ingest.scan_credits(id).await?;
-        assert_eq!(server.await?.len(), 6);
         assert!(!db.unscanned_credit_users().await?.contains(&id));
         let credited: i64 = sqlx::query_scalar("SELECT count(*) FROM track_credits WHERE recording = '5da64f24-f9a1-4800-aaee-000000000301'")
             .fetch_one(&db.0).await?;
         assert_eq!(credited, 1, "the listen after the full seconds was read");
+        assert_eq!(server.await?.len(), 7);
         db.delete_user(id).await?;
         Ok(())
     }
