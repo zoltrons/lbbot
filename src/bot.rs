@@ -1063,6 +1063,11 @@ impl Bot {
                     return Ok(crate::hist::roster_pending());
                 }
                 let mut art = art;
+                // An artist photo (MusicBrainz, then Apple Music) often takes longer than the card waits on a cold
+                // cache; the playing album's cover stands in meanwhile. A typed name has no mapping, so no cover.
+                if kind == Kind::Artist && art.cover.is_none() {
+                    art.cover = crate::lb::cover_url(&now.1);
+                }
                 let counts = async {
                     tokio::try_join!(self.db().who_knows(kind, id, guild), self.db().plays(kind, id, user.id, global))
                 };
