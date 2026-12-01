@@ -1,0 +1,423 @@
+//! In-memory telemetry: a `tracing` layer keeps the latest log lines and the duration of every span
+//! (commands, Discord and outside HTTP requests, database queries) for the MCP server to read.
+//!
+//! shortcut: everything lives in two ring buffers and is lost on restart; stdout logs stay the
+//! durable record. Upgrade to an OTLP exporter if history beyond the buffers is needed.
+
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    fmt::Write as _,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use jiff::Timestamp;
+use serde::Serialize;
+use tracing::{Event, Level, Subscriber, field::{Field, Visit}, span};
+use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
+
+const MAX_LOGS: usize = 5_000;
+const MAX_SPANS: usize = 20_000;
+/// What the recorder keeps, independent of RUST_LOG: sqlx logs every query's time at debug.
+pub const FILTER: &str = "info,sqlx::query=debug,rmcp=warn";
+
+#[derive(Clone, Serialize)]
+pub struct Log {
+    pub at: Timestamp,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+    /// The trace (root span id) the line was written in, for `trace`.
+    pub trace: Option<u64>,
+    /// The innermost span, as "name label".
+    pub span: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SpanRecord {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub trace: u64,
+    pub name: String,
+    /// What a span is about: the command, request route or query summary.
+    pub label: String,
+    pub fields: String,
+    pub at: Timestamp,
+    pub ms: f64,
+    /// A warning or error was logged inside it.
+    pub error: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ShardInfo {
+    pub state: String,
+    pub latency_ms: Option<u128>,
+    pub recent_ms: Vec<u128>,
+    pub updated: Timestamp,
+}
+
+#[derive(Default)]
+struct State {
+    logs: VecDeque<Log>,
+    spans: VecDeque<SpanRecord>,
+    shards: BTreeMap<u32, ShardInfo>,
+    gateway: HashMap<&'static str, u64>,
+}
+
+pub struct Recorder {
+    state: Mutex<State>,
+    started: Instant,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+static RECORDER: OnceLock<Recorder> = OnceLock::new();
+
+pub fn recorder() -> &'static Recorder {
+    RECORDER.get_or_init(|| Recorder {
+        state: Mutex::default(),
+        started: Instant::now(),
+        next_id: 1.into(),
+    })
+}
+
+/// The layer to add to the subscriber; filter it with [`FILTER`].
+pub fn layer() -> Capture {
+    recorder();
+    Capture
+}
+
+pub struct Capture;
+
+/// Kept in each open span's extensions.
+struct Open {
+    id: u64,
+    parent: Option<u64>,
+    trace: u64,
+    start: Instant,
+    at: Timestamp,
+    fields: Fields,
+    error: bool,
+}
+
+#[derive(Default)]
+struct Fields {
+    label: Option<String>,
+    text: String,
+    message: String,
+    elapsed_secs: Option<f64>,
+    summary: Option<String>,
+}
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.put(field.name(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.put(field.name(), value.to_owned());
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        if field.name() == "elapsed_secs" {
+            self.elapsed_secs = Some(value);
+        }
+        self.put(field.name(), value.to_string());
+    }
+}
+
+impl Fields {
+    fn put(&mut self, name: &str, value: String) {
+        match name {
+            "message" => self.message = value,
+            // The full SQL; the four-word summary is enough to group queries.
+            "db.statement" | "elapsed" | "elapsed_secs" | "slow_threshold" => {}
+            "summary" => self.summary = Some(value),
+            // Discord paths carry interaction tokens and channel ids: keep only the route.
+            "path" | "route" => {
+                let route = route(&value);
+                self.label.get_or_insert_with(|| route.clone());
+                self.push(name, &route);
+            }
+            "cmd" => {
+                self.label = Some(value.clone());
+                self.push(name, &value);
+            }
+            _ => self.push(name, &value),
+        }
+    }
+
+    fn push(&mut self, name: &str, value: &str) {
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        let _ = write!(self.text, "{name}={value}");
+    }
+}
+
+/// A URL path with ids, tokens and usernames replaced, e.g. `/1/user/{user}/listens`. One digit is an API version, not an id.
+pub fn route(path: &str) -> String {
+    let mut after_user = false;
+    let segments: Vec<&str> = path.split('/').map(|segment| {
+        let template = if after_user && !segment.is_empty() {
+            "{user}"
+        } else if segment.len() > 1 && segment.bytes().all(|b| b.is_ascii_digit()) {
+            "{id}"
+        } else if segment.len() == 36 && segment.bytes().filter(|&b| b == b'-').count() == 4 {
+            "{mbid}"
+        } else if segment.len() >= 40 {
+            "{token}"
+        } else {
+            segment
+        };
+        after_user = segment == "user";
+        template
+    }).collect();
+    segments.join("/")
+}
+
+fn push<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
+    if queue.len() == max {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else { return };
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        let parent = span.parent().and_then(|p| p.extensions().get::<Open>().map(|o| (o.id, o.trace)));
+        let own = recorder().next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        span.extensions_mut().insert(Open {
+            id: own,
+            parent: parent.map(|p| p.0),
+            trace: parent.map_or(own, |p| p.1),
+            start: Instant::now(),
+            at: Timestamp::now(),
+            fields,
+            error: false,
+        });
+    }
+
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id)
+            && let Some(open) = span.extensions_mut().get_mut::<Open>()
+        {
+            values.record(&mut open.fields);
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let meta = event.metadata();
+        let warn = *meta.level() <= Level::WARN;
+        let mut trace = None;
+        let mut current = None;
+        let mut parent = None;
+        if let Some(scope) = ctx.event_scope(event) {
+            for (depth, span) in scope.enumerate() {
+                let mut ext = span.extensions_mut();
+                let Some(open) = ext.get_mut::<Open>() else { continue };
+                if depth == 0 {
+                    current = Some(format!("{} {}", span.name(), open.fields.label.as_deref().unwrap_or_default()).trim_end().to_owned());
+                    parent = Some(open.id);
+                }
+                trace = Some(open.trace);
+                open.error |= warn;
+            }
+        }
+        let now = Timestamp::now();
+        let mut state = recorder().state.lock().unwrap();
+        // A query's time becomes a span of its own, so it shows under the command that ran it.
+        if meta.target() == "sqlx::query"
+            && let Some(secs) = fields.elapsed_secs
+        {
+            let id = recorder().next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ms = secs * 1000.0;
+            let record = SpanRecord {
+                id,
+                parent,
+                trace: trace.unwrap_or(id),
+                name: "db".into(),
+                label: fields.summary.clone().unwrap_or_default(),
+                fields: fields.text.clone(),
+                at: now.checked_sub(Duration::from_secs_f64(secs)).unwrap_or(now),
+                ms,
+                error: warn,
+            };
+            push(&mut state.spans, record, MAX_SPANS);
+            if !warn {
+                return;
+            }
+        }
+        let mut message = fields.message;
+        if let Some(summary) = fields.summary {
+            let _ = write!(message, " summary={summary}");
+        }
+        if !fields.text.is_empty() {
+            let _ = write!(message, " {}", fields.text);
+        }
+        let log = Log { at: now, level: meta.level().to_string(), target: meta.target().to_owned(), message, trace, span: current };
+        push(&mut state.logs, log, MAX_LOGS);
+    }
+
+    fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(&id) else { return };
+        let Some(open) = span.extensions_mut().remove::<Open>() else { return };
+        let record = SpanRecord {
+            id: open.id,
+            parent: open.parent,
+            trace: open.trace,
+            name: span.name().to_owned(),
+            label: open.fields.label.unwrap_or_default(),
+            fields: open.fields.text,
+            at: open.at,
+            ms: open.start.elapsed().as_secs_f64() * 1000.0,
+            error: open.error,
+        };
+        push(&mut recorder().state.lock().unwrap().spans, record, MAX_SPANS);
+    }
+}
+
+/// The trace id telemetry gives `span`, for pointing at it from outside.
+pub fn trace_id(span: &tracing::Span) -> Option<u64> {
+    span.with_subscriber(|(id, dispatch)| {
+        let registry = dispatch.downcast_ref::<tracing_subscriber::Registry>()?;
+        registry.span(id)?.extensions().get::<Open>().map(|o| o.trace)
+    }).flatten()
+}
+
+/// Count a gateway event by type.
+pub fn gateway_event(kind: &'static str) {
+    *recorder().state.lock().unwrap().gateway.entry(kind).or_default() += 1;
+}
+
+pub fn shard(shard: &twilight_gateway::Shard) {
+    let latency = shard.latency();
+    let info = ShardInfo {
+        state: format!("{:?}", shard.state()),
+        latency_ms: latency.average().map(|d| d.as_millis()),
+        recent_ms: latency.recent().iter().filter(|d| **d != Duration::MAX).map(Duration::as_millis).collect(),
+        updated: Timestamp::now(),
+    };
+    recorder().state.lock().unwrap().shards.insert(shard.id().number(), info);
+}
+
+#[derive(Serialize)]
+pub struct Timing {
+    pub name: String,
+    pub label: String,
+    pub count: usize,
+    pub errors: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub total_ms: f64,
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let rank = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    (sorted[rank] * 10.0).round() / 10.0
+}
+
+impl Recorder {
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub fn logs(&self, keep: impl Fn(&Log) -> bool, limit: usize) -> Vec<Log> {
+        let state = self.state.lock().unwrap();
+        let mut out: Vec<Log> = state.logs.iter().rev().filter(|l| keep(l)).take(limit).cloned().collect();
+        out.reverse();
+        out
+    }
+
+    pub fn spans(&self, keep: impl Fn(&SpanRecord) -> bool) -> Vec<SpanRecord> {
+        self.state.lock().unwrap().spans.iter().filter(|s| keep(s)).cloned().collect()
+    }
+
+    /// Percentiles per (span name, label), the most total time first.
+    pub fn timings(&self, keep: impl Fn(&SpanRecord) -> bool) -> Vec<Timing> {
+        let mut groups: HashMap<(String, String), (Vec<f64>, usize)> = HashMap::new();
+        for span in self.state.lock().unwrap().spans.iter().filter(|s| keep(s)) {
+            let group = groups.entry((span.name.clone(), span.label.clone())).or_default();
+            group.0.push(span.ms);
+            group.1 += usize::from(span.error);
+        }
+        let mut out: Vec<Timing> = groups.into_iter().map(|((name, label), (mut ms, errors))| {
+            ms.sort_by(f64::total_cmp);
+            Timing {
+                name,
+                label,
+                count: ms.len(),
+                errors,
+                p50_ms: percentile(&ms, 0.5),
+                p95_ms: percentile(&ms, 0.95),
+                p99_ms: percentile(&ms, 0.99),
+                max_ms: percentile(&ms, 1.0),
+                total_ms: ms.iter().sum::<f64>().round(),
+            }
+        }).collect();
+        out.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
+        out
+    }
+
+    pub fn shards(&self) -> BTreeMap<u32, ShardInfo> {
+        self.state.lock().unwrap().shards.clone()
+    }
+
+    pub fn gateway_events(&self) -> BTreeMap<&'static str, u64> {
+        self.state.lock().unwrap().gateway.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    pub fn buffered(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap();
+        (state.logs.len(), state.spans.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[test]
+    fn routes_hide_ids_tokens_and_users() {
+        assert_eq!(route("/api/v10/interactions/1234567890/aW50ZXJhY3Rpb246MTIzNDU2Nzg5MDpBQkNERUZHSElKS0xNTk9Q/callback"), "/api/v10/interactions/{id}/{token}/callback");
+        assert_eq!(route("channels/987/messages"), "channels/{id}/messages");
+        assert_eq!(route("/1/user/some user/listens"), "/1/user/{user}/listens");
+        assert_eq!(route("/ws/2/release-group/0383dadf-2a4e-4d10-a46a-e9e041da8eb3"), "/ws/2/release-group/{mbid}");
+        assert_eq!(route("/"), "/");
+    }
+
+    #[test]
+    fn spans_time_nest_and_carry_errors() {
+        let subscriber = tracing_subscriber::registry().with(layer());
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!("command", cmd = "telemetry_test", via = "test");
+            outer.in_scope(|| {
+                tracing::info_span!("request", path = "/channels/42/messages").in_scope(|| {
+                    tracing::warn!("rate limited");
+                });
+                tracing::debug!(target: "sqlx::query", summary = "SELECT 1", elapsed_secs = 0.25, "query");
+            });
+        });
+        let root = recorder().spans(|s| s.label == "telemetry_test")[0].id;
+        let spans = recorder().spans(|s| s.trace == root);
+        let command = spans.iter().find(|s| s.name == "command").unwrap();
+        let request = spans.iter().find(|s| s.name == "request").unwrap();
+        let db = spans.iter().find(|s| s.name == "db").unwrap();
+        assert_eq!(request.label, "/channels/{id}/messages");
+        assert_eq!(request.parent, Some(command.id));
+        assert!(request.error && command.error, "a warning marks the span and its parents");
+        assert_eq!((db.label.as_str(), db.parent, db.ms), ("SELECT 1", Some(command.id), 250.0));
+        let logs = recorder().logs(|l| l.trace == Some(command.id), 10);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].span.as_deref(), Some("request /channels/{id}/messages"));
+        let timing = recorder().timings(|s| s.trace == command.id);
+        assert!(timing.iter().any(|t| t.name == "db" && t.count == 1 && t.p99_ms == 250.0));
+    }
+}

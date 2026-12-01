@@ -51,7 +51,7 @@ Every hour the bot changes its avatar to an album cover from a random user's rec
 
 ## Logs
 
-The bot writes logs to standard output, and the person running it decides how long they are kept. A log line for a text command has the command's name and a short keyed hash of your Discord user ID. It doesn't include what you typed or what the bot replied. Background jobs log your internal user number, and the hourly avatar change logs the chosen user's ListenBrainz username and album, which are public on ListenBrainz.
+The bot writes logs to standard output, and the person running it decides how long they are kept. It also keeps the latest log lines and the duration of recent commands and requests in memory, which the operator can read through the optional MCP server. These hold the same information as the logs, plus command names, request routes with ids, usernames and tokens replaced by placeholders, and the first words of database queries. They are gone when the bot restarts. A log line for a text command has the command's name and a short keyed hash of your Discord user ID. It doesn't include what you typed or what the bot replied. Background jobs log your internal user number, and the hourly avatar change logs the chosen user's ListenBrainz username and album, which are public on ListenBrainz.
 
 ## How long data is kept
 
