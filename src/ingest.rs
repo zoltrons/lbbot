@@ -653,11 +653,13 @@ impl Ingest {
             match complete {
                 // A second that fills a page: read the one page the API gives for it, then go on after it. The rest of
                 // that second is only in an export, which needs the account's token, long gone after its import.
-                Err(error) if let Some(&PagingLimit::SaturatedSecond(ts)) = error.downcast_ref() && ts > cursor => {
-                    let page = self.lb.listens_after(&user.lb_name, ts - 1, Prio::Background, &mut None).await?;
+                // After `cursor = ts` the second's fractional listens can fill a page again: then step one more
+                // second, so the cursor always moves on.
+                Err(error) if let Some(&PagingLimit::SaturatedSecond(ts)) = error.downcast_ref() => {
+                    let page = self.lb.listens_after(&user.lb_name, cursor.max(ts - 1), Prio::Background, &mut None).await?;
                     read += self.db.intern(&page).await?.len();
                     tracing::warn!(user_id, second = ts, "credited artists: read only the first page of a full second");
-                    cursor = ts;
+                    cursor = if ts > cursor { ts } else { cursor + 1 };
                 }
                 result => { result?; break; }
             }
@@ -1235,6 +1237,38 @@ mod tests {
         assert!(matches!(ingest.update(&user, crate::lb::Prio::Command).await?, super::Refresh::Skipped));
         assert_eq!(ingest.sync(&user).await?, (0, super::SyncStatus::Current));
         assert_eq!(server.await?.len(), 4);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    /// A second that fills a page, then its fractional listens filling another: the credit scan reads the page the
+    /// API gives for each, goes on after them, and marks the account done.
+    #[tokio::test]
+    async fn credit_scan_reads_on_past_full_seconds() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let page = |ts: &str| -> &'static str {
+            let listen = format!(r#"{{"listened_at":{ts},"track_metadata":{{"artist_name":"Full Second","track_name":"Same"}}}}"#);
+            Box::leak(format!(r#"{{"payload":{{"listens":[{}]}}}}"#, vec![listen; crate::lb::PAGE].join(",")).into_boxed_str())
+        };
+        const LAST: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"Scan Main","track_name":"After",
+            "mbid_mapping":{"artists":[{"artist_credit_name":"Scan Main"},{"artist_credit_name":"Scan Guest"}],
+            "recording_name":"After","recording_mbid":"5da64f24-f9a1-4800-aaee-000000000301"}}}]}}"#;
+        let (whole, fraction) = (page("100"), page("100.5"));
+        // Reads: the second fills a page (twice, as the pager meets it), its one page; the fraction, its one page; the rest.
+        let responses: &'static [(u16, u32, &'static str)] = Box::leak(Box::new(
+            [(200, 50, whole), (200, 50, whole), (200, 50, whole), (200, 50, fraction), (200, 50, fraction), (200, 50, LAST)]));
+        let (addr, server) = crate::lb::tests::fake_lb(responses).await;
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(354, "credit-scan", "token").await?;
+        db.finish_index(id).await?;
+        sqlx::query("UPDATE users SET credits_scanned = false WHERE id = $1").bind(id).execute(&db.0).await?;
+        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        ingest.scan_credits(id).await?;
+        assert_eq!(server.await?.len(), 6);
+        assert!(!db.unscanned_credit_users().await?.contains(&id));
+        let credited: i64 = sqlx::query_scalar("SELECT count(*) FROM track_credits WHERE recording = '5da64f24-f9a1-4800-aaee-000000000301'")
+            .fetch_one(&db.0).await?;
+        assert_eq!(credited, 1, "the listen after the full seconds was read");
         db.delete_user(id).await?;
         Ok(())
     }
