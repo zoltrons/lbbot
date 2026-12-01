@@ -40,7 +40,8 @@ pub(crate) struct Hist {
     pub listens: i32,
     /// The artist of each track.
     pub artist: HashMap<i32, i32>,
-    /// Each track's other credited artists: (base artist, exact identity or the base artist). A listen counts for them too.
+    /// Each recording identity's other credited artists: (base artist, exact identity or the base artist). A listen
+    /// counts for them too.
     pub credits: HashMap<i32, Vec<(i32, i32)>>,
     /// Counting keys may merge unambiguous legacy names; the entries retain their exact metadata IDs.
     pub artist_keys: HashMap<i32, i32>,
@@ -83,7 +84,7 @@ impl Hist {
     /// Every credited artist of the listen, the main one first; merged into counting keys when `merge` is given.
     fn artists<'a>(&'a self, entry: &Entry, merge: Option<&'a HashMap<i32, i32>>) -> Keys<'a> {
         let main = if entry.artist != 0 { Some(entry.artist) } else { self.artist.get(&entry.track).copied() };
-        let rest = self.credits.get(&entry.track).map_or(&[][..], Vec::as_slice);
+        let rest = self.credits.get(&entry.recording).map_or(&[][..], Vec::as_slice);
         Keys { first: main.map(|id| merge.and_then(|m| m.get(&id)).copied().unwrap_or(id)), rest: rest.iter(), merge }
     }
 
@@ -95,7 +96,7 @@ impl Hist {
     /// Whether `artist` (a base artist, as `Db::find` gives) is credited on the listen.
     pub(crate) fn credits_artist(&self, entry: &Entry, artist: i32) -> bool {
         self.artist.get(&entry.track) == Some(&artist)
-            || self.credits.get(&entry.track).is_some_and(|c| c.iter().any(|&(base, _)| base == artist))
+            || self.credits.get(&entry.recording).is_some_and(|c| c.iter().any(|&(base, _)| base == artist))
     }
 
     /// Whether the listen counts for `id` of `kind`.
@@ -525,7 +526,7 @@ impl Bot {
             tracks.sort_unstable();
             tracks.dedup();
             let mut artists: std::collections::HashSet<i32> = entries.iter().filter_map(|e| (e.artist != 0).then_some(e.artist)).collect();
-            let (artist, credits) = tokio::try_join!(self.db().track_artists(&tracks), self.db().track_credits(&tracks))?;
+            let (artist, credits) = tokio::try_join!(self.db().track_artists(&tracks), self.db().track_credits(&recordings))?;
             artists.extend(credits.values().flatten().map(|c| c.1));
             let artists: Vec<i32> = artists.into_iter().collect();
             let (artist_keys, recording_keys) = tokio::try_join!(

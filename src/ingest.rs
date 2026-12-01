@@ -646,15 +646,21 @@ impl Ingest {
     async fn scan_credits(&self, user_id: i32) -> Result<usize> {
         let user = self.db.user(user_id).await?;
         let _permit = self.heavy.acquire().await?;
-        let (entries, complete) = self.read_pages(&user.lb_name, 0, false, Prio::Background, None, &mut None, usize::MAX).await;
-        match complete {
-            // A second with more listens than a page stays that way: every start would read the account again. The
-            // pages read already stored their credits; the rest fill in as those tracks are played.
-            Err(error) if error.is::<PagingLimit>() => tracing::warn!(user_id, %error, "credited artists read in part"),
-            result => { result?; }
+        let (mut cursor, mut read) = (0, 0);
+        loop {
+            let (entries, complete) = self.read_pages(&user.lb_name, cursor, false, Prio::Background, None, &mut None, usize::MAX).await;
+            read += entries.len();
+            match complete {
+                // Only the credits matter here: skip the listens of a second that fills a page and read on after it.
+                Err(error) if let Some(&PagingLimit::SaturatedSecond(ts)) = error.downcast_ref() && ts > cursor => {
+                    tracing::warn!(user_id, second = ts, "credited artists: skipped a second with more listens than a page");
+                    cursor = ts;
+                }
+                result => { result?; break; }
+            }
         }
         self.db.mark_credits_scanned(user_id).await?;
-        Ok(entries.len())
+        Ok(read)
     }
 
     async fn rebuild(self: &Arc<Self>, user_id: i32) -> Result<Option<usize>> {
