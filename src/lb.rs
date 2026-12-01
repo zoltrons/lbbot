@@ -586,22 +586,23 @@ impl Lb {
         body["payload"]["count"].as_i64().context("listen-count: missing count")
     }
 
-    /// The track playing now, or else the last one listened to. `true` = playing now.
+    /// The track playing now (time `None`), or else the last listen with the time it was played.
     /// The third value is the listen's `mbid_mapping` (`Null` when missing; playing-now usually has none).
-    pub async fn now_or_last(&self, user: &str) -> Result<Option<(TrackMetadata, bool, Value)>> {
+    pub async fn now_or_last(&self, user: &str) -> Result<Option<(TrackMetadata, Option<i64>, Value)>> {
         let body = self.json(self.req(Method::GET, &["1", "user", user, "playing-now"], None), Prio::Command).await?;
         let first = |b: &Value| {
             b["payload"]["listens"].get(0).map(|l| {
-                serde_json::from_value::<Listen>(l.clone()).map(|x| (x.track_metadata, l["track_metadata"]["mbid_mapping"].clone()))
+                serde_json::from_value::<Listen>(l.clone())
+                    .map(|x| (x.track_metadata, x.listened_at as i64, l["track_metadata"]["mbid_mapping"].clone()))
             })
         };
         if let Some(l) = first(&body) {
-            let (t, m) = l?;
-            return Ok(Some((t, true, m)));
+            let (t, _, m) = l?;
+            return Ok(Some((t, None, m)));
         }
         let req = self.req_query(Method::GET, &["1", "user", user, "listens"], &[("count", 1)], None);
         let body = self.json(req, Prio::Command).await?;
-        Ok(first(&body).transpose()?.map(|(t, m)| (t, false, m)))
+        Ok(first(&body).transpose()?.map(|(t, at, m)| (t, Some(at), m)))
     }
 
     /// MusicBrainz mapping from names (same fields as `mbid_mapping`); an empty or mismatched result becomes `Null`.
@@ -1023,13 +1024,13 @@ pub fn phrase(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// The 4 most voted tags of a MusicBrainz result, joined with ` - ` like fmbot.
+/// The 4 most voted tags of a MusicBrainz result, joined with ` · ` like the bot's other lists.
 pub fn tags(v: &Value) -> Option<String> {
     let mut tags: Vec<(i64, &str)> =
         v["tags"].as_array()?.iter().filter_map(|t| Some((t["count"].as_i64()?, t["name"].as_str()?))).collect();
     tags.sort_by_key(|t| std::cmp::Reverse(t.0));
     let names: Vec<&str> = tags.iter().take(4).map(|t| t.1).collect();
-    (!names.is_empty()).then(|| names.join(" - "))
+    (!names.is_empty()).then(|| names.join(" · "))
 }
 
 async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), ImageFetchError> {
@@ -1204,7 +1205,7 @@ pub(crate) mod tests {
         assert_eq!(super::page_url("track", "r1"), "https://listenbrainz.org/track/r1/");
         assert_eq!(super::phrase(r#"a"b\c"#), r#""a\"b\\c""#);
         let t = serde_json::json!({"tags": [{"count": 1, "name": "x"}, {"count": 5, "name": "rock"}]});
-        assert_eq!(super::tags(&t).unwrap(), "rock - x");
+        assert_eq!(super::tags(&t).unwrap(), "rock · x");
     }
 
     /// Hits the real MusicBrainz/Apple: `cargo test -- --ignored live_art --nocapture`
@@ -1311,6 +1312,20 @@ pub(crate) mod tests {
         assert_eq!(lb.export("t", None).await.unwrap(), 3);
         let paths: Vec<String> = server.await.unwrap().into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, ["/1/export/list", "/1/export/", "/1/export/list"]);
+    }
+
+    #[tokio::test]
+    async fn now_or_last_gives_the_time_only_for_a_past_listen() {
+        const PLAYING: &str = r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"A","track_name":"Now"}}]}}"#;
+        const NONE: &str = r#"{"payload":{"listens":[]}}"#;
+        const LAST: &str = r#"{"payload":{"listens":[{"listened_at":1764288000,"track_metadata":{"artist_name":"A","track_name":"Last"}}]}}"#;
+        let (addr, server) = fake_lb(&[(200, 10, PLAYING), (200, 10, NONE), (200, 10, LAST)]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let (t, at, _) = lb.now_or_last("x").await.unwrap().unwrap();
+        assert_eq!((t.track_name.as_str(), at), ("Now", None));
+        let (t, at, _) = lb.now_or_last("x").await.unwrap().unwrap();
+        assert_eq!((t.track_name.as_str(), at), ("Last", Some(1764288000)));
+        assert_eq!(server.await.unwrap().len(), 3);
     }
 
     /// LB's bot-check page isn't JSON; the request must be retried.

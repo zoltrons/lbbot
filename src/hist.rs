@@ -160,11 +160,11 @@ pub(crate) fn mention(arg: &str) -> Option<(i64, &str)> {
 const OVERVIEW_DAYS: i64 = 28;
 const PER_PAGE: usize = 4;
 
-/// ⏮ ◀ ▶ ⏭. The id carries who may press, the day the overview was made (so pages don't shift at midnight)
+/// « ‹ › ». The id carries who may press, the day the overview was made (so pages don't shift at midnight)
 /// and the target page; the last part keeps ids unique when two buttons go to the same page.
-fn page_buttons(owner: i64, today: i64, page: usize, pages: usize) -> Component {
+pub(crate) fn page_buttons(owner: i64, today: i64, page: usize, pages: usize) -> Component {
     let targets = [0, page.saturating_sub(1), (page + 1).min(pages - 1), pages - 1];
-    let components = ["⏮", "◀", "▶", "⏭"]
+    let components = ["«", "‹", "›", "»"]
         .into_iter()
         .zip(targets)
         .enumerate()
@@ -172,6 +172,7 @@ fn page_buttons(owner: i64, today: i64, page: usize, pages: usize) -> Component 
             Component::Button(Button {
                 custom_id: Some(format!("ov:{owner}:{today}:{target}:{slot}")),
                 disabled: target == page,
+                // Plain glyphs, not emoji: Discord draws emoji as coloured tiles, which would outweigh the card.
                 emoji: None,
                 id: None,
                 label: Some(label.to_owned()),
@@ -355,15 +356,16 @@ impl Bot {
                 let kind = o.kind.unwrap_or(Kind::Artist);
                 let rows = stats::streaks(&h.entries, h.key(kind), 3);
                 let names = self.names_of(kind, rows.iter().take(10).map(|r| r.0)).await?;
-                let lines = rows.iter().take(10).map(|(k, n, t)| format!("**{}**: {n} plays in a row, {}", names[k], date(*t)));
-                embed(format!("Longest {} streaks", kind_word(kind)), numbered(lines))
+                let lines = rows.iter().take(10).map(|(k, n, t)| format!("**{}**: {} in a row from {}", names[k], crate::bot::count(*n, "play"), date(*t)));
+                embed(format!("Longest {} streaks", &kind_word(kind)[..kind_word(kind).len() - 1]), numbered(lines))
             }
             Hc::Gaps => {
                 let kind = o.kind.unwrap_or(Kind::Artist);
                 let rows = stats::gaps(&h.entries, h.key(kind));
                 let names = self.names_of(kind, rows.iter().take(10).map(|r| r.0)).await?;
-                let lines = rows.iter().take(10).map(|(k, g, t)| format!("**{}**: back after {}, {}", names[k], days(*g), date(*t)));
-                embed(format!("{} you came back to", capitalized(kind_word(kind))), numbered(lines))
+                let lines = rows.iter().take(10).map(|(k, g, t)| format!("**{}**: back on {} after {}", names[k], date(*t), days(*g)));
+                // `,comebacks` is "came back to (period)"; this one is about the length of the break.
+                embed(format!("Longest breaks from {}", kind_word(kind)), numbered(lines))
             }
             Hc::Discoveries => {
                 let kind = o.kind.unwrap_or(Kind::Artist);
@@ -372,7 +374,7 @@ impl Bot {
                 let new: Vec<(i32, u32)> =
                     stats::top(stats::range(&h.entries, from, i64::MAX), h.key(kind)).into_iter().filter(|(k, _)| first[k] >= from).collect();
                 let names = self.names_of(kind, new.iter().take(15).map(|r| r.0)).await?;
-                let lines = new.iter().take(15).map(|(k, n)| format!("**{}**: {n} plays, first on {}", names[k], date(first[k])));
+                let lines = new.iter().take(15).map(|(k, n)| format!("**{}**: {}, first on {}", names[k], crate::bot::count(*n, "play"), date(first[k])));
                 embed(format!("New {} ({label}): {}", kind_word(kind), new.len()), numbered(lines))
             }
             Hc::DiscoveryDate | Hc::LastListened => match self.find_in(user, kind, arg).await? {
@@ -386,7 +388,7 @@ impl Bot {
                         (_, _, Some(t)) => format!("You last listened to **{name}** on {} ({}).", date(t), ago(t)),
                         _ => format!("You haven't listened to **{name}**."),
                     };
-                    embed(String::new(), format!("{text}\n{count} plays in total."))
+                    embed(String::new(), format!("{text}\n{} in total.", crate::bot::count(count, "play")))
                 }
                 Err(e) => return Ok(e.into()),
             },
@@ -597,13 +599,13 @@ impl Bot {
         })).await.into_iter().collect();
         let mut sections = Vec::new();
         for ((day, count, top), artist) in rows.into_iter().zip(artists_by_day) {
-            let mut lines = vec![format!("**{}** · {count} plays", day_label(day))];
+            let mut lines = vec![format!("**{}** · {}", day_label(day), crate::bot::count(count, "play"))];
             if let Some(tags) = artist.and_then(|name| tags.get(name)).and_then(Option::as_deref) {
-                lines.push(format!("*{}*", escape(tags)));
+                lines.push(format!("-# {}", escape(tags)));
             }
             for (slot, (id, plays)) in top.into_iter().enumerate().filter_map(|(slot, row)| Some((slot, row?))) {
                 let name = names[slot].get(&id).map_or("?", String::as_str);
-                lines.push(format!("{} · *{plays} plays*", escape(name)));
+                lines.push(format!("{} · {}", escape(name), crate::bot::count(plays, "play")));
             }
             sections.push(lines.join("\n"));
         }
@@ -611,8 +613,11 @@ impl Bot {
         let plays: usize = shown.iter().map(|d| h.day(*d).len()).sum();
         let tracks = stats::top(slice, h.key(Kind::Track)).len();
         let footer = format!(
-            "{}/{pages} · {tracks} different tracks · {plays} plays · {:.1} avg\n{}",
+            "Page {}/{pages} · {}: {} · {} · {:.1} a day\n{}",
             page + 1,
+            crate::bot::count(shown.len(), "day"),
+            crate::bot::count(tracks, "different track"),
+            crate::bot::count(plays, "play"),
             plays as f64 / shown.len() as f64,
             h.tz_note()
         );
@@ -632,7 +637,7 @@ impl Bot {
         for kind in [Kind::Artist, Kind::Album, Kind::Track] {
             if let Some((id, n, t)) = stats::streak(&h.entries, h.key(kind)).filter(|s| s.1 >= 2) {
                 let name = &self.names_of(kind, [id]).await?[&id];
-                lines.push(format!("{}: **{name}**, {n} plays in a row", capitalized(&kind_word(kind)[..kind_word(kind).len() - 1])));
+                lines.push(format!("{}: **{name}**, {} in a row", capitalized(&kind_word(kind)[..kind_word(kind).len() - 1]), crate::bot::count(n, "play")));
                 started = started.min(Some(t)).or(Some(t));
             }
         }
@@ -653,18 +658,20 @@ impl Bot {
         let new = artists.iter().filter(|(k, _)| first[k] >= slice[0].ts).count();
         let busiest = stats::top(slice, |e| Some(h.tz.day(e.ts) as i32))[0];
         let mut desc = format!(
-            "**{}** plays · **{}** artists ({new} new) · **{}** albums · **{}** tracks\nBusiest day: {} with {} plays",
-            slice.len(),
-            artists.len(),
-            albums.len(),
-            tracks.len(),
+            "{} · {}{} · {} · {}\nBusiest day: {} with {}",
+            crate::bot::bold_count(slice.len(), "play"),
+            crate::bot::bold_count(artists.len(), "artist"),
+            // When every artist is new (a short history), "(188 new)" only repeats the count.
+            if new < artists.len() { format!(" ({} new)", crate::bot::num(new)) } else { String::new() },
+            crate::bot::bold_count(albums.len(), "album"),
+            crate::bot::bold_count(tracks.len(), "track"),
             day_label(i64::from(busiest.0)),
-            busiest.1,
+            crate::bot::count(busiest.1, "play"),
         );
         for (kind, all) in [(Kind::Artist, &artists), (Kind::Album, &albums), (Kind::Track, &tracks)] {
             let top = &all[..all.len().min(5)];
             let names = self.names_of(kind, top.iter().map(|t| t.0)).await?;
-            desc.push_str(&format!("\n\n**Top {}**\n{}", kind_word(kind), numbered(top.iter().map(|(k, n)| format!("{} ({n})", names[k])))));
+            desc.push_str(&format!("\n\n**Top {}**\n{}", kind_word(kind), numbered(top.iter().map(|(k, n)| format!("{} · {}", names[k], crate::bot::count(*n, "play"))))));
         }
         Ok(embed(title, desc))
     }
@@ -684,7 +691,7 @@ impl Bot {
         shared.sort_unstable_by_key(|(k, pa, pb)| (std::cmp::Reverse((*pa * bt).min(*pb * at)), *k));
         let names = self.names_of(Kind::Artist, shared.iter().take(15).map(|s| s.0)).await?;
         let lines = shared.iter().take(15).map(|(k, pa, pb)| format!("**{}**: {pa} · {pb}", names[k]));
-        let desc = format!("**{score:.0}%** match ({} shared artists)\nYour plays · their plays\n\n{}", shared.len(), numbered(lines));
+        let desc = format!("**{score:.0}%** match ({})\nYour plays · their plays\n\n{}", crate::bot::count(shared.len(), "shared artist"), numbered(lines));
         Ok(embed(format!("Taste: you vs {} ({label})", other.lb_name), desc).build())
     }
 
@@ -769,7 +776,12 @@ fn format_receipt(lb_name: &str, label: &str, items: &[(u32, &str)], tracks: usi
     let header = format!("{} · {label}", clean_receipt_cell(lb_name));
     let mut text = format!("{:^WIDTH$}\n{:^WIDTH$}\n{rule}\nQTY  ITEM\n", "LISTENBRAINZ RECEIPT", header);
     for (n, raw) in items {
-        let item: String = clean_receipt_cell(raw).chars().take(WIDTH - 5).collect();
+        let cell = clean_receipt_cell(raw);
+        let item: String = if cell.chars().count() > WIDTH - 5 {
+            cell.chars().take(WIDTH - 6).chain(['…']).collect()
+        } else {
+            cell
+        };
         text.push_str(&format!("{n:>3}  {item}\n"));
     }
     text.push_str(&format!("{rule}\nTOTAL PLAYS{:>w$}\nTRACKS{:>v$}\n{rule}\n{:^WIDTH$}", total, tracks, "THANK YOU FOR LISTENING", w = WIDTH - 11, v = WIDTH - 6));
@@ -831,8 +843,14 @@ fn pace_text(total: i64, goal: i64, per_day: f64, label: &str, current: i64) -> 
     if per_day <= 0.0 {
         return format!("No plays ({label}), so there's no pace to go by. You have **{total}** plays.");
     }
-    let rate = if per_day < 0.05 { "<0.1".to_owned() } else { format!("{per_day:.1}") };
+    // Two decimals below one a day, so the rate shown agrees with the date it leads to (0.066 is not "0.1").
+    let rate = match per_day {
+        r if r < 0.005 => "<0.01".to_owned(),
+        r if r < 1.0 => format!("{r:.2}").trim_end_matches('0').to_owned(),
+        r => format!("{r:.1}").trim_end_matches(".0").to_owned(),
+    };
     let wait_secs = (goal - total) as f64 / per_day * DAY as f64;
+    let (goal, total) = (crate::bot::num(goal), crate::bot::num(total));
     if !wait_secs.is_finite() || current as f64 + wait_secs > MAX_DISCORD_TS {
         let years = wait_secs / (365.25 * DAY as f64);
         if years.is_finite() && years <= 1_000_000.0 {
@@ -885,7 +903,11 @@ mod tests {
         let now_ts = 1_750_000_000;
         assert!(pace_text(100, 100, 1.0, "last month", now_ts).contains("already past"));
         assert!(pace_text(100, 200, 0.0, "last month", now_ts).contains("no pace to go by"));
-        assert!(pace_text(10, 100, 0.01, "last month", now_ts).contains("**<0.1** plays a day"));
+        assert!(pace_text(10, 100, 0.01, "last month", now_ts).contains("**0.01** plays a day"));
+        assert!(pace_text(2, 10, 0.066, "last month", now_ts).contains("**0.07** plays a day"));
+        assert!(pace_text(2, 10, 0.5, "last month", now_ts).contains("**0.5** plays a day"));
+        assert!(pace_text(2, 10_000, 2.0, "last month", now_ts).contains("At **2** plays a day (last month)"));
+        assert!(pace_text(2, 10, 0.001, "last month", now_ts).contains("**<0.01** plays a day"));
         assert!(pace_text(10, i64::MAX, 0.01, "last month", now_ts).contains("thousands of years away"));
         assert_eq!(format!("{:+.0}%", pct_delta(999, 1000)), "+0%");
 

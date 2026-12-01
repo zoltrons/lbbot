@@ -81,9 +81,14 @@ impl Bot {
         let rows = stats::comebacks(&h.entries, h.key(kind), from, now());
         let shown = &rows[..rows.len().min(15)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
-        let lines = shown.iter().map(|(k, n, last)| format!("**{}**: {n} plays, before that last played {}", names[k], date(*last)));
+        let lines = shown.iter().map(|(k, n, last)| format!("**{}**: {}, before that last played {}", names[k], crate::bot::count(*n, "play"), date(*last)));
         let e = embed(format!("{} you came back to ({label})", capitalized(kind_word(kind))), numbered(lines));
-        Ok(footer(e, format!("Not played in the {label} before this one, but earlier · {} in total", rows.len())))
+        let mut note = format!("Not played in the {label} before this one, but earlier");
+        // An empty list already says "Nothing yet"; the total only adds something when it's more than the rows shown.
+        if !rows.is_empty() {
+            note.push_str(&format!(" · {} in total", crate::bot::num(rows.len())));
+        }
+        Ok(footer(e, note))
     }
 
     /// This date in earlier years, and songs from your top 300 released on it.
@@ -117,7 +122,7 @@ impl Bot {
         let mut sections: Vec<String> = days_data
             .into_iter()
             .map(|(year, total, track, plays, new)| {
-                let mut text = format!("**{year}** · {total} plays ({} years ago)\nTop: {} ({plays})", this_year - year, tracks[&track]);
+                let mut text = format!("**{year}** · {} ({} years ago)\nTop: {} ({plays})", crate::bot::count(total, "play"), this_year - year, tracks[&track]);
                 if !new.is_empty() {
                     text.push_str(&format!("\nFirst listen: {}", new.iter().map(|a| artists[a].as_str()).collect::<Vec<_>>().join(", ")));
                 }
@@ -134,7 +139,7 @@ impl Bot {
         let born = pick_born_on_this_day(&top, &facts, md, this_year);
         if !born.is_empty() {
             let names = self.names_of(Kind::Track, born.iter().map(|b| b.0)).await?;
-            let lines = born.iter().map(|(t, n, y)| format!("**{}**: out {} years ago today ({y}), {n} plays", names[t], this_year - i64::from(*y)));
+            let lines = born.iter().map(|(t, n, y)| format!("**{}**: out {} years ago today ({y}), {}", names[t], this_year - i64::from(*y), crate::bot::count(*n, "play")));
             sections.push(format!("**Released on this day**\n{}", lines.collect::<Vec<_>>().join("\n")));
         }
         if sections.is_empty() {
@@ -155,10 +160,10 @@ impl Bot {
         let shown = &rows[..rows.len().min(15)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(k, rank, old, n)| match old {
-            Some(old) => format!("**{}**: #{old} → **#{rank}** (+{}), {n} new plays", names[k], old - rank),
-            None => format!("**{}**: new at **#{rank}**, {n} plays", names[k]),
+            Some(old) => format!("**{}**: #{old} → **#{rank}**, {}", names[k], crate::bot::count(*n, "play")),
+            None => format!("**{}**: entered at **#{rank}**, {}", names[k], crate::bot::count(*n, "play")),
         });
-        let e = embed(format!("Climbers in your all-time top {} ({label})", kind_word(kind)), numbered(lines));
+        let e = embed(format!("New and rising in your all-time top {} ({label})", kind_word(kind)), numbered(lines));
         Ok(footer(e, format!("Your all-time top 50 now, against where they stood a {label} ago")))
     }
 
@@ -200,7 +205,7 @@ impl Bot {
         }
         let mut label = vec![year.map_or("all time".to_owned(), |y| y.to_string())];
         label.extend(name);
-        label.push(format!("{total} plays"));
+        label.push(crate::bot::count(total, "play"));
         let (title, label) = (ctx.name.clone(), label.join(" · "));
         let png = tokio::task::spawn_blocking(move || crate::graph::bars(&Heading { kicker, title: &title, label: &label }, &bars)).await??;
         Ok(picture("growth.png", png, h.tz_note(), note))
@@ -211,7 +216,7 @@ impl Bot {
         let days_ = stats::binges(&h.entries, h.key(Kind::Track), |t| h.tz.day(t));
         let days_: Vec<_> = days_.into_iter().filter(|r| r.2 >= 3).take(10).collect();
         let names = self.names_of(Kind::Track, days_.iter().map(|r| r.0)).await?;
-        let lines = days_.iter().map(|(t, d, n)| format!("**{}**: {n} plays on {}", names[t], day_label(*d)));
+        let lines = days_.iter().map(|(t, d, n)| format!("**{}**: {} on {}", names[t], crate::bot::count(*n, "play"), day_label(*d)));
         let mut desc = format!("**Biggest days with one song**\n{}", numbered(lines));
         let one = stats::one_track_artists(&h.entries, h.key(Kind::Artist), h.key(Kind::Track), 20, 0.8);
         let one = &one[..one.len().min(8)];
@@ -220,11 +225,13 @@ impl Bot {
             let titles = self.db().name_parts(Kind::Track, &one.iter().map(|r| r.1).collect::<Vec<_>>()).await?;
             let lines = one.iter().map(|(a, t, n, total)| {
                 let title = titles.get(t).map_or("?".to_owned(), |p| escape(&p.1));
-                format!("**{}**: {:.0}% of {total} plays are *{title}*", artists[a], percent(f64::from(*n), f64::from(*total)))
+                format!("**{}**: {:.0}% of {} are *{title}*", artists[a], percent(f64::from(*n), f64::from(*total)), crate::bot::count(*total, "play"))
             });
             desc.push_str(&format!("\n\n**One-song artists**\n{}", numbered(lines)));
         }
-        Ok(footer(embed("Obsessions".into(), desc), format!("One-song artists: 20+ plays, 80%+ on one track\n{}", h.tz_note())))
+        // The rule is explained only when its section is there.
+        let rule = if one.is_empty() { String::new() } else { "One-song artists: 20+ plays, 80%+ on one track\n".to_owned() };
+        Ok(footer(embed("Obsessions".into(), desc), format!("{rule}{}", h.tz_note())))
     }
 
     /// Alistral's underrated radio as a list: your tracks scored by your rank and your share of all LB listens.
@@ -287,15 +294,15 @@ impl Bot {
         let shown = &scored[..scored.len().min(10)];
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.1)).await?;
         let lines = shown.iter().map(|(_, t, mine, all)| {
-            format!("**{}**: {mine} of {all} ListenBrainz listens are yours ({:.0}%)", names[t], percent(*mine as f64, *all as f64))
+            format!("**{}**: {} of {} ({:.0}%)", names[t], crate::bot::num(*mine), crate::bot::count(*all, "listen"), percent(*mine as f64, *all as f64))
         });
         let e = embed(format!("Hidden gems ({label})"), numbered(lines));
-        let mut text = "Alistral's underrated score: your rank plus your share of everyone's listens".to_owned();
+        let mut text = "Your plays out of everyone's ListenBrainz listens of the track · ranked by how high it is in your top tracks and how much of it is yours".to_owned();
         if missing > 0 {
             text.push_str(&format!("\n{missing} of your top {} tracks have no usable ListenBrainz stats", top.len()));
         }
         if mismatched > 0 {
-            text.push_str(&format!("\nListenBrainz totals are below your saved play counts for {mismatched} of these recordings."));
+            text.push_str(&format!("\nListenBrainz counts fewer listens than you have for {}, so they are left out", crate::bot::count(mismatched, "track")));
         }
         if popularity_incomplete {
             text.push_str("\nSome ListenBrainz totals could not be refreshed.");
@@ -327,7 +334,7 @@ impl Bot {
         let n = (rows.len() / 2).clamp(1, 3);
         let ends: Vec<i32> = rows.iter().take(n).chain(rows.iter().rev().take(n)).map(|r| r.0).collect();
         let names = self.names_of(Kind::Artist, ends).await?;
-        let list = |it: &mut dyn Iterator<Item = &(i32, u32, i64)>| it.map(|r| format!("{} ({} listeners)", names[&r.0], r.2)).collect::<Vec<_>>().join(", ");
+        let list = |it: &mut dyn Iterator<Item = &(i32, u32, i64)>| it.map(|r| format!("{} ({})", names[&r.0], crate::bot::count(r.2, "listener"))).collect::<Vec<_>>().join(", ");
         let mut desc = format!(
             "**{score:.0}**/100 underground ({label})\n0 = everybody knows them, 100 = nobody does.\n\n**Deepest**: {}\n**Best known**: {}",
             list(&mut rows.iter().take(n)),
@@ -445,9 +452,9 @@ impl Bot {
         }
         let shown = &missing[..missing.len().min(15)];
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.0)).await?;
-        let lines = shown.iter().map(|(t, n)| format!("**{}**: {n} plays", names[t]));
+        let lines = shown.iter().map(|(t, n)| format!("**{}**: {}", names[t], crate::bot::count(*n, "play")));
         let e = embed(format!("Unlinked tracks: {} of your top {}", missing.len(), top.len()), numbered(lines));
-        Ok(footer(e, "The bot has no verified MusicBrainz recording ID for these tracks. Check their mappings at listenbrainz.org/settings/link-listens"))
+        Ok(footer(e, "The bot has no verified MusicBrainz recording ID for these tracks. Check their mappings at https://listenbrainz.org/settings/link-listens"))
     }
 }
 
@@ -560,20 +567,20 @@ mod tests {
                 std::time::Instant::now());
         }
         let embed = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
-        assert!(embed.description.unwrap().contains("2 of 10 ListenBrainz listens"));
-        assert!(embed.footer.unwrap().text.contains("below your saved play counts for 1 of these recordings"));
+        assert!(embed.description.unwrap().contains("2 of 10 listens"));
+        assert!(embed.footer.unwrap().text.contains("fewer listens than you have for 1 track"));
         assert_eq!(bot.popularity("recording", &[&recording(0)]).await?[&recording(0)], (1, 10));
         let repeated = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
-        assert!(repeated.footer.unwrap().text.contains("below your saved play counts for 1 of these recordings"));
+        assert!(repeated.footer.unwrap().text.contains("fewer listens than you have for 1 track"));
 
         let key = ("recording", recording(1));
         bot.popularity_cache.lock().unwrap().get_mut(&key).unwrap().0 -= std::time::Duration::from_secs(61);
         let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
-        assert!(partial.description.unwrap().contains("2 of 10 ListenBrainz listens"));
+        assert!(partial.description.unwrap().contains("2 of 10 listens"));
         assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
         bot.popularity_cache.lock().unwrap().remove(&key);
         let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
-        assert!(partial.description.unwrap().contains("2 of 10 ListenBrainz listens"));
+        assert!(partial.description.unwrap().contains("2 of 10 listens"));
         assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
 
         crate::art::cache_put(&mut bot.popularity_cache.lock().unwrap(), key.clone(),
@@ -583,7 +590,7 @@ mod tests {
         bot.popularity_cache.lock().unwrap().get_mut(&key).unwrap().0 -= std::time::Duration::from_secs(61);
         assert!(bot.popularity("recording", &[&recording(1)]).await?.is_empty());
         let recovered = bot.hidden(&history, &Opts::default()).await?.build();
-        assert!(recovered.description.unwrap().contains("2 of 5 ListenBrainz listens"));
+        assert!(recovered.description.unwrap().contains("2 of 5 listens"));
         let requests = server.await?;
         assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|request| request.1 == "/1/popularity/recording"));

@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<!--
+  Discord-like preview of Components V2 cards: fmbot (rebuilt by hand from its source) beside lbbot (the real `card()`
+  output). Build: `cargo test card_preview -- --ignored`, then open target/card-preview.html.
+  The test replaces the BRAINZ line below with the bot's cards. shortcut: hand-tuned Discord dark-theme CSS, not
+  pixel-exact; re-check against the client when a detail (widths, spacing) decides something.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>lbbot card preview</title>
+<style>
+  :root {
+    --bg: #313338; --text: #dbdee1; --muted: #949ba4; --head: #f2f3f5; --link: #00a8fc;
+    --box: #2b2d31; --line: #3f4147; --deep: #1e1f22;
+    --btn: #4e5058; --primary: #5865f2; --success: #248046; --danger: #da373c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--text);
+    font: 16px/1.375 "gg sans", "Noto Sans", "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  header.page { padding: 20px 28px 8px; }
+  header.page h1 { margin: 0; font-size: 20px; color: var(--head); }
+  header.page p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+  .pair { margin: 16px 28px; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .pair > h2 { margin: 0; padding: 10px 16px; font-size: 13px; letter-spacing: .02em; color: var(--muted);
+    background: var(--deep); border-bottom: 1px solid var(--line); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; }
+  .col { background: var(--bg); padding: 12px 0 16px; min-width: 0; }
+  .col + .col { border-left: 1px solid var(--line); }
+  .col:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .col:nth-child(odd) { border-left: 0; }
+  .col > .who { padding: 0 16px 6px; font-size: 12px; color: var(--muted); }
+  .notes { background: var(--deep); border-top: 1px solid var(--line); padding: 10px 16px 12px 34px; margin: 0;
+    font-size: 14px; }
+  .notes li { margin: 2px 0; }
+  .empty { padding: 8px 16px; color: var(--muted); font-style: italic; font-size: 14px; }
+
+  /* message frame */
+  .msg { display: grid; grid-template-columns: 40px 1fr; column-gap: 16px; padding: 2px 16px; }
+  .avatar { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+    color: #fff; }
+  .meta { display: flex; align-items: baseline; gap: 6px; }
+  .meta b { color: var(--head); font-weight: 500; }
+  .tag { background: var(--primary); color: #fff; font-size: 10px; font-weight: 600; padding: 0 4px;
+    border-radius: 3px; line-height: 15px; }
+  .meta time { color: var(--muted); font-size: 12px; }
+  .body { min-width: 0; display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+
+  /* components */
+  .container { position: relative; max-width: 500px; background: var(--box); border: 1px solid #ffffff10;
+    border-radius: 8px; padding: 16px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+  .container.accent { padding-left: 20px; }
+  .container.accent::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 4px; background: var(--accent); }
+  .section { display: flex; gap: 12px; align-items: flex-start; }
+  .section > .texts { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .section.btn { align-items: center; }
+  .thumb { width: 85px; height: 85px; border-radius: 8px; object-fit: cover; flex: none; }
+  .text { overflow-wrap: anywhere; white-space: normal; }
+  .sep { margin: 0; border: 0; }
+  .sep.small { height: 8px; } .sep.large { height: 24px; }
+  .sep.div { background: linear-gradient(#ffffff1f, #ffffff1f) center / 100% 1px no-repeat; }
+  .gallery { display: grid; gap: 4px; border-radius: 8px; overflow: hidden; }
+  .gallery img, .gallery .ph { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .gallery.n1 img, .gallery.n1 .ph { max-height: 500px; object-fit: contain; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .button { height: 32px; min-width: 32px; padding: 0 12px; border-radius: 8px; border: 0; color: #fff;
+    background: var(--btn); font: 500 14px/32px inherit; display: inline-flex; align-items: center; gap: 6px;
+    white-space: nowrap; }
+  .button.s1 { background: var(--primary); } .button.s3 { background: var(--success); }
+  .button.s4 { background: var(--danger); } .button.off { opacity: .5; }
+  .button img { width: 18px; height: 18px; }
+  .button .ext { opacity: .8; font-size: 12px; }
+  .button.icon { padding: 0 8px; }
+  .select { width: 100%; height: 40px; border-radius: 8px; background: var(--deep); border: 1px solid #00000040;
+    padding: 0 12px; display: flex; align-items: center; justify-content: space-between; color: var(--muted);
+    font-size: 15px; }
+  .file { display: flex; gap: 10px; align-items: center; background: var(--deep); border-radius: 8px; padding: 12px;
+    font-size: 14px; }
+  .spoilerbox { filter: blur(24px); }
+
+  /* legacy embed */
+  .embed { position: relative; max-width: 520px; background: var(--box); border-radius: 4px; padding: 8px 16px 16px 16px;
+    border-left: 4px solid var(--accent, #1e1f22); display: grid; grid-template-columns: 1fr auto; column-gap: 16px;
+    font-size: 14px; }
+  .embed > * { grid-column: 1; margin-top: 8px; min-width: 0; }
+  .embed .e-author { font-weight: 600; font-size: 14px; color: var(--head); }
+  .embed .e-title { font-weight: 600; font-size: 16px; color: var(--head); }
+  .embed .e-thumb { grid-column: 2; grid-row: 1 / 6; width: 80px; height: 80px; border-radius: 4px; object-fit: cover; }
+  .embed .e-footer { font-size: 12px; color: var(--text); white-space: pre-line; }
+  .embed .e-image { grid-column: 1 / 3; width: 100%; border-radius: 4px; }
+
+  /* markdown */
+  a { color: var(--link); text-decoration: none; }
+  .sub { font-size: 13px; line-height: 1.33; color: var(--muted); }
+  .sub a { color: var(--link); }
+  .h1 { font-size: 24px; font-weight: 700; line-height: 1.375; margin: 8px 0 0; color: var(--head); }
+  .h2 { font-size: 20px; font-weight: 700; margin: 8px 0 0; color: var(--head); }
+  .h3 { font-size: 16px; font-weight: 700; margin: 8px 0 0; color: var(--head); }
+  .text > :first-child { margin-top: 0; }
+  .quote { border-left: 4px solid #4e5058; padding-left: 12px; }
+  .li { padding-left: 20px; position: relative; } .li::before { content: "•"; position: absolute; left: 6px; }
+  .oli { padding-left: 24px; position: relative; } .oli > .n { position: absolute; left: 0; }
+  code { font: 13.6px/1.1 "SF Mono", Menlo, Consolas, monospace; background: var(--deep); padding: .2em .3em;
+    border-radius: 4px; }
+  pre { margin: 4px 0 0; background: var(--deep); border: 1px solid #00000040; border-radius: 4px; padding: 8px;
+    overflow-x: auto; }
+  pre code { background: none; padding: 0; font-size: 13.6px; line-height: 1.125rem; white-space: pre; }
+  .ts { background: #ffffff0f; border-radius: 3px; padding: 0 2px; }
+  .spoiler { background: #1e1f22; color: transparent; border-radius: 3px; }
+  img.emoji { width: 1.375em; height: 1.375em; vertical-align: -.3em; object-fit: contain; }
+</style>
+</head>
+<body>
+<header class="page">
+  <h1>lbbot card preview</h1>
+  <p>Left: fmbot, rebuilt by hand from its source (layout, colours, buttons). Right: lbbot's real <code>card()</code>
+    output for the samples in <code>src/card.rs</code>. Dark theme, approximate Discord CSS.</p>
+</header>
+<main id="out"></main>
+<script>
+const BRAINZ = /*BRAINZ*/[];
+// Real replies from the `live_cards` test (bot.rs), with their attached pictures as local paths.
+const LIVE = /*LIVE*/[];
+let FILES = {};
+const COVER = "https://coverartarchive.org/release/76df3287-6cda-33eb-8e9a-044b5e15ffdd/829521842-250.jpg";
+const e = id => ({ id: String(id) });
+const PAGES = [e("883825508633182208"), e("883825508507336704"), e("883825508087922739"), e("883825508482183258")];
+const DAY = (d, plays, time) => `**<t:${1764288000 - d * 86400}:D>** - ${time} - ${plays} plays\n-# *alternative rock - art rock - trip hop*\nRadiohead\nOK Computer\nParanoid Android`;
+
+// fmbot's cards, rebuilt from fmbot-discord/fmbot (PlayBuilders.NowPlayingAsync / OverviewAsync,
+// ArtistBuilders.WhoKnowsArtistAsync, ChartBuilders). Values match the lbbot samples so only the layout differs.
+const FMBOT = {
+  np: { components: [{ type: 17, accent_color: 0x6f8fa8, components: [
+    { type: 9, accessory: { type: 11, media: { url: COVER }, description: "OK Computer cover" }, components: [
+      { type: 10, content: "-# Now playing for zoltrons\n**[Paranoid Android](https://www.last.fm/music/Radiohead/_/Paranoid+Android)**\n**Radiohead** • *OK Computer*" }] },
+    { type: 9, accessory: { type: 2, style: 5, url: "https://open.spotify.com/track/x", emoji: e("882221219334725662") },
+      components: [{ type: 10, content: "-# 1,204 artist scrobbles - 402 album scrobbles - 77 track scrobbles\n-# Also played by user_2, user_5 and 3 others" }] },
+  ] }] },
+  whoknows: { embeds: [{ color: 0x3c5a74, title: "Radiohead in Brainz Lounge", url: "https://www.last.fm/music/Radiohead",
+    thumbnail: { url: COVER },
+    description: Array.from({ length: 10 }, (_, i) => {
+      const n = i + 1, rank = n === 1 ? "👑" : `${n}\\.`;
+      const l = `[user_${n}](https://www.last.fm/user/u${n})`;
+      return n === 3 ? `**${rank} ${l}** - **${Math.floor(500 / n)}** plays` : `${rank} ${l} - **${Math.floor(500 / n)}** plays`;
+    }).join("\n"),
+    footer: { text: "Alternative Rock - Art Rock - Electronic\nArtist - 10 listeners - 1,463 plays - 146 avg\nzoltrons has the 3rd most plays" } }],
+    components: [{ type: 1, components: [{ type: 6, custom_id: "wk-roles", placeholder: "Filter by role", min_values: 0, max_values: 25 }] }] },
+  overview: { components: [{ type: 17, components: [
+    { type: 10, content: "Daily overview for [zoltrons](https://www.last.fm/user/zoltrons)" },
+    { type: 14 },
+    ...[0, 1, 2, 3].flatMap(d => [{ type: 10, content: DAY(d, 80 - d * 7, `${4 - d % 2}h ${10 + d * 7}m`) }, { type: 14 }]),
+    { type: 10, content: "-# 1/3 - Top artist, album and track per day\n-# 712 unique tracks - 2,104 total plays - 75.1 avg" },
+    { type: 1, components: [
+      ...PAGES.map((emoji, i) => ({ type: 2, style: 2, custom_id: "p" + i, emoji, disabled: i < 2 })),
+      { type: 2, style: 2, custom_id: "ov", emoji: { name: "📊" } }] },
+  ] }] },
+  chart: { components: [{ type: 17, accent_color: 0xba0000, components: [
+    { type: 12, items: [{ media: { url: "attachment://chart.png" }, description: "Radiohead - OK Computer, Björk - Homogenic, ..." }] },
+    { type: 10, content: "**3x3 Weekly Chart for zoltrons**" },
+    { type: 10, content: "Rainbow sorted" },
+    { type: 9, accessory: { type: 2, style: 2, custom_id: "edit", label: "Edit" }, components: [{ type: 10, content: "zoltrons has 48,211 scrobbles" }] },
+  ] }] },
+};
+
+// Where lbbot falls short of fmbot or of what Components V2 allows (docs/kart-tasarim-raporu.md).
+const NOTES = {
+  np: ["Fixed: cover-colour accent (orange when it isn't ready in 400 ms), alt text, 1,204, Played &lt;t:R&gt;, MusicBrainz link.",
+    "Fixed too: artist, album and track plays in the footer. Left: “also played by”."],
+  whoknows: ["Fixed: cover-colour accent, grouped numbers, alt text.", "Left: role filter select, crown-history button."],
+  overview: ["Fixed: page buttons are emoji icons.", "Left: no jump-to-page; four dense lines per day."],
+  chart: ["Fixed: gallery alt text, 48,211.", "Left: no spoiler for flagged covers."],
+  picture: ["Fixed: alt text from the footer.", "Left: no title line."],
+  summary: ["Sample only: headings are bold lines, not ###."],
+  login: ["Fixed: “Get token” Link button beside Connect."],
+};
+
+// ---------- markdown ----------
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function stamp(t, f) {
+  const d = new Date(t * 1000), loc = "en-US";
+  const rel = () => {
+    const s = (t * 1000 - Date.now()) / 1000, a = Math.abs(s);
+    const [n, u] = a < 60 ? [s, "second"] : a < 3600 ? [s / 60, "minute"] : a < 86400 ? [s / 3600, "hour"]
+      : a < 2592000 ? [s / 86400, "day"] : a < 31536000 ? [s / 2592000, "month"] : [s / 31536000, "year"];
+    return new Intl.RelativeTimeFormat(loc, { numeric: "always" }).format(Math.round(n), u);
+  };
+  const fmt = {
+    t: { timeStyle: "short" }, T: { timeStyle: "medium" }, d: { dateStyle: "short" }, D: { dateStyle: "long" },
+    f: { dateStyle: "long", timeStyle: "short" }, F: { dateStyle: "full", timeStyle: "short" },
+  };
+  return `<span class="ts">${f === "R" ? rel() : d.toLocaleString(loc, fmt[f])}</span>`;
+}
+function md(src) {
+  const store = [];
+  const keep = h => (store.push(h), `\u0000${store.length - 1}\u0000`);
+  const inline = s => s
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/__(.+?)__/g, "<u>$1</u>")
+    .replace(/\*(?!\s)(.+?)\*/g, "<i>$1</i>").replace(/(^|[^\w])_(?!\s)(.+?)_(?![\w])/g, "$1<i>$2</i>")
+    .replace(/~~(.+?)~~/g, "<s>$1</s>").replace(/\|\|(.+?)\|\|/g, '<span class="spoiler">$1</span>');
+  let s = src
+    .replace(/```(?:[\w+-]*\n)?([\s\S]*?)```/g, (_, c) => keep(`<pre><code>${esc(c.replace(/\n$/, ""))}</code></pre>`))
+    .replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${esc(c)}</code>`))
+    .replace(/\\([^a-zA-Z0-9\s])/g, (_, c) => keep(esc(c)))
+    .replace(/<t:(-?\d+)(?::([tTdDfFR]))?>/g, (_, t, f) => keep(stamp(+t, f || "f")))
+    .replace(/<(a?):(\w+):(\d+)>/g, (_, a, n, id) =>
+      keep(`<img class="emoji" alt=":${n}:" src="https://cdn.discordapp.com/emojis/${id}.${a ? "gif" : "webp"}?size=48">`));
+  s = esc(s).replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => keep(`<a href="${u}">${inline(t)}</a>`));
+  const out = s.split("\n").map(line => {
+    let m;
+    if ((m = line.match(/^-# (.*)/))) return `<div class="sub">${inline(m[1])}</div>`;
+    if ((m = line.match(/^(#{1,3}) (.*)/))) return `<div class="h${m[1].length}">${inline(m[2])}</div>`;
+    if ((m = line.match(/^&gt; (.*)/))) return `<div class="quote">${inline(m[1]) || "&nbsp;"}</div>`;
+    if ((m = line.match(/^\s*[-*] (.*)/))) return `<div class="li">${inline(m[1])}</div>`;
+    if ((m = line.match(/^(\d+)\. (.*)/))) return `<div class="oli"><span class="n">${m[1]}.</span>${inline(m[2])}</div>`;
+    return `<div>${inline(line) || "&nbsp;"}</div>`;
+  }).join("");
+  let html = out;
+  for (let i = 0; i < 4 && html.includes("\u0000"); i++) html = html.replace(/\u0000(\d+)\u0000/g, (_, n) => store[n]);
+  return html;
+}
+
+// ---------- components ----------
+// attachment:// files are drawn as placeholders: a chart grid of the sample cover, anything else a labelled box.
+function media(url, cls) {
+  const m = url.match(/^attachment:\/\/(.+)/);
+  if (!m) return `<img class="${cls}" src="${esc(url)}" alt="">`;
+  if (FILES[m[1]]) return `<img class="${cls}" src="${esc(FILES[m[1]])}" alt="">`;
+  if (/chart/.test(m[1])) {
+    const tiles = Array.from({ length: 9 }, (_, i) =>
+      `<img src="${COVER}" style="width:100%;aspect-ratio:1;object-fit:cover;filter:hue-rotate(${i * 40}deg)">`).join("");
+    return `<div class="ph" style="display:grid;grid-template-columns:repeat(3,1fr);aspect-ratio:1">${tiles}</div>`;
+  }
+  return `<div class="ph" style="aspect-ratio:3/4;background:linear-gradient(#cfe8ff,#3a7bd5 45%,#0b1d3a);display:grid;place-items:center;color:#fff;font-weight:700">${esc(m[1])}</div>`;
+}
+const emoji = em => !em ? "" : em.id
+  ? `<img src="https://cdn.discordapp.com/emojis/${em.id}.${em.animated ? "gif" : "webp"}?size=48" alt="">`
+  : `<span>${esc(em.name)}</span>`;
+function button(b) {
+  if (b.style === 6) return `<span class="button">🛒 Premium SKU</span>`;
+  const icon = !b.label && b.emoji ? " icon" : "";
+  const ext = b.style === 5 ? `<span class="ext">↗</span>` : "";
+  return `<span class="button s${b.style}${b.disabled ? " off" : ""}${icon}">${emoji(b.emoji)}${b.label ? esc(b.label) : ""}${ext}</span>`;
+}
+function select(c) {
+  const chosen = (c.options || []).filter(o => o.default).map(o => o.label).join(", ");
+  return `<div class="select"><span${chosen ? ' style="color:var(--text)"' : ""}>${esc(chosen || c.placeholder || "Make a selection")}</span><span>⌄</span></div>`;
+}
+function comp(c) {
+  switch (c.type) {
+    case 17: {
+      const acc = c.accent_color != null;
+      const style = acc ? ` style="--accent:#${c.accent_color.toString(16).padStart(6, "0")}"` : "";
+      return `<div class="container${acc ? " accent" : ""}${c.spoiler ? " spoilerbox" : ""}"${style}>${c.components.map(comp).join("")}</div>`;
+    }
+    case 9: {
+      const a = c.accessory, isBtn = a.type === 2;
+      return `<div class="section${isBtn ? " btn" : ""}"><div class="texts">${c.components.map(comp).join("")}</div>${isBtn ? button(a) : media(a.media.url, "thumb")}</div>`;
+    }
+    case 10: return `<div class="text">${md(c.content)}</div>`;
+    case 11: return media(c.media.url, "thumb");
+    case 12: {
+      const n = c.items.length, cols = n === 1 ? 1 : n === 2 || n === 4 ? 2 : 3;
+      return `<div class="gallery n${n}" style="grid-template-columns:repeat(${cols},1fr)">${c.items.map(i => media(i.media.url, "")).join("")}</div>`;
+    }
+    case 13: return `<div class="file">📄 ${esc(c.file.url.replace("attachment://", ""))}</div>`;
+    case 14: return `<hr class="sep ${c.spacing === 2 ? "large" : "small"}${c.divider === false ? "" : " div"}">`;
+    case 1: return `<div class="row">${c.components.map(comp).join("")}</div>`;
+    case 2: return button(c);
+    case 3: case 5: case 6: case 7: case 8: return select(c);
+    default: return `<div class="empty">unknown component ${c.type}</div>`;
+  }
+}
+function embed(x) {
+  const parts = [];
+  if (x.author) parts.push(`<div class="e-author">${esc(x.author.name)}</div>`);
+  if (x.title) parts.push(`<div class="e-title">${x.url ? `<a href="${esc(x.url)}">${esc(x.title)}</a>` : esc(x.title)}</div>`);
+  if (x.description) parts.push(`<div class="text">${md(x.description)}</div>`);
+  if (x.image) parts.push(media(x.image.url, "e-image"));
+  if (x.footer) parts.push(`<div class="e-footer">${esc(x.footer.text)}</div>`);
+  if (x.thumbnail) parts.push(`<img class="e-thumb" src="${esc(x.thumbnail.url)}" alt="">`);
+  const color = x.color != null ? ` style="--accent:#${x.color.toString(16).padStart(6, "0")}"` : "";
+  return `<div class="embed"${color}>${parts.join("")}</div>`;
+}
+function message(name, color, m) {
+  const body = [...(m.embeds || []).map(embed), ...(m.components || []).map(comp)].join("");
+  return `<div class="msg"><div class="avatar" style="background:${color}">${name[0]}</div><div>
+    <div class="meta"><b>${name}</b><span class="tag">APP</span><time>Today at 14:02</time></div>
+    <div class="body">${body}</div></div></div>`;
+}
+
+const names = [...Object.keys(FMBOT), ...BRAINZ.map(b => b.name).filter(n => !(n in FMBOT))];
+document.getElementById("out").innerHTML = names.map(n => {
+  const ours = BRAINZ.find(b => b.name === n);
+  const fm = FMBOT[n] ? message("fmbot", "#ba0000", FMBOT[n]) : `<div class="empty">no fmbot fixture</div>`;
+  const lb = ours ? message("lbbot", "#353070", { components: ours.components }) : `<div class="empty">no lbbot sample</div>`;
+  const notes = NOTES[n] ? `<ul class="notes">${NOTES[n].map(t => `<li>${t}</li>`).join("")}</ul>` : "";
+  return `<section class="pair"><h2>${esc(n)}</h2><div class="cols">
+    <div class="col"><div class="who">fmbot</div>${fm}</div><div class="col"><div class="who">lbbot</div>${lb}</div>
+  </div>${notes}</section>`;
+}).join("") + (LIVE.length ? `<section class="pair"><h2>Real replies (live_cards)</h2><div class="cols">${
+  LIVE.map(c => { FILES = c.files || {}; const html = `<div class="col"><div class="who">${esc(c.name)}</div>${message("lbbot", "#353070", c)}</div>`; FILES = {}; return html; }).join("")
+}</div></section>` : "");
+</script>
+</body>
+</html>

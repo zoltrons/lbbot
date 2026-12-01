@@ -38,7 +38,12 @@ use crate::{art::{Art, ArtKey, with_art}, roster::{MemberState, Repair, RosterGa
 
 const DEFAULT_PREFIX: &str = ",";
 const SETTINGS: &str = "[listenbrainz.org/settings](https://listenbrainz.org/settings/)";
-pub(crate) const COLOR: u32 = 0x353070;
+/// ListenBrainz's orange: the default card accent. LB's purple (0x353070) barely shows on Discord's dark theme.
+pub(crate) const COLOR: u32 = 0xEB743B;
+/// Errors get Discord's red, so they don't look like answers.
+const ERROR_COLOR: u32 = 0xED4245;
+/// How long a card waits for its cover's colour before using `COLOR`.
+const ACCENT_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 
 pub struct Bot {
     /// This bot, for work that must outlive the command that started it (see `art`). Empty in most tests.
@@ -177,7 +182,18 @@ fn failed(e: anyhow::Error) -> Out {
 
 /// fmbot's "Connect Last.fm account": the button opens the same token form as `/login`.
 pub(crate) fn login_first() -> Out {
-    let embed = reply(format!("Connect your ListenBrainz account first. You'll need your **User token** from {SETTINGS}."));
+    // The token page is a button beside Connect, not a link in the text: the two steps sit side by side, in order.
+    let embed = reply("Connect your ListenBrainz account first. You'll need the **User token** from your ListenBrainz settings.");
+    let token = Component::Button(Button {
+        custom_id: None,
+        disabled: false,
+        emoji: None,
+        id: None,
+        label: Some("Get token".into()),
+        sku_id: None,
+        style: ButtonStyle::Link,
+        url: Some("https://listenbrainz.org/settings/".into()),
+    });
     let button = Component::Button(Button {
         custom_id: Some(LOGIN_BUTTON.into()),
         disabled: false,
@@ -188,7 +204,7 @@ pub(crate) fn login_first() -> Out {
         style: ButtonStyle::Primary,
         url: None,
     });
-    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![button], id: None })], files: Vec::new() }
+    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], files: Vec::new() }
 }
 
 const LOGIN_BUTTON: &str = "login";
@@ -859,6 +875,10 @@ impl Bot {
                 }
                 self.chart(ctx, &chart).await
             }
+            Cmd::Np => match self.registered(ctx).await? {
+                Some(user) => self.np(ctx, &user).await,
+                None => Ok(login_first()),
+            },
             Cmd::Help => Ok(reply(HELP).into()),
             Cmd::Prefix(p) => Ok(self.set_prefix(ctx, p.as_deref().unwrap_or_default()).await?.into()),
             Cmd::Remove { confirm: true } => match self.db().user_by_discord(ctx.discord_id).await? {
@@ -881,6 +901,56 @@ impl Bot {
         Ok(user)
     }
 
+    /// fmbot's `fm`: the track beside its cover in the cover's colour, and the artist, album and track plays.
+    async fn np(&self, ctx: &Ctx, user: &crate::db::User) -> Result<Out> {
+        let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(user));
+        if let Err(e) = updated {
+            tracing::warn!(error = ?e, "update during np failed");
+        }
+        let Some((t, played_at, mapping)) = now? else { return Ok(reply("No listens yet.").into()) };
+        let album = t.release_name.as_deref().filter(|a| !a.is_empty());
+        let plays = async {
+            // Like fmbot's default footer: the artist, album and track plays.
+            let plays = |kind, name| self.np_plays(user.id, kind, &t.artist_name, name, &mapping);
+            let (a, b, c) = tokio::try_join!(plays(Kind::Artist, None), plays(Kind::Album, album), plays(Kind::Track, Some(&t.track_name)))?;
+            Ok::<_, anyhow::Error>([a, b, c])
+        };
+        let art = async {
+            let started = Instant::now();
+            let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()).await;
+            // The colour only uses what's left of ACCENT_WAIT, so a slow cover lookup adds no wait (a cached cover
+            // still colours the card).
+            let accent = self.accent(&art, ACCENT_WAIT.saturating_sub(started.elapsed())).await;
+            (art, accent)
+        };
+        let (plays, (art, accent)) = tokio::join!(plays, art);
+        let desc = np_text(&t.track_name, &t.artist_name, album, art.url.as_deref(), played_at);
+        let author = format!("{} · {}", if played_at.is_none() { "Now playing" } else { "Last played" }, ctx.name);
+        let embed = EmbedBuilder::new()
+            .color(accent)
+            .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(&user.lb_name)))
+            .description(desc)
+            .footer(EmbedFooterBuilder::new(np_footer(plays?)));
+        Ok(with_art(embed, art).into())
+    }
+
+    /// The user's plays of the artist, album or track; `None` without a name or an unambiguous identity.
+    async fn np_plays(&self, user_id: i32, kind: Kind, artist: &str, name: Option<&str>, mapping: &Value) -> Result<Option<i32>> {
+        if kind != Kind::Artist && name.is_none() {
+            return Ok(None);
+        }
+        Ok(match self.db().find_mapped(kind, artist, name, mapping).await? {
+            IdentityMatch::Found(id, _) => Some(self.db().plays(kind, id, user_id, false).await?),
+            IdentityMatch::Missing | IdentityMatch::Unresolved => None,
+        })
+    }
+
+    /// The card's accent: its cover's colour when that is ready within `wait`, else `COLOR`.
+    async fn accent(&self, art: &Art, wait: std::time::Duration) -> u32 {
+        let Some(url) = art.cover.clone() else { return COLOR };
+        tokio::time::timeout(wait, self.chart_cache.accent(&self.ingest.lb, url)).await.ok().flatten().unwrap_or(COLOR)
+    }
+
     async fn set_prefix(&self, ctx: &Ctx, p: &str) -> Result<Embed> {
         let Some(g) = ctx.guild else { return Ok(reply("This command only works in servers.")) };
         if p.is_empty() || p.chars().count() > 5 || p.contains('`') {
@@ -900,7 +970,7 @@ impl Bot {
                 let text = if current.is_set() {
                     format!("Your days and hours are counted in **{}**. Change it with `/timezone`.", crate::tz::label(current.name()))
                 } else {
-                    "Your days and hours are counted in **UTC**. Set your time zone with `/timezone`, which suggests yours, or `,timezone Istanbul`.".to_owned()
+                    "Your days and hours are counted in **UTC**. Set your time zone with `/timezone` (it suggests zones for your Discord language) or `,timezone Istanbul`.".to_owned()
                 };
                 Ok(reply(text))
             }
@@ -951,37 +1021,6 @@ impl Bot {
                 let stored = self.db().user(user.id).await?;
                 Ok(reply(format!("Updated: {n} new listens, **{}** in total. {status}{}", stored.listens, stored.uncounted_note())))
             }
-            Cmd::Np => {
-                let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(&user));
-                if let Err(e) = updated {
-                    tracing::warn!(error = ?e, "update during np failed");
-                }
-                let Some((t, playing, mapping)) = now? else { return Ok(reply("No listens yet.")) };
-                let plays = async {
-                    Ok::<_, anyhow::Error>(match self.db().find_mapped(Kind::Artist, &t.artist_name, None, &mapping).await? {
-                        IdentityMatch::Found(id, _) => Some(self.db().plays(Kind::Artist, id, user.id, false).await?),
-                        IdentityMatch::Missing | IdentityMatch::Unresolved => None,
-                    })
-                };
-                let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone());
-                let (artist_plays, art) = tokio::join!(plays, art);
-                let artist_plays = artist_plays?;
-                let track = match &art.url {
-                    Some(url) => format!("[{}]({url})", link_text(&t.track_name)),
-                    None => escape(&t.track_name),
-                };
-                let mut desc = format!("**{track}**\n**{}**", escape(&t.artist_name));
-                if let Some(album) = t.release_name.as_deref().filter(|a| !a.is_empty()) {
-                    desc.push_str(&format!(" • *{}*", escape(album)));
-                }
-                let author = format!("{} - {}", if playing { "Now playing" } else { "Last played" }, ctx.name);
-                let embed = EmbedBuilder::new()
-                    .color(COLOR)
-                    .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(&user.lb_name)))
-                    .description(desc)
-                    .footer(EmbedFooterBuilder::new(artist_plays.map_or_else(|| "Artist plays unavailable: no unambiguous identity".into(), |plays| format!("{plays} artist plays"))));
-                Ok(with_art(embed, art))
-            }
             Cmd::Wk { kind, global, query } => {
                 let guild = if global { None } else { ctx.guild };
                 if !global && guild.is_none() {
@@ -1027,11 +1066,13 @@ impl Bot {
                 let counts = async {
                     tokio::try_join!(self.db().who_knows(kind, id, guild), self.db().plays(kind, id, user.id, global))
                 };
-                let Some((rows, own)) = self.roster_read(guild, counts).await? else {
+                // The cover's colour loads while the counts are read.
+                let (read, accent) = tokio::join!(self.roster_read(guild, counts), self.accent(&art, ACCENT_WAIT));
+                let Some((rows, own)) = read? else {
                     return Ok(crate::hist::roster_pending());
                 };
                 let tags = art.tags.take();
-                let embed = self.who_knows_embed(&user, kind, own, global, ctx, &title, &rows, tags, indexing_note);
+                let embed = self.who_knows_embed(&user, kind, own, global, ctx, &title, &rows, tags, indexing_note).color(accent);
                 Ok(with_art(embed, art))
             }
             Cmd::Privacy => {
@@ -1054,7 +1095,7 @@ impl Bot {
                 self.forget_member_cache(ctx.discord_id).await;
                 Ok(reply("Your account and all your data were deleted."))
             }
-            Cmd::Login | Cmd::Help | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
+            Cmd::Np | Cmd::Login | Cmd::Help | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
                 unreachable!("handled above")
             }
         }
@@ -1115,7 +1156,8 @@ impl Bot {
     ) -> EmbedBuilder {
         let row = |rank: String, name: &str, lb_name: &str, plays: i32, me: bool| {
             let link = format!("[{}]({})", link_text(name), crate::lb::profile_url(lb_name));
-            if me { format!("**{rank} {link}** - **{plays}** plays") } else { format!("{rank} {link} - **{plays}** plays") }
+            let plays = bold_count(plays, "play");
+            if me { format!("**{rank} {link}** · {plays}") } else { format!("{rank} {link} · {plays}") }
         };
         let crown = has_crown(kind, global, &rows.iter().map(|r| r.plays).collect::<Vec<_>>());
         let mut lines: Vec<String> = rows
@@ -1137,24 +1179,30 @@ impl Bot {
         }
         let (listeners, total) = rows.first().map_or((0, 0), |r| (r.listeners, r.total));
         let kind_name = match kind { Kind::Artist => "Artist", Kind::Album => "Album", Kind::Track => "Track" };
-        let mut footer = format!("{kind_name} - {listeners} listeners - {total} plays - {} avg", total / listeners.max(1));
+        let mut footer = format!("{kind_name} · {} · {}", count(listeners, "listener"), count(total, "play"));
+        // An average of one listener is just their plays again.
+        if listeners > 1 {
+            footer.push_str(&format!(" · {} per listener on average", count(total / listeners, "play")));
+        }
         if let Some(t) = tags {
             footer = format!("{t}\n{footer}");
         }
         if let Some(n) = note {
             footer = format!("{footer}\n{n}");
         }
-        let heading = match ctx.guild.filter(|_| !global) {
+        // The subject leads; where the listeners are counted is the small line above it.
+        let scope = match ctx.guild.filter(|_| !global) {
             Some(g) => match self.guild_names.read().unwrap().get(&g) {
-                Some(server) => format!("{title} in {server}"),
-                None => format!("{title} in this server"),
+                Some(server) => format!("Listeners in {server}"),
+                None => "Listeners in this server".to_owned(),
             },
-            None => format!("{title} globally"),
+            None => "Listeners across the bot".to_owned(),
         };
         EmbedBuilder::new()
             .color(COLOR)
-            // Discord allows at most 256 characters in an embed title; longer ones stop the message from sending.
-            .title(heading.chars().take(256).collect::<String>())
+            // Discord allows at most 256 characters in an embed title or author; longer ones stop the message from sending.
+            .author(EmbedAuthorBuilder::new(scope.chars().take(256).collect::<String>()))
+            .title(title.chars().take(256).collect::<String>())
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(footer))
     }
@@ -1235,7 +1283,56 @@ pub(crate) fn escape(s: &str) -> String {
 
 fn error_reply(e: anyhow::Error) -> Embed {
     tracing::error!(error = ?e, "command failed");
-    reply("Something went wrong. Try again in a bit.")
+    EmbedBuilder::new().color(ERROR_COLOR).description("Something went wrong. Try again in a bit.").build()
+}
+
+/// np's text: the track (linked when its page is known), the artist and album, and when a past listen was played.
+fn np_text(track: &str, artist: &str, album: Option<&str>, url: Option<&str>, played_at: Option<i64>) -> String {
+    let track = match url {
+        Some(url) => format!("[{}]({url})", link_text(track)),
+        None => escape(track),
+    };
+    let mut desc = format!("**{track}**\n**{}**", escape(artist));
+    if let Some(album) = album {
+        desc.push_str(&format!(" · *{}*", escape(album)));
+    }
+    // The author line is a link, which can't hold a timestamp; Discord shows `<t:…:R>` in the reader's time.
+    if let Some(at) = played_at.filter(|&at| at > 0) {
+        desc.push_str(&format!("\n-# Played <t:{at}:R>"));
+    }
+    desc
+}
+
+/// np's footer: artist, album and track plays, each shown only when its identity is unambiguous.
+fn np_footer(plays: [Option<i32>; 3]) -> String {
+    let parts: Vec<String> = plays.iter().zip(["artist", "album", "track"]).filter_map(|(n, what)| n.map(|n| count(n, &format!("{what} play")))).collect();
+    if parts.is_empty() { "Plays unavailable: no unambiguous identity".into() } else { parts.join(" · ") }
+}
+
+/// `n` with thousands separators, as fmbot writes counts: 48211 → 48,211.
+pub(crate) fn num(n: impl TryInto<i64>) -> String {
+    let n: i64 = n.try_into().unwrap_or(i64::MAX);
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+/// A count with its noun, grouped and in the right number: `count(1, "play")` = "1 play", 48211 → "48,211 plays".
+pub(crate) fn count(n: impl TryInto<i64>, noun: &str) -> String {
+    let n: i64 = n.try_into().unwrap_or(i64::MAX);
+    format!("{} {noun}{}", num(n), if n == 1 { "" } else { "s" })
+}
+
+/// `count` with the number in bold, for a figure that leads a line.
+pub(crate) fn bold_count(n: impl TryInto<i64>, noun: &str) -> String {
+    let n: i64 = n.try_into().unwrap_or(i64::MAX);
+    format!("**{}** {noun}{}", num(n), if n == 1 { "" } else { "s" })
 }
 
 const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a slash command)
@@ -1247,9 +1344,9 @@ const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a 
 `,pace` `,apc`: when you'll hit a play count · `,ms`: your nth listen
 `,year` `,recap` `,receipt` `,iceberg` · `,taste @user` · `,aff`: who listens like you here
 `,od`: overdue favorites · `,comebacks` · `,movers` · `,otd`: on this day · `,obsessions`
-`,growth` `,decades` `,clock`: charts · `,lt`: listening time · `,hidden` · `,ug`: how underground · `,sice` · `,unlinked`
+`,growth` `,decades` `,clock`: charts · `,lt`: listening time · `,hidden`: tracks few others play · `,ug`: how underground · `,sice`: the server's iceberg · `,unlinked`: tracks without a MusicBrainz ID
 `,timezone`: the time zone your days are counted in
-`,c` `,ac` `,tc`: album / artist / track chart, e.g. `,c 4x4 month nt pc s`, with an Edit button
+`,c` `,ac` `,tc`: album / artist / track chart, e.g. `,c 4x4 month` (add `nt` no titles, `pc` play counts, `s` skip missing covers), with an Edit button
 `,update`: fetch your latest listens
 `,privacy`: show or hide yourself in global lists
 `,remove`: delete your account and data
@@ -1742,6 +1839,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn np_text_and_footer() {
+        assert_eq!(
+            np_text("Song_1", "A*B", Some("LP"), Some("https://x.org/t"), Some(1764288000)),
+            "**[Song_1](https://x.org/t)**\n**A\\*B** · *LP*\n-# Played <t:1764288000:R>"
+        );
+        // Playing now (no time), no album, no page: no timestamp line, escaped name.
+        assert_eq!(np_text("a_b", "C", None, None, None), "**a\\_b**\n**C**");
+        assert!(!np_text("t", "a", None, None, Some(0)).contains("Played"));
+        assert_eq!(np_footer([Some(1204), Some(402), Some(77)]), "1,204 artist plays · 402 album plays · 77 track plays");
+        assert_eq!(np_footer([Some(5), None, Some(1)]), "5 artist plays · 1 track play");
+        assert_eq!(np_footer([None; 3]), "Plays unavailable: no unambiguous identity");
+    }
+
+    #[test]
+    fn numbers_are_grouped() {
+        assert_eq!([num(0), num(999), num(1000), num(48211), num(-1234567)], ["0", "999", "1,000", "48,211", "-1,234,567"]);
+        assert_eq!([count(1, "play"), count(0, "play"), count(48211usize, "listener")], ["1 play", "0 plays", "48,211 listeners"]);
+        assert_eq!(bold_count(1, "track"), "**1** track");
+    }
+
+    #[test]
     fn text_aliases() {
         assert!(matches!(parse_text("wa", ""), Some(Cmd::Wk { kind: Kind::Album, global: false, query: None })));
         assert!(matches!(parse_text("gwt", "a - b"), Some(Cmd::Wk { kind: Kind::Track, global: true, query: Some(q) }) if q == "a - b"));
@@ -1908,6 +2026,57 @@ pub(crate) mod tests {
             assert!(reply.contains("only work") || reply.contains("only compares") || reply.contains("only lists"), "{reply}");
         }
         bot.db().delete_user(u).await?;
+        Ok(())
+    }
+
+    /// Real cards for the preview: stores `LB_USER`'s public listens of the last `LB_DAYS` days (default rob, 120)
+    /// and runs the text commands against them. Writes target/cards-live.json and the attached pictures to
+    /// target/card-live/, which `card_preview` draws. `TEST_DATABASE_URL=… cargo test -- --ignored live_cards`
+    #[tokio::test]
+    #[ignore = "real ListenBrainz data"]
+    async fn live_cards() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::draw::fonts();
+        let name = std::env::var("LB_USER").unwrap_or_else(|_| "rob".into());
+        let days: i64 = std::env::var("LB_DAYS").ok().and_then(|d| d.parse().ok()).unwrap_or(120);
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(7301, &name, "token").await?;
+        let lb = crate::lb::Lb::new(std::env::var("LB_TOKEN").unwrap_or_default());
+        let mut after = jiff::Timestamp::now().as_second() - days * 86_400;
+        let mut listens = Vec::new();
+        for _ in 0..60 {
+            let page = lb.listens_after(&name, after, crate::lb::Prio::Command, &mut None).await?;
+            let Some(newest) = page.iter().map(|l| l.listened_at as i64).max() else { break };
+            after = newest;
+            listens.extend(page);
+        }
+        db.store(id, db.intern(&listens).await?, true).await?;
+        db.finish_index(id).await?;
+        let bot = crate::meta::tests::bot(db, lb);
+        let ctx = Ctx { received: Instant::now(), discord_id: 7301, guild: None, name: "zoltrons".into() };
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/card-live");
+        std::fs::create_dir_all(dir)?;
+        let mut cards = Vec::new();
+        for (word, rest) in [
+            ("np", ""), ("gw", ""), ("gwa", ""), ("gwt", ""), ("o", ""), ("streak", ""), ("streaks", ""), ("gaps", ""),
+            ("discoveries", ""), ("dd", ""), ("ll", ""), ("pace", ""), ("apc", ""), ("ms", ""), ("year", ""), ("recap", ""),
+            ("receipt", ""), ("iceberg", ""), ("od", ""), ("comebacks", ""), ("movers", ""), ("otd", ""), ("obsessions", ""),
+            ("growth", ""), ("decades", ""), ("clock", ""), ("lt", ""), ("hidden", ""), ("ug", ""), ("unlinked", ""),
+            ("timezone", ""), ("c", ""), ("ac", "4x4 month"), ("help", ""),
+        ] {
+            let cmd = parse_text(word, rest).unwrap_or_else(|| panic!("{word}"));
+            let out = bot.run_text(&ctx, ",", cmd).await;
+            let mut files = serde_json::Map::new();
+            for f in &out.files {
+                let path = format!("{dir}/{word}-{}", f.filename);
+                std::fs::write(&path, &f.file)?;
+                files.insert(f.filename.clone(), path.into());
+            }
+            cards.push(serde_json::json!({ "name": format!(",{word} {rest}").trim_end(), "components": out.card(), "files": files }));
+        }
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/target/cards-live.json"), serde_json::to_string(&cards)?)?;
+        bot.db().delete_user(id).await?;
         Ok(())
     }
 }

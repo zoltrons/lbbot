@@ -61,11 +61,12 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     };
     let body = chunks_with_first(e.description.as_deref().unwrap_or_default(), MESSAGE_TEXT.saturating_sub(used + 2), first_limit);
 
+    let alt = alt_text(e);
     let mut parts = Vec::new();
     if let Some(img) = &e.image {
         parts.push(Component::MediaGallery(MediaGallery {
             id: None,
-            items: vec![MediaGalleryItem { description: None, media: media(&img.url), spoiler: None }],
+            items: vec![MediaGalleryItem { description: alt.clone(), media: media(&img.url), spoiler: None }],
         }));
     }
     // A title starts a card of its own (WhoKnows, lists); without one, the header and text are one block (np).
@@ -100,7 +101,7 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
             // A section holds at most three texts; the rest follow below it.
             let rest = texts.split_off(texts.len().min(3));
             parts.push(Component::Section(Section {
-                accessory: Box::new(Component::Thumbnail(Thumbnail { description: None, id: None, media: media(&thumb.url), spoiler: None })),
+                accessory: Box::new(Component::Thumbnail(Thumbnail { description: Some(alt), id: None, media: media(&thumb.url), spoiler: None })),
                 components: texts.into_iter().map(text).collect(),
                 id: None,
             }));
@@ -131,6 +132,45 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     parts.extend(rows);
     let accent_color = e.color.map(Some);
     vec![Component::Container(Container { accent_color, components: parts, id: None, spoiler: None })]
+}
+
+/// Alt text for the card's picture, for screen readers: the title, or else the first two lines of the text (np's
+/// track and artist), or the footer's first line (pictures), without Markdown.
+fn alt_text(e: &Embed) -> Option<String> {
+    let first_lines = |s: &str| s.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("-# ")).take(2).collect::<Vec<_>>().join(" - ");
+    // Titles and footers are plain text (escaped only when shown); the description is Markdown.
+    let source = e.title.clone()
+        .or_else(|| e.description.as_deref().map(|d| plain(&first_lines(d))))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| e.footer.as_ref().and_then(|f| f.text.lines().next().map(str::to_owned)))?;
+    let alt: String = source.trim().chars().take(ALT).collect();
+    (!alt.is_empty()).then_some(alt)
+}
+
+/// Discord's limit for a picture's description.
+const ALT: usize = 1024;
+
+/// `s` without Markdown: a link becomes its text, emphasis and escapes go.
+fn plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    // Open parentheses inside a link's URL; balanced ones belong to the URL, as in Discord.
+    let mut url_depth = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            '(' if url_depth > 0 => url_depth += 1,
+            ')' if url_depth > 0 => url_depth -= 1,
+            _ if url_depth > 0 => {}
+            '\\' => out.extend(chars.next()),
+            ']' if chars.peek() == Some(&'(') => {
+                chars.next();
+                url_depth = 1;
+            }
+            '*' | '_' | '[' | '`' | '~' | '|' => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn text(content: String) -> Component {
@@ -211,24 +251,25 @@ pub(crate) mod tests {
     pub(crate) fn samples() -> Vec<(&'static str, Embed, Vec<Component>)> {
         let base = || EmbedBuilder::new().color(crate::bot::COLOR);
         let np = base()
-            .author(EmbedAuthorBuilder::new("Now playing - zoltrons").url("https://listenbrainz.org/user/zoltrons/"))
-            .description("**[Paranoid Android](https://listenbrainz.org/track/x/)**\n**Radiohead** • *OK Computer*")
-            .footer(EmbedFooterBuilder::new("1204 artist plays"))
+            .author(EmbedAuthorBuilder::new("Now playing · zoltrons").url("https://listenbrainz.org/user/zoltrons/"))
+            .description("**[Paranoid Android](https://listenbrainz.org/track/x/)**\n**Radiohead** · *OK Computer*\n-# Played <t:1764288000:R>")
+            .footer(EmbedFooterBuilder::new("1,204 artist plays · 402 album plays · 77 track plays"))
             .thumbnail(ImageSource::url(COVER).unwrap())
             .build();
         let wk_lines = (1..=10)
             .map(|n| {
                 let rank = if n == 1 { "👑".to_owned() } else { format!("{n}\\.") };
                 let link = format!("[user_{n}](https://listenbrainz.org/user/u{n}/)");
-                if n == 3 { format!("**{rank} {link}** - **{}** plays", 500 / n) } else { format!("{rank} {link} - **{}** plays", 500 / n) }
+                if n == 3 { format!("**{rank} {link}** · **{}** plays", 500 / n) } else { format!("{rank} {link} · **{}** plays", 500 / n) }
             })
             .collect::<Vec<_>>()
             .join("\n");
         let wk = base()
-            .title("Radiohead in Brainz Lounge")
+            .author(EmbedAuthorBuilder::new("Listeners in Brainz Lounge"))
+            .title("Radiohead")
             .url("https://listenbrainz.org/artist/a74b1b7f/")
             .description(wk_lines)
-            .footer(EmbedFooterBuilder::new("alternative rock, art rock, electronic\nArtist - 10 listeners - 1463 plays - 146 avg"))
+            .footer(EmbedFooterBuilder::new("alternative rock · art rock · electronic\nArtist · 10 listeners · 1,463 plays · 146 plays per listener on average"))
             .thumbnail(ImageSource::url(COVER).unwrap())
             .build();
         let days = (0..4)
@@ -248,13 +289,13 @@ pub(crate) mod tests {
             .description(days)
             .footer(EmbedFooterBuilder::new("Page 1/3 · 28 days\nDays are counted in Europe/Istanbul"))
             .build();
-        let pages = row(vec![button("⏮", "a", true), button("◀", "b", true), button("▶", "c", false), button("⏭", "d", false)]);
+        let pages = crate::hist::page_buttons(1, 0, 0, 3);
         let chart = base()
             .title("3x3 weekly album chart for zoltrons")
             .url("https://listenbrainz.org/user/zoltrons/")
             .image(ImageSource::attachment("chart.png").unwrap())
             .description("Rainbow sorted")
-            .footer(EmbedFooterBuilder::new("zoltrons has 48211 listens · 1 without a cover"))
+            .footer(EmbedFooterBuilder::new("zoltrons has 48,211 listens · 1 without a cover"))
             .build();
         let picture = base()
             .image(ImageSource::attachment("iceberg.png").unwrap())
@@ -302,6 +343,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// Writes target/card-preview.html: the samples' cards beside fmbot's, drawn like Discord (scripts/card-preview.html).
+    #[test]
+    #[ignore = "writes a preview file"]
+    fn card_preview() {
+        let cards: Vec<_> =
+            samples().into_iter().map(|(name, e, rows)| serde_json::json!({ "name": name, "components": card(&e, &rows) })).collect();
+        let json = serde_json::to_string(&cards).unwrap().replace("</", "<\\/");
+        // live_cards' real cards, when it has run.
+        let live = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/target/cards-live.json")).unwrap_or_else(|_| "[]".into());
+        let page = include_str!("../scripts/card-preview.html")
+            .replacen("/*BRAINZ*/[]", &json, 1)
+            .replacen("/*LIVE*/[]", &live.replace("</", "<\\/"), 1);
+        let out = concat!(env!("CARGO_MANIFEST_DIR"), "/target/card-preview.html");
+        std::fs::write(out, page).unwrap();
+        println!("{out}");
+    }
+
     #[test]
     fn layout() {
         let s = samples();
@@ -310,7 +368,7 @@ pub(crate) mod tests {
             _ => panic!(),
         };
         // np: header and track beside the cover, the footer right under it.
-        assert!(matches!(parts(0).as_slice(), [Component::Section(_), Component::TextDisplay(f)] if f.content == "-# 1204 artist plays"));
+        assert!(matches!(parts(0).as_slice(), [Component::Section(_), Component::TextDisplay(f)] if f.content.starts_with("-# 1,204 artist plays")));
         // chart: picture first, the Edit button beside the footer, as in fmbot.
         assert!(matches!(parts(3).as_slice(), [Component::MediaGallery(_), Component::TextDisplay(_), Component::TextDisplay(_), Component::Section(_)]));
         // login: the text, then its button.
@@ -318,6 +376,19 @@ pub(crate) mod tests {
         // overview: title, rule, days, rule, footer, buttons.
         assert!(matches!(parts(2).as_slice(), [Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::ActionRow(_)]));
         assert!(matches!(parts(7).as_slice(), [Component::TextDisplay(_)]));
+    }
+
+    #[test]
+    fn pictures_have_alt_text() {
+        let s = samples();
+        let np = card(&s[0].1, &s[0].2);
+        let Component::Container(c) = &np[0] else { panic!() };
+        let Component::Section(sec) = &c.components[0] else { panic!() };
+        let Component::Thumbnail(t) = sec.accessory.as_ref() else { panic!() };
+        assert_eq!(t.description.clone().flatten().as_deref(), Some("Paranoid Android - Radiohead · OK Computer"));
+        assert_eq!(alt_text(&s[4].1).as_deref(), Some("Your iceberg · all time"));
+        assert_eq!(alt_text(&EmbedBuilder::new().title("Sun_Ra [Live]").build()).as_deref(), Some("Sun_Ra [Live]"));
+        assert_eq!(plain(r"a\_b [x (y)](https://u.org/a_(b)) **c**"), "a_b x (y) c");
     }
 
     #[test]

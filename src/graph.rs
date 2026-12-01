@@ -7,14 +7,15 @@ use crate::draw::{DISPLAY, FALLBACK, MONO, SANS, clip, xml};
 
 const W: f32 = 800.0;
 const SURFACE: &str = "#191919";
-const BAR: &str = "#338ced";
+/// ListenBrainz orange, the cards' accent, so a picture and its card read as one thing.
+const BAR: &str = "#eb743b";
 const INK: &str = "#ececec";
 const MUTED: &str = "#9a9a9a";
 const GRID: &str = "#ffffff";
-/// One-hue sequential ramp (dark to light on the dark surface), for the heatmap.
+/// One-hue sequential ramp of the accent (dark to light on the dark surface), for the heatmap.
 const RAMP: [(u8, u8, u8); 7] =
-    [(0x0f, 0x4a, 0x96), (0x1b, 0x64, 0xbe), (0x25, 0x7d, 0xe0), (0x51, 0x9c, 0xed), (0x84, 0xb9, 0xf3), (0xb6, 0xd5, 0xf8), (0xcc, 0xe3, 0xfd)];
-const EMPTY: &str = "#26262e";
+    [(0x5a, 0x26, 0x0f), (0x80, 0x37, 0x16), (0xa8, 0x4a, 0x1f), (0xd0, 0x5f, 0x2a), (0xeb, 0x74, 0x3b), (0xf3, 0xa0, 0x76), (0xf9, 0xcd, 0xb3)];
+const EMPTY: &str = "#262626";
 
 /// The text above a chart: what is counted (`kicker`), whose (`title`) and over what (`label`).
 pub struct Heading<'a> {
@@ -27,13 +28,13 @@ fn open(h: f32, head: &Heading) -> String {
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" font-family="{SANS}, {FALLBACK}">
 <rect width="{W}" height="{h}" fill="{SURFACE}"/>
-<text x="32" y="42" font-family="{MONO}, {FALLBACK}" font-size="12" letter-spacing="4" fill="{MUTED}">{}</text>
-<text x="32" y="84" font-family="{DISPLAY}, {FALLBACK}" font-weight="800" font-size="34" fill="{INK}">{}</text>
-<text x="32" y="110" font-family="{MONO}, {FALLBACK}" font-size="12" letter-spacing="2" fill="{MUTED}">{}</text>
+<text x="32" y="42" font-size="14" fill="{MUTED}">{}</text>
+<text x="32" y="84" font-family="{DISPLAY}, {FALLBACK}" font-weight="600" font-size="34" fill="{INK}">{}</text>
+<text x="32" y="110" font-family="{MONO}, {FALLBACK}" font-size="12" fill="{MUTED}">{}</text>
 "##,
-        xml(&head.kicker.to_uppercase()),
+        xml(head.kicker),
         xml(&clip(head.title, 36)),
-        xml(&clip(&head.label.to_uppercase(), 64)),
+        xml(&clip(head.label, 64)),
     )
 }
 
@@ -190,8 +191,8 @@ mod tests {
         assert_eq!(short(1_500), "1.5K");
         assert_eq!(short(2_000_000), "2M");
         assert_eq!(shade(0, 10), EMPTY);
-        assert_eq!(shade(10, 10), "#cce3fd");
-        assert_eq!(shade(1, 1_000_000), "#0f4a96");
+        assert_eq!(shade(10, 10), "#f9cdb3");
+        assert_eq!(shade(1, 1_000_000), "#5a260f");
     }
 
     #[test]

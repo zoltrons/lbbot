@@ -686,7 +686,8 @@ impl Bot {
         settings.extend(c.skip.then(|| format!("{} without an image skipped", capitalized(kind_word(c.kind)))));
         settings.extend(c.rainbow.then(|| "Rainbow sorted".to_owned()));
         let total = i64::from(h.listens);
-        let mut footer = format!("{} has {total} listens", user.lb_name);
+        // fmbot's footer total, scoped so it isn't read as the chart period's count.
+        let mut footer = format!("{} has {} all time", user.lb_name, crate::bot::count(total, "play"));
         if missing > 0 {
             footer.push_str(&format!(" · {missing} without a cover"));
         }
@@ -705,7 +706,6 @@ impl Bot {
         let mut embed = EmbedBuilder::new()
             .color(COLOR)
             .title(title.chars().take(256).collect::<String>())
-            .url(crate::lb::profile_url(&user.lb_name))
             .image(ImageSource::attachment("chart.png")?)
             .footer(EmbedFooterBuilder::new(footer));
         if !settings.is_empty() {
@@ -737,6 +737,27 @@ pub(crate) struct ChartCache {
     releases: Answers<String>,
     /// Release group id → its record.
     groups: Answers<String>,
+}
+
+impl ChartCache {
+    /// fmbot's card accent: the cover's average colour, from the charts' cover cache (a download a card stops
+    /// waiting for still lands there for the next card).
+    pub(crate) async fn accent(&self, lb: &crate::lb::Lb, url: String) -> Option<u32> {
+        match self.covers.get(lb, url, 300).await {
+            CoverResult::Image(image) => accent_rgb(image.color),
+            _ => None,
+        }
+    }
+}
+
+/// `rgb` (0..1) as an accent, lifted so a dark cover's bar still shows on Discord's dark theme; a black one has none.
+fn accent_rgb(rgb: [f32; 3]) -> Option<u32> {
+    let max = rgb.iter().copied().fold(0.0, f32::max);
+    if max < 0.08 {
+        return None;
+    }
+    let lift = (0.55 / max).max(1.0);
+    Some(rgb.iter().fold(0, |c, v| c << 8 | ((v * lift).min(1.0) * 255.0).round() as u32))
 }
 
 /// The answers `cache` holds for `keys`, plus one `fetch` for the rest. Only found answers are kept, so an item
@@ -1058,7 +1079,7 @@ fn svg(c: &Chart, tiles: &[Tile]) -> String {
             false => Vec::new(),
         };
         if c.plays {
-            lines.push((format!("{} plays", t.plays), 13.0 * k));
+            lines.push((crate::bot::count(t.plays, "play"), 13.0 * k));
         }
         if lines.is_empty() {
             continue;
@@ -1889,6 +1910,13 @@ mod tests {
         assert!((0..300).all(|_| !allow(&mut uses, 1, start)), "refused from the fifth on, without overflowing");
         assert!(allow(&mut uses, 2, start), "others aren't limited");
         assert!(allow(&mut uses, 1, start + WINDOW), "a new window");
+    }
+
+    #[test]
+    fn accents_show_on_dark_theme() {
+        assert_eq!(accent_rgb([1.0, 0.5, 0.0]), Some(0xff8000));
+        assert_eq!(accent_rgb([0.2, 0.1, 0.1]), Some(0x8c4646));
+        assert_eq!(accent_rgb([0.01, 0.01, 0.02]), None);
     }
 
     #[test]
