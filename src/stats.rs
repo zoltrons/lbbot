@@ -8,9 +8,9 @@ use crate::history::Entry;
 pub const DAY: i64 = 86_400;
 
 /// Plays per key, most first (ties by key, so the output is stable).
-pub fn top(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> Vec<(i32, u32)> {
+pub fn top<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> Vec<(i32, u32)> {
     let mut counts: HashMap<i32, u32> = HashMap::new();
-    for k in entries.iter().filter_map(&key) {
+    for k in entries.iter().flat_map(&key) {
         *counts.entry(k).or_default() += 1;
     }
     let mut v: Vec<_> = counts.into_iter().collect();
@@ -19,10 +19,10 @@ pub fn top(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> Vec<(i32, 
 }
 
 /// Each key's most played (track, album) pair, ties to the lowest ids: the names a chart looks its cover up by.
-pub fn top_pairs(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> HashMap<i32, (i32, i32)> {
+pub fn top_pairs<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> HashMap<i32, (i32, i32)> {
     let mut counts: HashMap<(i32, i32, i32), u32> = HashMap::new();
     for e in entries {
-        if let Some(k) = key(e) {
+        for k in key(e) {
             *counts.entry((k, e.recording_key(), e.album)).or_default() += 1;
         }
     }
@@ -43,27 +43,41 @@ pub fn range(entries: &[Entry], from: i64, to: i64) -> &[Entry] {
     &entries[a..b.max(a)]
 }
 
-/// The current streak: (key, how many of the newest listens share it, when it started).
-pub fn streak(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> Option<(i32, usize, i64)> {
-    let k = key(entries.last()?)?;
-    let n = entries.iter().rev().take_while(|e| key(e) == Some(k)).count();
-    Some((k, n, entries[entries.len() - n].ts))
+/// The current streak: (key, how many of the newest listens share it, when it started). A listen with several
+/// keys (credited artists) continues each of their runs; the longest wins, the first key on a tie.
+pub fn streak<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> Option<(i32, usize, i64)> {
+    key(entries.last()?).into_iter()
+        .map(|k| {
+            let n = entries.iter().rev().take_while(|e| key(e).into_iter().any(|x| x == k)).count();
+            (k, n, entries[entries.len() - n].ts)
+        })
+        .fold(None, |best: Option<(i32, usize, i64)>, s| if best.is_some_and(|b| b.1 >= s.1) { best } else { Some(s) })
 }
 
 /// The longest run of each key, at least `min` long, longest first: (key, length, start).
-pub fn streaks(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, min: usize) -> Vec<(i32, usize, i64)> {
+pub fn streaks<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, min: usize) -> Vec<(i32, usize, i64)> {
     let mut best: HashMap<i32, (usize, i64)> = HashMap::new();
-    let mut i = 0;
-    while i < entries.len() {
-        let k = key(&entries[i]);
-        let j = i + entries[i..].iter().take_while(|e| key(e) == k).count();
-        if let Some(k) = k {
-            let b = best.entry(k).or_insert((0, 0));
-            if j - i > b.0 {
-                *b = (j - i, entries[i].ts);
-            }
+    // The runs still going: key → (length, start).
+    let mut open: HashMap<i32, (usize, i64)> = HashMap::new();
+    let mut next: HashMap<i32, (usize, i64)> = HashMap::new();
+    let mut close = |k: i32, run: (usize, i64)| {
+        let b = best.entry(k).or_insert((0, 0));
+        if run.0 > b.0 {
+            *b = run;
         }
-        i = j;
+    };
+    for e in entries {
+        for k in key(e) {
+            let (n, start) = open.remove(&k).unwrap_or((0, e.ts));
+            next.insert(k, (n + 1, start));
+        }
+        for (k, run) in open.drain() {
+            close(k, run);
+        }
+        std::mem::swap(&mut open, &mut next);
+    }
+    for (k, run) in open {
+        close(k, run);
     }
     let mut v: Vec<_> = best.into_iter().filter(|(_, (n, _))| *n >= min).map(|(k, (n, t))| (k, n, t)).collect();
     v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
@@ -71,17 +85,18 @@ pub fn streaks(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, min: usiz
 }
 
 /// Each key's longest pause between two plays, longest first: (key, seconds, when they came back).
-pub fn gaps(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> Vec<(i32, i64, i64)> {
+pub fn gaps<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> Vec<(i32, i64, i64)> {
     let mut last: HashMap<i32, i64> = HashMap::new();
     let mut best: HashMap<i32, (i64, i64)> = HashMap::new();
     for e in entries {
-        let Some(k) = key(e) else { continue };
-        if let Some(prev) = last.insert(k, e.ts)
-            && e.ts > prev
-        {
-            let b = best.entry(k).or_insert((0, 0));
-            if e.ts - prev > b.0 {
-                *b = (e.ts - prev, e.ts);
+        for k in key(e) {
+            if let Some(prev) = last.insert(k, e.ts)
+                && e.ts > prev
+            {
+                let b = best.entry(k).or_insert((0, 0));
+                if e.ts - prev > b.0 {
+                    *b = (e.ts - prev, e.ts);
+                }
             }
         }
     }
@@ -91,10 +106,10 @@ pub fn gaps(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> Vec<(i32,
 }
 
 /// When each key was first played.
-pub fn first_plays(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> HashMap<i32, i64> {
+pub fn first_plays<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> HashMap<i32, i64> {
     let mut first = HashMap::new();
     for e in entries {
-        if let Some(k) = key(e) {
+        for k in key(e) {
             first.entry(k).or_insert(e.ts);
         }
     }
@@ -151,10 +166,10 @@ pub fn same_days(today: i64, first_year: i64) -> Vec<(i64, i64)> {
 /// Alistral's overdue factor. For keys played at least `min` times: the usual gap is (now - first play) / plays,
 /// and the factor is how many of those gaps have passed since the last play. Over 1 means it's late.
 /// (key, factor, last play, usual gap in seconds), most overdue first.
-pub fn overdue(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, now: i64, min: u32) -> Vec<(i32, f64, i64, i64)> {
+pub fn overdue<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, now: i64, min: u32) -> Vec<(i32, f64, i64, i64)> {
     let mut seen: HashMap<i32, (i64, i64, u32)> = HashMap::new();
     for e in entries {
-        if let Some(k) = key(e) {
+        for k in key(e) {
             let s = seen.entry(k).or_insert((e.ts, e.ts, 0));
             s.1 = e.ts;
             s.2 += 1;
@@ -175,11 +190,11 @@ pub fn overdue(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, now: i64,
 
 /// Keys played in [from, to) after a break: not played in the same length of time before `from`, but played
 /// earlier. (key, plays in the period, last play before the break), most played first.
-pub fn comebacks(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, from: i64, to: i64) -> Vec<(i32, u32, i64)> {
+pub fn comebacks<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, from: i64, to: i64) -> Vec<(i32, u32, i64)> {
     let away = from - (to - from);
     let mut last_before: HashMap<i32, i64> = HashMap::new();
     for e in range(entries, i64::MIN, from) {
-        if let Some(k) = key(e) {
+        for k in key(e) {
             last_before.insert(k, e.ts);
         }
     }
@@ -192,12 +207,12 @@ pub fn comebacks(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, from: i
 /// Rank changes in the all-time top since `from`, for today's top `limit`: (key, rank now, rank at `from`, plays
 /// since). Ranks start at 1; `None` = not played before. Only keys that climbed, biggest climb first; a new key
 /// climbs from just below the old list.
-pub fn movers(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, from: i64, limit: usize) -> Vec<(i32, usize, Option<usize>, u32)> {
+pub fn movers<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, from: i64, limit: usize) -> Vec<(i32, usize, Option<usize>, u32)> {
     let before = top(range(entries, i64::MIN, from), &key);
     let rank_before: HashMap<i32, usize> = before.iter().enumerate().map(|(i, (k, _))| (*k, i + 1)).collect();
     let mut since: HashMap<i32, u32> = HashMap::new();
     for e in range(entries, from, i64::MAX) {
-        if let Some(k) = key(e) {
+        for k in key(e) {
             *since.entry(k).or_default() += 1;
         }
     }
@@ -215,10 +230,10 @@ pub fn movers(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, from: i64,
 }
 
 /// Each key's biggest day: (key, day, plays that day), biggest first. `day` turns a time into a day number.
-pub fn binges(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, day: impl Fn(i64) -> i64) -> Vec<(i32, i64, u32)> {
+pub fn binges<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, day: impl Fn(i64) -> i64) -> Vec<(i32, i64, u32)> {
     let mut per_day: HashMap<(i32, i64), u32> = HashMap::new();
     for e in entries {
-        if let Some(k) = key(e) {
+        for k in key(e) {
             *per_day.entry((k, day(e.ts))).or_default() += 1;
         }
     }
@@ -236,11 +251,14 @@ pub fn binges(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, day: impl 
 
 /// Artists with at least `min` plays, at least `share` of them one track: (artist, track, track plays, artist
 /// plays), most played first.
-pub fn one_track_artists(entries: &[Entry], artist_of: impl Fn(&Entry) -> Option<i32>, track_of: impl Fn(&Entry) -> Option<i32>, min: u32, share: f64) -> Vec<(i32, i32, u32, u32)> {
+pub fn one_track_artists<A: IntoIterator<Item = i32>, T: IntoIterator<Item = i32>>(
+    entries: &[Entry], artist_of: impl Fn(&Entry) -> A, track_of: impl Fn(&Entry) -> T, min: u32, share: f64,
+) -> Vec<(i32, i32, u32, u32)> {
     let mut artists: HashMap<i32, (u32, i32, u32)> = HashMap::new();
     let mut tracks = HashMap::<(i32, i32), u32>::new();
     for entry in entries {
-        if let (Some(artist), Some(track)) = (artist_of(entry), track_of(entry)) {
+        let Some(track) = track_of(entry).into_iter().next() else { continue };
+        for artist in artist_of(entry) {
             *tracks.entry((artist, track)).or_default() += 1;
         }
     }
@@ -306,10 +324,10 @@ pub fn average_length(entries: &[Entry], length: impl Fn(i32) -> Option<i64>) ->
 }
 
 /// Time per key in ms, most first; `length` gives each play's length.
-pub fn time_by(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, length: impl Fn(&Entry) -> i64) -> Vec<(i32, i64)> {
+pub fn time_by<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, length: impl Fn(&Entry) -> i64) -> Vec<(i32, i64)> {
     let mut out: HashMap<i32, i64> = HashMap::new();
     for e in entries {
-        if let Some(k) = key(e) {
+        for k in key(e) {
             *out.entry(k).or_default() += length(e);
         }
     }
@@ -398,6 +416,19 @@ mod tests {
         assert_eq!(range(&h, 20, 50).len(), 3);
         assert_eq!(range(&h, 50, 20).len(), 0);
         assert_eq!(first_plays(&h, key)[&2], 30);
+    }
+
+    #[test]
+    fn a_listen_with_several_keys_counts_for_each() {
+        // Tracks 1 and 2 credit artists 10 and 20; track 3 only 10.
+        let artists = |x: &Entry| match x.track { 1 | 2 => vec![10, 20], _ => vec![10] };
+        let h = [e(0, 1), e(10, 2), e(20, 3), e(30, 1), e(40, 2)];
+        assert_eq!(top(&h, artists), [(10, 5), (20, 4)]);
+        assert_eq!(streaks(&h, artists, 2), [(10, 5, 0), (20, 2, 0)]);
+        assert_eq!(streak(&h, artists), Some((10, 5, 0)));
+        assert_eq!(streak(&h[3..], |x: &Entry| if x.track == 1 { vec![20, 10] } else { vec![10] }), Some((10, 2, 30)));
+        assert_eq!(gaps(&h, artists)[0], (20, 20, 30));
+        assert_eq!(one_track_artists(&h, artists, |x: &Entry| Some(x.track), 1, 0.0).len(), 2);
     }
 
     #[test]

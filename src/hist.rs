@@ -40,23 +40,69 @@ pub(crate) struct Hist {
     pub listens: i32,
     /// The artist of each track.
     pub artist: HashMap<i32, i32>,
+    /// Each recording identity's other credited artists: (base artist, exact identity or the base artist). A listen
+    /// counts for them too.
+    pub credits: HashMap<i32, Vec<(i32, i32)>>,
     /// Counting keys may merge unambiguous legacy names; the entries retain their exact metadata IDs.
     pub artist_keys: HashMap<i32, i32>,
     pub recording_keys: HashMap<i32, i32>,
     pub tz: Tz,
 }
 
+/// The keys a listen counts for: one album or track, every credited artist.
+pub(crate) struct Keys<'a> {
+    first: Option<i32>,
+    rest: std::slice::Iter<'a, (i32, i32)>,
+    /// Applied to `rest`; `None` keeps the exact identities.
+    merge: Option<&'a HashMap<i32, i32>>,
+}
+
+impl Iterator for Keys<'_> {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if let Some(k) = self.first.take() {
+            return Some(k);
+        }
+        let &(_, id) = self.rest.next()?;
+        Some(self.merge.and_then(|m| m.get(&id)).copied().unwrap_or(id))
+    }
+}
+
 impl Hist {
-    pub(crate) fn key(&self, kind: Kind) -> impl Fn(&Entry) -> Option<i32> + '_ {
+    pub(crate) fn key<'a>(&'a self, kind: Kind) -> impl Fn(&Entry) -> Keys<'a> + 'a {
         move |e| match kind {
-            Kind::Artist => self.artist_identity(e).map(|id| self.artist_keys.get(&id).copied().unwrap_or(id)),
-            Kind::Album => (e.album != 0).then_some(e.album),
-            Kind::Track => Some(self.recording_keys.get(&e.recording_key()).copied().unwrap_or(e.recording_key())),
+            Kind::Artist => self.artists(e, Some(&self.artist_keys)),
+            Kind::Album => self.single((e.album != 0).then_some(e.album)),
+            Kind::Track => self.single(Some(self.recording_keys.get(&e.recording_key()).copied().unwrap_or(e.recording_key()))),
         }
     }
 
-    pub(crate) fn artist_identity(&self, entry: &Entry) -> Option<i32> {
-        if entry.artist != 0 { Some(entry.artist) } else { self.artist.get(&entry.track).copied() }
+    fn single(&self, k: Option<i32>) -> Keys<'_> {
+        Keys { first: k, rest: [].iter(), merge: None }
+    }
+
+    /// Every credited artist of the listen, the main one first; merged into counting keys when `merge` is given.
+    fn artists<'a>(&'a self, entry: &Entry, merge: Option<&'a HashMap<i32, i32>>) -> Keys<'a> {
+        let main = if entry.artist != 0 { Some(entry.artist) } else { self.artist.get(&entry.track).copied() };
+        let rest = self.credits.get(&entry.recording).map_or(&[][..], Vec::as_slice);
+        Keys { first: main.map(|id| merge.and_then(|m| m.get(&id)).copied().unwrap_or(id)), rest: rest.iter(), merge }
+    }
+
+    /// Every credited artist's exact identity, for looking artists up by their MusicBrainz id.
+    pub(crate) fn artist_identities(&self, entry: &Entry) -> Keys<'_> {
+        self.artists(entry, None)
+    }
+
+    /// Whether `artist` (a base artist, as `Db::find` gives) is credited on the listen.
+    pub(crate) fn credits_artist(&self, entry: &Entry, artist: i32) -> bool {
+        self.artist.get(&entry.track) == Some(&artist)
+            || self.credits.get(&entry.recording).is_some_and(|c| c.iter().any(|&(base, _)| base == artist))
+    }
+
+    /// Whether the listen counts for `id` of `kind`.
+    pub(crate) fn counts_for(&self, kind: Kind, id: i32) -> impl Fn(&Entry) -> bool + '_ {
+        let key = self.key(kind);
+        move |e| key(e).any(|k| k == id)
     }
 
     /// Today's local day number.
@@ -332,7 +378,8 @@ impl Bot {
             Hc::DiscoveryDate | Hc::LastListened => match self.find_in(user, kind, arg).await? {
                 Ok((name, id)) => {
                     let name = escape(&name);
-                    let ts: Vec<i64> = h.entries.iter().filter(|e| h.key(kind)(e) == Some(id)).map(|e| e.ts).collect();
+                    let of_id = h.counts_for(kind, id);
+                    let ts: Vec<i64> = h.entries.iter().filter(|e| of_id(e)).map(|e| e.ts).collect();
                     let (count, first, last) = (ts.len(), ts.first().copied(), ts.last().copied());
                     let text = match (cmd, first, last) {
                         (Hc::DiscoveryDate, Some(t), _) => format!("You first listened to **{name}** on {} ({}).", date(t), ago(t)),
@@ -354,10 +401,10 @@ impl Bot {
                 let (goal, artist) = if full.is_some() { (None, arg.trim()) } else { goal_and_name(arg) };
                 match self.find_in(user, Kind::Artist, artist).await? {
                     Ok((name, id)) => {
-                        let key = h.key(Kind::Artist);
-                        let total = h.entries.iter().filter(|e| key(e) == Some(id)).count() as i64;
+                        let of_artist = h.counts_for(Kind::Artist, id);
+                        let total = h.entries.iter().filter(|e| of_artist(e)).count() as i64;
                         let goal = goal.filter(|&g| g > 0).unwrap_or_else(|| stats::next_goal(total, true));
-                        pace_embed(&format!("Your pace for {name}"), &Opts::default(), total, goal, &h.entries, |e| key(e) == Some(id))
+                        pace_embed(&format!("Your pace for {name}"), &Opts::default(), total, goal, &h.entries, of_artist)
                     }
                     Err(e) => return Ok(e.into()),
                 }
@@ -474,20 +521,23 @@ impl Bot {
 
     async fn history_stats(&self, user: &User, entries: Vec<Entry>, listens: i32, need_artists: bool) -> Result<Hist> {
         let recordings: Vec<_> = entries.iter().filter_map(|e| (e.recording != 0).then_some(e.recording)).collect::<std::collections::HashSet<_>>().into_iter().collect();
-        let (artist, artist_keys, recording_keys) = if need_artists {
+        let (artist, credits, artist_keys, recording_keys) = if need_artists {
             let mut tracks: Vec<i32> = entries.iter().map(|e| e.track).collect();
             tracks.sort_unstable();
             tracks.dedup();
-            let artists: Vec<_> = entries.iter().filter_map(|e| (e.artist != 0).then_some(e.artist)).collect::<std::collections::HashSet<_>>().into_iter().collect();
-            tokio::try_join!(
-                self.db().track_artists(&tracks),
+            let mut artists: std::collections::HashSet<i32> = entries.iter().filter_map(|e| (e.artist != 0).then_some(e.artist)).collect();
+            let (artist, credits) = tokio::try_join!(self.db().track_artists(&tracks), self.db().track_credits(&recordings))?;
+            artists.extend(credits.values().flatten().map(|c| c.1));
+            let artists: Vec<i32> = artists.into_iter().collect();
+            let (artist_keys, recording_keys) = tokio::try_join!(
                 self.db().history_identities(Kind::Artist, &artists),
                 self.db().history_identities(Kind::Track, &recordings),
-            )?
+            )?;
+            (artist, credits, artist_keys, recording_keys)
         } else {
-            (HashMap::new(), HashMap::new(), self.db().history_identities(Kind::Track, &recordings).await?)
+            (HashMap::new(), HashMap::new(), HashMap::new(), self.db().history_identities(Kind::Track, &recordings).await?)
         };
-        Ok(Hist { artist, artist_keys, recording_keys, entries, listens, tz: Tz::new(user.tz.as_deref()) })
+        Ok(Hist { artist, credits, artist_keys, recording_keys, entries, listens, tz: Tz::new(user.tz.as_deref()) })
     }
 
     /// Escaped display names; an id without one shows as "?".
@@ -623,7 +673,10 @@ impl Bot {
     async fn taste(&self, mine: &Hist, theirs: &Hist, other: &User, from: i64, label: &str) -> Result<Embed> {
         let count = |h: &Hist| -> (HashMap<i32, i64>, i64) {
             let slice = stats::range(&h.entries, from, i64::MAX);
-            (stats::top(slice, h.key(Kind::Artist)).into_iter().map(|(k, n)| (k, i64::from(n))).collect(), slice.len() as i64)
+            let plays: HashMap<i32, i64> = stats::top(slice, h.key(Kind::Artist)).into_iter().map(|(k, n)| (k, i64::from(n))).collect();
+            // A listen counts for each credited artist, so the shares are of all artist plays, not of the listens.
+            let total = plays.values().sum();
+            (plays, total)
         };
         let ((a, at), (b, bt)) = (count(mine), count(theirs));
         let score = stats::affinity(&a, at, &b, bt) * 100.0;
@@ -637,7 +690,9 @@ impl Bot {
 
     /// Members ranked by how much of their listening overlaps with this user's top 50 artists.
     async fn affinity(&self, user: &User, h: &Hist, guild: i64) -> Result<EmbedBuilder> {
-        let mine: HashMap<i32, i64> = stats::top(&h.entries, h.key(Kind::Artist)).into_iter().take(50).map(|(k, n)| (k, i64::from(n))).collect();
+        let all = stats::top(&h.entries, h.key(Kind::Artist));
+        let my_total: i64 = all.iter().map(|r| i64::from(r.1)).sum();
+        let mine: HashMap<i32, i64> = all.into_iter().take(50).map(|(k, n)| (k, i64::from(n))).collect();
         let ids: Vec<i32> = mine.keys().copied().collect();
         let mut others: HashMap<i32, (String, i64, HashMap<i32, i64>)> = HashMap::new();
         let Some(rows) = self.roster_read(Some(guild), self.db().member_artist_plays(guild, &ids)).await? else {
@@ -650,7 +705,7 @@ impl Bot {
         }
         let mut ranked: Vec<(f64, String)> = others
             .into_values()
-            .map(|(name, total, plays)| (stats::affinity(&mine, h.entries.len() as i64, &plays, total), name))
+            .map(|(name, total, plays)| (stats::affinity(&mine, my_total, &plays, total), name))
             .collect();
         ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         let lines = ranked.iter().take(15).map(|(s, name)| format!("**{}**: {:.0}%", escape(name), s * 100.0));
@@ -659,7 +714,7 @@ impl Bot {
 
     async fn iceberg(&self, ctx: &Ctx, h: &Hist, from: i64, label: &str, note: Option<&str>) -> Result<Out> {
         let slice = stats::range(&h.entries, from, i64::MAX);
-        let plays = stats::top(slice, |e| h.artist_identity(e)).into_iter()
+        let plays = stats::top(slice, |e| h.artist_identities(e)).into_iter()
             .map(|(id, count)| (id, i64::from(count))).collect();
         let (ranked, mbids) = self.ranked_artists(plays, 50).await?;
         if ranked.is_empty() {

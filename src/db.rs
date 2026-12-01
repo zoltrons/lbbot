@@ -217,6 +217,16 @@ impl Db {
             .bind(COUNTING_VERSION).fetch_all(&self.0).await?)
     }
 
+    /// Indexed accounts whose listens haven't been read for their credited artists yet (see migration 0016).
+    pub async fn unscanned_credit_users(&self) -> Result<Vec<i32>> {
+        Ok(sqlx::query_scalar("SELECT id FROM users WHERE indexed AND NOT credits_scanned ORDER BY id").fetch_all(&self.0).await?)
+    }
+
+    pub async fn mark_credits_scanned(&self, user_id: i32) -> Result<()> {
+        sqlx::query("UPDATE users SET credits_scanned = true WHERE id = $1").bind(user_id).execute(&self.0).await?;
+        Ok(())
+    }
+
     pub async fn unindexed_users(&self) -> Result<Vec<i32>> {
         Ok(sqlx::query_scalar("SELECT id FROM users WHERE NOT indexed AND lb_token IS NOT NULL").fetch_all(&self.0).await?)
     }
@@ -312,7 +322,9 @@ impl Db {
 
     /// Turns names into ids and inserts the missing ones. The result is in the same order as `listens`.
     pub async fn intern(&self, listens: &[Listen]) -> Result<Vec<Entry>> {
-        let mut artist_names: Vec<String> = listens.iter().map(|l| l.track_metadata.artist_name.clone()).collect();
+        let mut artist_names: Vec<String> = listens.iter()
+            .flat_map(|l| std::iter::once(&l.track_metadata.artist_name).chain(l.track_metadata.credits.iter().map(|c| &c.0)))
+            .cloned().collect();
         artist_names.sort_unstable();
         artist_names.dedup();
         sqlx::query(
@@ -343,9 +355,14 @@ impl Db {
             tracing::warn!(error = ?e, "storing album hints failed");
         }
 
-        let artist_ids = self.intern_identities("artists", listens.iter().filter_map(|l| {
-            l.track_metadata.artist_mbid.as_deref().map(|mbid| (artist_of(l), mbid))
-        })).await?;
+        let mut artist_mbids: Vec<(i32, &str)> = Vec::new();
+        for l in listens {
+            let m = &l.track_metadata;
+            artist_mbids.extend(m.artist_mbid.as_deref().map(|mbid| (artist_of(l), mbid)));
+            artist_mbids.extend(m.credits.iter().filter_map(|(name, mbid)| Some((artists[name], mbid.as_deref()?))));
+        }
+        let artist_ids = self.intern_identities("artists", artist_mbids.into_iter()).await?;
+        self.save_credits(listens, &artists, &artist_ids).await?;
         let track_ids = self.intern_identities("tracks", listens.iter().filter_map(|l| {
             let m = &l.track_metadata;
             m.recording_mbid.as_deref().map(|mbid| (tracks[&(artist_of(l), m.track_name.clone())], mbid))
@@ -390,6 +407,53 @@ impl Db {
             .collect())
     }
 
+    /// The other artists credited on each recording (see migration 0016). A credit's exact identity is filled in by
+    /// the first listen that names one. A listen without a recording id has no place to keep its credits.
+    async fn save_credits(&self, listens: &[Listen], artists: &HashMap<String, i32>, identities: &HashMap<(i32, String), i32>) -> Result<()> {
+        // Sorted, so concurrent writers lock rows in the same order.
+        let mut rows: std::collections::BTreeMap<(&str, i32), Option<i32>> = Default::default();
+        for l in listens {
+            let m = &l.track_metadata;
+            let Some(recording) = m.recording_mbid.as_deref() else { continue };
+            let main = artists[&m.artist_name];
+            for (name, mbid) in &m.credits {
+                let artist = artists[name];
+                if artist == main { continue; }
+                let identity = mbid.as_ref().and_then(|mbid| identities.get(&(artist, mbid.clone()))).copied();
+                let row = rows.entry((recording, artist)).or_default();
+                *row = row.or(identity);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (keys, identity): (Vec<(&str, i32)>, Vec<Option<i32>>) = rows.into_iter().unzip();
+        let (recording, artist): (Vec<&str>, Vec<i32>) = keys.into_iter().unzip();
+        sqlx::query(
+            "INSERT INTO track_credits (recording, artist_id, identity_id)
+             SELECT r::uuid, a, i FROM unnest($1::text[], $2::int[], $3::int[]) x(r, a, i)
+             ON CONFLICT (recording, artist_id) DO UPDATE SET identity_id = EXCLUDED.identity_id
+             WHERE track_credits.identity_id IS NULL AND EXCLUDED.identity_id IS NOT NULL",
+        )
+        .bind(&recording).bind(&artist).bind(&identity).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// The other artists credited on each recording identity (`Entry::recording`): (base artist, exact identity or
+    /// the base artist again). The artist the recording's track is filed under is left out.
+    pub async fn track_credits(&self, recordings: &[i32]) -> Result<HashMap<i32, Vec<(i32, i32)>>> {
+        let rows: Vec<(i32, i32, i32)> = sqlx::query_as(
+            "SELECT r.id, c.artist_id, coalesce(c.identity_id, c.artist_id)
+             FROM tracks r JOIN track_credits c ON c.recording = r.mbid JOIN tracks b ON b.id = r.base_id
+             WHERE r.id = ANY($1) AND b.artist_id <> c.artist_id ORDER BY r.id, c.artist_id",
+        ).bind(recordings).fetch_all(&self.0).await?;
+        let mut out: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
+        for (recording, artist, identity) in rows {
+            out.entry(recording).or_default().push((artist, identity));
+        }
+        Ok(out)
+    }
+
     async fn intern_identities<'a>(
         &self, table: &str, pairs: impl Iterator<Item = (i32, &'a str)>,
     ) -> Result<HashMap<(i32, String), i32>> {
@@ -425,6 +489,9 @@ impl Db {
             let a = artists[&m.artist_name];
             if let Some(mbid) = &m.artist_mbid {
                 artist_ids.entry(a).or_insert(mbid);
+            }
+            for (name, mbid) in &m.credits {
+                if let Some(mbid) = mbid { artist_ids.entry(artists[name]).or_insert(mbid); }
             }
             if m.recording_mbid.is_some() || m.length_ms.is_some() {
                 let row = track_rows.entry(tracks[&(a, m.track_name.clone())]).or_default();
@@ -623,11 +690,11 @@ impl Db {
         Ok(sqlx::query_as(
             "WITH exact AS (
                  SELECT c.artist_id, sum(c.plays)::bigint AS plays
-                 FROM guild_members gm JOIN user_artist_identities c ON c.user_id = gm.user_id
+                 FROM guild_members gm JOIN artist_identity_plays c ON c.user_id = gm.user_id
                  WHERE gm.guild_hash = $1 GROUP BY c.artist_id
              ), named AS (
                  SELECT c.artist_id, sum(c.plays)::bigint AS plays
-                 FROM guild_members gm JOIN user_artists c ON c.user_id = gm.user_id
+                 FROM guild_members gm JOIN artist_plays c ON c.user_id = gm.user_id
                  WHERE gm.guild_hash = $1 GROUP BY c.artist_id
              ), known AS (
                  SELECT a.base_id, sum(e.plays)::bigint AS plays
@@ -849,7 +916,7 @@ impl Db {
 
     pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool) -> Result<()> {
         sqlx::query("UPDATE users SET indexed = true, lb_token = NULL, export_id = NULL, export_requested_at = NULL,
-                            export_boundary_verified = $2, counting_version = $3 WHERE id = $1")
+                            export_boundary_verified = $2, counting_version = $3, credits_scanned = true WHERE id = $1")
             .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).execute(&mut **tx).await?;
         Ok(())
     }
@@ -932,7 +999,7 @@ impl Db {
             let exact: bool = sqlx::query_scalar(AssertSqlSafe(format!("SELECT base_id IS NOT NULL FROM {table} WHERE id = $1")))
                 .bind(id).fetch_optional(&self.0).await?.unwrap_or(false);
             if exact {
-                return Ok(if kind == Kind::Artist { ("user_artist_identities", "artist_id") } else { ("user_recording_identities", "track_id") });
+                return Ok(if kind == Kind::Artist { ("artist_identity_plays", "artist_id") } else { ("user_recording_identities", "track_id") });
             }
         }
         Ok(counter_table(kind))
@@ -1111,26 +1178,30 @@ impl Db {
         Ok(rows.into_iter().map(|(id, artist, name)| (id, (artist, name))).collect())
     }
 
-    /// Server members' plays of the given artists, with their name and total listens: (user id, name, total, artist, plays).
+    /// Server members' plays of the given artists, with their name and total artist plays (listens, plus once more
+    /// for each other credited artist): (user id, name, total, artist, plays).
     /// Limits the counters to the requested artists.
     pub async fn member_artist_plays(&self, guild: i64, artists: &[i32]) -> Result<Vec<(i32, String, i64, i32, i64)>> {
         Ok(sqlx::query_as(
             "WITH exact AS (
                  SELECT c.user_id, c.artist_id, a.base_id, c.plays::bigint,
                      EXISTS (SELECT 1 FROM artists v WHERE (v.base_id = a.base_id OR v.id = a.base_id) AND v.mbid <> a.mbid) AS ambiguous
-                 FROM user_artist_identities c JOIN artists a ON a.id = c.artist_id
+                 FROM artist_identity_plays c JOIN artists a ON a.id = c.artist_id
                  JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
                  WHERE a.base_id = ANY($2) OR c.artist_id = ANY($2)
              ), counts AS (
                  SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce((
                      SELECT sum(e.plays)::bigint FROM exact e WHERE e.user_id = c.user_id AND e.base_id = c.artist_id AND e.ambiguous
-                 ), 0) AS plays FROM user_artists c WHERE c.artist_id = ANY($2)
+                 ), 0) AS plays FROM artist_plays c WHERE c.artist_id = ANY($2)
                  UNION ALL
                  SELECT user_id, artist_id, plays FROM exact WHERE ambiguous AND artist_id = ANY($2)
+             ), credited AS (
+                 SELECT user_id, sum(plays)::bigint AS plays FROM credited_plays
+                 WHERE user_id IN (SELECT DISTINCT user_id FROM counts) GROUP BY user_id
              )
-             SELECT u.id, gm.name, u.listens::bigint, c.artist_id, c.plays
+             SELECT u.id, gm.name, u.listens::bigint + coalesce(cr.plays, 0), c.artist_id, c.plays
              FROM counts c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
-             JOIN users u ON u.id = c.user_id WHERE c.plays > 0",
+             JOIN users u ON u.id = c.user_id LEFT JOIN credited cr ON cr.user_id = c.user_id WHERE c.plays > 0",
         )
         .bind(self.1.id(guild)).bind(artists).fetch_all(&self.0).await?)
     }
@@ -1241,7 +1312,7 @@ pub(crate) fn reconcile_overlap(edge: &[Entry], newest_stored: i64, entries: Vec
 
 fn counter_table(kind: Kind) -> (&'static str, &'static str) {
     match kind {
-        Kind::Artist => ("user_artists", "artist_id"),
+        Kind::Artist => ("artist_plays", "artist_id"),
         Kind::Album => ("user_albums", "album_id"),
         Kind::Track => ("user_tracks", "track_id"),
     }
@@ -1317,6 +1388,66 @@ mod tests {
         let facts = db.track_facts(&[entry.recording, entry.track]).await?;
         assert_eq!(facts[&h.entries[0].recording_key()].mbid.as_deref(), Some(recording));
         assert_eq!(crate::stats::average_length(&h.entries, |track| facts.get(&track).and_then(|f| f.length_ms).map(i64::from)), Some((600_000.0, 0.5)));
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    /// A listen counts for every credited artist: the release's credit the player's tags carry, too.
+    #[tokio::test]
+    async fn credited_artists_count_in_counters_and_history() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(9021, "credited-artists", "token").await?;
+        let (hart, reid, band) = ("5da64f24-f9a1-4800-aaee-000000000201", "5da64f24-f9a1-4800-aaee-000000000202", "5da64f24-f9a1-4800-aaee-000000000203");
+        let meta: TrackMetadata = serde_json::from_value(serde_json::json!({
+            "artist_name": "Credit Band, Credit Composer", "track_name": "Credit Song",
+            "additional_info": {"artist_names": ["Credit Band", "Credit Composer"], "artist_mbids": [hart, band]},
+            "mbid_mapping": {"artists": [{"artist_credit_name": "Credit Composer", "artist_mbid": hart},
+                                         {"artist_credit_name": "Credit Actor", "artist_mbid": reid}],
+                             "recording_name": "Credit Song", "recording_mbid": "5da64f24-f9a1-4800-aaee-000000000204"}}))?;
+        let listens: Vec<Listen> = (0..3).map(|i| Listen { listened_at: 1000.0 + 600.0 * f64::from(i), recording_msid: None, track_metadata: meta.clone() }).collect();
+        let entries = db.intern(&listens).await?;
+        db.store(id, entries, true).await?;
+        let find = |name: &'static str| { let db = db.clone(); async move { db.find(Kind::Artist, name, None).await.map(|f| f.unwrap().0) } };
+        let (composer, actor, credited_band) = (find("Credit Composer").await?, find("Credit Actor").await?, find("Credit Band").await?);
+        for artist in [composer, actor, credited_band] {
+            assert_eq!(db.plays(Kind::Artist, artist, id, false).await?, 3, "artist {artist}");
+            assert_eq!(db.who_knows(Kind::Artist, artist, None).await?.len(), 1);
+        }
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        let h = bot.load(&db.user(id).await?).await?.unwrap();
+        let mut top: Vec<u32> = crate::stats::top(&h.entries, h.key(Kind::Artist)).into_iter().map(|r| r.1).collect();
+        top.sort_unstable();
+        assert_eq!(top, [3, 3, 3], "each credited artist once per listen");
+        assert!(h.entries.iter().all(|e| h.credits_artist(e, credited_band)));
+        // Shares compare with all artist plays: 3 listens, each also counted for two other credited artists.
+        db.add_members(9022, &[(9021, "Credited".into())]).await?;
+        assert_eq!(db.member_artist_plays(9022, &[composer]).await?, [(id, "Credited".into(), 9, composer, 3)]);
+        // A full import read every listen, so the account needs no credit scan; one indexed before does.
+        db.finish_index(id).await?;
+        assert!(!db.unscanned_credit_users().await?.contains(&id));
+        sqlx::query("UPDATE users SET credits_scanned = false WHERE id = $1").bind(id).execute(&db.0).await?;
+        assert!(db.unscanned_credit_users().await?.contains(&id));
+        db.mark_credits_scanned(id).await?;
+        assert!(!db.unscanned_credit_users().await?.contains(&id));
+
+        // "Song (feat. Guest)" shares the track row of the solo "Song" but not its credits: the guest gets only its
+        // own recording's plays.
+        let solo: TrackMetadata = serde_json::from_value(serde_json::json!({"artist_name": "Credit Composer", "track_name": "Feat Song",
+            "mbid_mapping": {"artists": [{"artist_credit_name": "Credit Composer", "artist_mbid": hart}],
+                             "recording_name": "Feat Song", "recording_mbid": "5da64f24-f9a1-4800-aaee-000000000205"}}))?;
+        let featured: TrackMetadata = serde_json::from_value(serde_json::json!({"artist_name": "Credit Composer", "track_name": "Feat Song (feat. Credit Guest)",
+            "mbid_mapping": {"artists": [{"artist_credit_name": "Credit Composer", "artist_mbid": hart}, {"artist_credit_name": "Credit Guest"}],
+                             "recording_name": "Feat Song (feat. Credit Guest)", "recording_mbid": "5da64f24-f9a1-4800-aaee-000000000206"}}))?;
+        let listens: Vec<Listen> = [solo.clone(), solo, featured].into_iter().enumerate()
+            .map(|(i, m)| Listen { listened_at: 5000.0 + 600.0 * i as f64, recording_msid: None, track_metadata: m }).collect();
+        let entries = db.intern(&listens).await?;
+        assert_eq!(entries[0].track, entries[2].track, "one track row");
+        db.store(id, entries, false).await?;
+        let guest = find("Credit Guest").await?;
+        assert_eq!(db.plays(Kind::Artist, guest, id, false).await?, 1);
+        let h = bot.load(&db.user(id).await?).await?.unwrap();
+        assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Artist)).into_iter().find(|r| r.0 == guest).map(|r| r.1), Some(1));
         db.delete_user(id).await?;
         Ok(())
     }

@@ -33,6 +33,7 @@ impl From<RawMetadata> for TrackMetadata {
             (None, Some(_)) => uuid(&info["artist_mbids"][0]),
             (None, None) => None,
         };
+        let credits = credits(&r.mbid_mapping, info, mapped_artist.is_some());
         let artist = mapped_artist.or(client_artist).unwrap_or_else(|| r.artist_name.clone());
         let heard = heard(&r.artist_name, &r.track_name);
         let raw_title = title_key(&r.track_name);
@@ -58,8 +59,11 @@ impl From<RawMetadata> for TrackMetadata {
         // scrobblers' copies of the same plays, which came one track length earlier).
         let ends = (client == SPOTIFY_HISTORY_IMPORTER && info["ms_played"].is_number())
             || (client == "scotty" && info["music_service"].as_str() == Some("spotify.com"));
+        let artist = artist_key(&artist);
+        let credits = credits.into_iter().filter(|(name, _)| name.to_lowercase() != artist.to_lowercase()).collect();
         Self {
-            artist_name: artist_key(&artist),
+            credits,
+            artist_name: artist,
             track_name: title_key(&track),
             release_name: r.release_name.map(|a| album_key(&a)),
             artist_mbid,
@@ -73,6 +77,39 @@ impl From<RawMetadata> for TrackMetadata {
             heard,
         }
     }
+}
+
+/// The credited artists after the first, canonical names deduplicated: the mapping's (with their ids), then the
+/// player's names when the player sent a MusicBrainz artist id the mapping lacks. Its tags then credit someone
+/// the recording doesn't, such as the release's "Daniel Hart & The Vampire Lestat" for a recording by "Daniel Hart
+/// & Sam Reid". The player's names stay name-only: its ids don't always come in the order of its names. A player
+/// without ids (Spotify) adds nothing, so its spellings of the mapping's artists don't become artists of their own.
+fn credits(mapping: &Value, info: &Value, mapped: bool) -> Vec<(String, Option<String>)> {
+    fn list(v: &Value) -> Vec<&Value> { v.as_array().map(|a| a.iter().collect()).unwrap_or_default() }
+    let name = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| artist_key(&clamp(s.to_owned())));
+    let mapped_artists = if mapped { list(&mapping["artists"]) } else { Vec::new() };
+    let client_names: Vec<String> = list(&info["artist_names"]).into_iter().filter_map(name).collect();
+    let client_ids: Vec<String> = list(&info["artist_mbids"]).into_iter().filter_map(uuid).collect();
+    // Who the main artist and the mapping already name; without a mapping the main artist is the player's first.
+    let (known_names, known_ids): (Vec<String>, Vec<Option<String>>) = if mapped {
+        mapped_artists.iter().map(|a| (name(&a["artist_credit_name"]).unwrap_or_default(), uuid(&a["artist_mbid"]))).unzip()
+    } else {
+        (client_names.iter().take(1).cloned().collect(), client_ids.iter().take(1).cloned().map(Some).collect())
+    };
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for a in mapped_artists.iter().skip(1) {
+        if let Some(n) = name(&a["artist_credit_name"]) { out.push((n, uuid(&a["artist_mbid"]))); }
+    }
+    if client_ids.iter().any(|id| !known_ids.contains(&Some(id.clone()))) {
+        for n in client_names {
+            if !known_names.iter().any(|k| k.to_lowercase() == n.to_lowercase()) {
+                out.push((n, None));
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|(n, _)| !n.is_empty() && seen.insert(n.to_lowercase()));
+    out
 }
 
 /// LB's importer for Spotify's extended streaming history. It sends `ms_played` and the time the track stopped.
@@ -223,6 +260,29 @@ mod tests {
         assert_eq!(m.artist_name.chars().count(), super::MAX_NAME_CHARS);
         assert_eq!(m.release_name.unwrap().chars().count(), super::MAX_NAME_CHARS);
         assert_eq!(m.track_name, "x");
+    }
+
+    #[test]
+    fn other_credited_artists_come_from_the_mapping_and_tagged_players() {
+        let meta = |v: serde_json::Value| serde_json::from_value::<TrackMetadata>(v).unwrap();
+        let (hart, reid, band) = ("52f73fa9-1e83-48d9-a8e3-3efcf1b67ac1", "9dba28c5-c0a5-4ca1-ba5a-c15b3b0e02ce", "13d6902a-2250-4916-a77f-1dc41bb37e88");
+        let mapping = serde_json::json!({"artists": [{"artist_credit_name": "Daniel Hart", "artist_mbid": hart},
+                                                     {"artist_credit_name": "Sam Reid", "artist_mbid": reid}]});
+        // Tagged files credit the release's artists; their ids are not in the order of their names.
+        let m = meta(serde_json::json!({"artist_name": "The Vampire Lestat, Daniel Hart", "track_name": "Brutal Love", "mbid_mapping": mapping,
+            "additional_info": {"artist_names": ["The Vampire Lestat", "Daniel Hart"], "artist_mbids": [hart, band]}}));
+        assert_eq!(m.artist_name, "Daniel Hart");
+        assert_eq!(m.credits, [("Sam Reid".to_owned(), Some(reid.to_owned())), ("The Vampire Lestat".to_owned(), None)]);
+        // A player without ids adds nothing to the mapping: its spellings would become artists of their own.
+        let m = meta(serde_json::json!({"artist_name": "x", "track_name": "y", "mbid_mapping": mapping,
+            "additional_info": {"artist_names": ["DANIEL HART", "Sam Reid (actor)"]}}));
+        assert_eq!(m.credits, [("Sam Reid".to_owned(), Some(reid.to_owned()))]);
+        // No mapping: the player's other names when it sent ids; never the main artist again.
+        let m = meta(serde_json::json!({"artist_name": "x", "track_name": "y",
+            "additional_info": {"artist_names": ["Daniel Hart", "daniel hart", "Sam Reid"], "artist_mbids": [hart, reid]}}));
+        assert_eq!((m.artist_name.as_str(), m.credits.as_slice()), ("Daniel Hart", &[("Sam Reid".to_owned(), None)][..]));
+        let m = meta(serde_json::json!({"artist_name": "Röyksopp feat. Robyn", "track_name": "y"}));
+        assert!(m.credits.is_empty(), "an unmapped credit is one artist, as on ListenBrainz");
     }
 
     #[test]

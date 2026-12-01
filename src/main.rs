@@ -82,6 +82,7 @@ async fn main() -> Result<()> {
     tokio::spawn(featured::run(featured.clone(), http.clone(), ingest.clone()));
     tokio::spawn(ingest::refresh_loop(ingest.clone()));
     tokio::spawn(ingest::rebuild_loop(ingest.clone()));
+    tokio::spawn(ingest::credits_loop(ingest.clone()));
 
     let bot = Arc::new_cyclic(|me| bot::Bot {
         me: me.clone(),
