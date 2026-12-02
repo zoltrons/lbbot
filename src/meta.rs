@@ -8,7 +8,6 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::{
-    art::cache_put,
     bot::{Bot, CachedPopularity},
     db::{Db, Kind, TrackFacts},
     names::{artist_key, uuid},
@@ -215,11 +214,11 @@ impl Bot {
         let mut missing = Vec::new();
         let mut rechecks = HashSet::new();
         {
-            let cache = self.popularity_cache.lock().unwrap();
+            let cache = &self.popularity_cache;
             for &id in mbids {
                 let key = (entity, id.to_owned());
                 let minimum = minimum.get(id).copied().unwrap_or(0);
-                if let Some((at, entry)) = cache.get(&key).filter(|(at, _)| at.elapsed() < crate::art::ART_TTL) {
+                if let Some((at, entry)) = cache.get(&key) {
                     let within_recheck_delay = at.elapsed() < MISMATCH_RECHECK_DELAY;
                     match entry.counts {
                         Some(counts) if counts.1 >= minimum || (entry.checked_below_minimum && within_recheck_delay) => {
@@ -250,11 +249,10 @@ impl Bot {
                 Err(error) => return Err(error),
             };
             let now = std::time::Instant::now();
-            let mut cache = self.popularity_cache.lock().unwrap();
             for &id in chunk {
                 let counts = got.get(id).copied();
                 let checked_below_minimum = counts.is_some_and(|(_, plays)| plays < minimum.get(id).copied().unwrap_or(0));
-                cache_put(&mut cache, (entity, id.to_owned()), CachedPopularity { counts, checked_below_minimum }, now);
+                self.popularity_cache.insert((entity, id.to_owned()), (now, CachedPopularity { counts, checked_below_minimum }));
                 if let Some(counts) = counts {
                     out.insert(id.to_owned(), counts);
                 }
@@ -683,7 +681,9 @@ pub(crate) mod tests {
         // Prime cache below minimum (minimum 5 > 1), then let the chunk re-check alongside an uncached id.
         let min = HashMap::from([(recheck_id, 5)]);
         bot.popularity_with_minimum("recording", &[recheck_id], &min).await?;
-        bot.popularity_cache.lock().unwrap().get_mut(&("recording", recheck_id.to_owned())).unwrap().0 -= Duration::from_secs(120);
+        let key = ("recording", recheck_id.to_owned());
+        let (at, entry) = bot.popularity_cache.get(&key).unwrap();
+        bot.popularity_cache.insert(key, (at - Duration::from_secs(120), entry));
         let result = bot.popularity_with_minimum("recording", &[recheck_id, fresh_id], &min).await;
         server.abort();
         assert!(result.is_err());

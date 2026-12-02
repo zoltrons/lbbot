@@ -79,7 +79,8 @@ pub struct Ingest {
     pub db: Db,
     pub lb: Lb,
     busy: Mutex<HashSet<i64>>,
-    recent: Mutex<HashMap<i32, std::time::Instant>>,
+    /// Users refreshed within `REFRESH_TTL`.
+    recent: moka::sync::Cache<i32, ()>,
     /// Full indexes processed at the same time: download and parse (or page through) a whole history and write it.
     /// The rest wait their turn in order, so many logins at once don't spike memory and disk.
     heavy: Semaphore,
@@ -97,7 +98,7 @@ impl Drop for BusyGuard {
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), recent: Mutex::default(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new() })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new() })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -147,7 +148,7 @@ impl Ingest {
     }
 
     async fn index(&self, user_id: i32, export_budget: Duration, verification_budget: Duration) -> Result<Option<i32>> {
-        self.recent.lock().unwrap().remove(&user_id);
+        self.recent.invalidate(&user_id);
         let user = self.db.user(user_id).await?;
         if user.indexed || user.lb_token.is_none() {
             return Ok(None);
@@ -279,7 +280,7 @@ impl Ingest {
             return Ok(Refresh::Skipped);
         }
         let Some(_guard) = self.claim(user.discord_hash) else { return Ok(Refresh::Skipped) };
-        if self.recent.lock().unwrap().get(&user.id).is_some_and(|at| at.elapsed() < REFRESH_TTL) {
+        if self.recent.contains_key(&user.id) {
             return Ok(Refresh::Skipped);
         }
         let Some(fresh) = self.db.indexed_account(user).await? else { return Ok(Refresh::Skipped) };
@@ -308,14 +309,7 @@ impl Ingest {
     }
 
     fn mark_recent(&self, user_id: i32) {
-        let mut recent = self.recent.lock().unwrap();
-        if recent.len() >= 4096 {
-            recent.retain(|_, at| at.elapsed() < REFRESH_TTL);
-            if recent.len() >= 4096 && !recent.contains_key(&user_id) {
-                return;
-            }
-        }
-        recent.insert(user_id, std::time::Instant::now());
+        self.recent.insert(user_id, ());
     }
 
     async fn store_new(&self, user_id: i32, entries: Vec<Entry>) -> Result<usize> {
@@ -333,8 +327,7 @@ impl Ingest {
             let result = match ingest.update(&user, Prio::Command).await {
                 Ok(Refresh::Failed { error, .. }) | Err(error) => Err(error),
                 Ok(Refresh::Complete(added)) => Ok(Some(added)),
-                Ok(Refresh::Skipped) => Ok(ingest.recent.lock().unwrap().get(&user.id)
-                    .is_some_and(|at| at.elapsed() < REFRESH_TTL).then_some(0)),
+                Ok(Refresh::Skipped) => Ok(ingest.recent.contains_key(&user.id).then_some(0)),
                 Ok(Refresh::TimedOut { .. }) => Ok(None),
             };
             if let Err(error) = &result {

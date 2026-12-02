@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -725,7 +725,7 @@ fn chart_artist_mapping(mut mapping: Value, artist_mbid: Option<&str>) -> Value 
     mapping
 }
 
-type Answers<K> = Mutex<HashMap<K, (Instant, Value)>>;
+type Answers<K> = crate::art::TtlCache<K, Value>;
 
 /// LB's answers per item, so a chart whose ranking moved only asks about the new entries.
 #[derive(Default)]
@@ -762,15 +762,14 @@ fn accent_rgb(rgb: [f32; 3]) -> Option<u32> {
 
 /// The answers `cache` holds for `keys`, plus one `fetch` for the rest. Only found answers are kept, so an item
 /// without a match yet, or a failed request, is asked again by the next chart.
-async fn answers<K: Eq + std::hash::Hash + Clone, F: Future<Output = (HashMap<K, Value>, bool)>>(
+async fn answers<K: Eq + std::hash::Hash + Clone + Send + Sync + 'static, F: Future<Output = (HashMap<K, Value>, bool)>>(
     cache: &Answers<K>, keys: impl IntoIterator<Item = K>, fetch: impl FnOnce(Vec<K>) -> F,
 ) -> (HashMap<K, Value>, bool) {
     let mut out = HashMap::new();
     let mut missing = Vec::new();
     {
-        let cache = cache.lock().unwrap();
         for key in keys {
-            match crate::art::cache_get(&cache, &key) {
+            match cache.get(&key) {
                 Some(value) => { out.insert(key, value); }
                 None if !missing.contains(&key) => missing.push(key),
                 None => {}
@@ -781,11 +780,9 @@ async fn answers<K: Eq + std::hash::Hash + Clone, F: Future<Output = (HashMap<K,
         return (out, false);
     }
     let (got, failed) = fetch(missing).await;
-    let mut cache = cache.lock().unwrap();
-    let now = Instant::now();
     for (key, value) in got {
         if !value.is_null() {
-            crate::art::cache_put(&mut cache, key.clone(), value.clone(), now);
+            cache.insert(key.clone(), value.clone());
             out.insert(key, value);
         }
     }
@@ -1155,6 +1152,7 @@ fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tokio::sync::OnceCell;
 
     use crate::lb::thumb;

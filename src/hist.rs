@@ -16,7 +16,7 @@ use twilight_model::{
 use twilight_util::builder::embed::ImageSource;
 
 use crate::{
-    art::{Art, cache_get, cache_put},
+    art::Art,
     bot::{Bot, COLOR, Ctx, Hc, Out, escape, reply},
     db::{IdentityMatch, Kind, User},
     history::Entry,
@@ -484,7 +484,7 @@ impl Bot {
     async fn artist_tags(&self, artist: &str) -> Option<String> {
         let name = artist.to_lowercase();
         let (card, own) = ((Kind::Artist, name.clone(), String::new()), (Kind::Artist, name, "tags".to_owned()));
-        if let Some(art) = [&card, &own].into_iter().find_map(|k| cache_get(&self.art_cache.lock().unwrap(), k)) {
+        if let Some(art) = [&card, &own].into_iter().find_map(|k| self.art_cache.get(k)) {
             return art.tags;
         }
         // The stored id reads the right artist's record; a name search can pick a namesake.
@@ -495,7 +495,7 @@ impl Bot {
         let found = found.inspect_err(|e| tracing::debug!(error = ?e, "genre lookup skipped")).ok()?;
         let tags = found.as_ref().and_then(crate::lb::tags);
         let art = Art { tags: tags.clone(), ..Art::default() };
-        cache_put(&mut self.art_cache.lock().unwrap(), own, art, std::time::Instant::now());
+        self.art_cache.insert(own, art);
         tags
     }
 

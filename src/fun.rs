@@ -562,9 +562,8 @@ mod tests {
         ]))).await;
         let bot = crate::meta::tests::bot(db, crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         for i in [0, 1] {
-            crate::art::cache_put(&mut bot.popularity_cache.lock().unwrap(), ("recording", recording(i)),
-                crate::bot::CachedPopularity { counts: Some((1, 1)), checked_below_minimum: false },
-                std::time::Instant::now());
+            bot.popularity_cache.insert(("recording", recording(i)),
+                (std::time::Instant::now(), crate::bot::CachedPopularity { counts: Some((1, 1)), checked_below_minimum: false }));
         }
         let embed = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
         assert!(embed.description.unwrap().contains("2 of 10 listens"));
@@ -574,20 +573,22 @@ mod tests {
         assert!(repeated.footer.unwrap().text.contains("fewer listens than you have for 1 track"));
 
         let key = ("recording", recording(1));
-        bot.popularity_cache.lock().unwrap().get_mut(&key).unwrap().0 -= std::time::Duration::from_secs(61);
+        let (at, entry) = bot.popularity_cache.get(&key).unwrap();
+        bot.popularity_cache.insert(key.clone(), (at - std::time::Duration::from_secs(61), entry));
         let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
         assert!(partial.description.unwrap().contains("2 of 10 listens"));
         assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
-        bot.popularity_cache.lock().unwrap().remove(&key);
+        bot.popularity_cache.invalidate(&key);
         let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
         assert!(partial.description.unwrap().contains("2 of 10 listens"));
         assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
 
-        crate::art::cache_put(&mut bot.popularity_cache.lock().unwrap(), key.clone(),
-            crate::bot::CachedPopularity { counts: None, checked_below_minimum: false }, std::time::Instant::now());
+        bot.popularity_cache.insert(key.clone(),
+            (std::time::Instant::now(), crate::bot::CachedPopularity { counts: None, checked_below_minimum: false }));
         let recent = bot.hidden(&history, &Opts::default()).await?.build();
         assert!(recent.footer.unwrap().text.contains("1 of your top 200 tracks have no usable ListenBrainz stats"));
-        bot.popularity_cache.lock().unwrap().get_mut(&key).unwrap().0 -= std::time::Duration::from_secs(61);
+        let (at, entry) = bot.popularity_cache.get(&key).unwrap();
+        bot.popularity_cache.insert(key.clone(), (at - std::time::Duration::from_secs(61), entry));
         assert!(bot.popularity("recording", &[&recording(1)]).await?.is_empty());
         let recovered = bot.hidden(&history, &Opts::default()).await?.build();
         assert!(recovered.description.unwrap().contains("2 of 5 listens"));
