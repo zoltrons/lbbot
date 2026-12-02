@@ -96,6 +96,8 @@ struct Open {
     parent: Option<u64>,
     trace: u64,
     start: Instant,
+    /// When the span was last left: its work's end, even while a spawned child keeps it open.
+    left: Option<Instant>,
     at: Timestamp,
     fields: Fields,
     error: bool,
@@ -264,6 +266,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             parent: parent.map(|p| p.0),
             trace: parent.map_or(own, |p| p.1),
             start: Instant::now(),
+            left: None,
             at: Timestamp::now(),
             fields,
             error: false,
@@ -333,6 +336,14 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
         push_log(&mut state, log);
     }
 
+    fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id)
+            && let Some(open) = span.extensions_mut().get_mut::<Open>()
+        {
+            open.left = Some(Instant::now());
+        }
+    }
+
     fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(&id) else { return };
         let Some(open) = span.extensions_mut().remove::<Open>() else { return };
@@ -344,7 +355,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             label: open.fields.label.unwrap_or_default(),
             fields: open.fields.text,
             at: open.at,
-            ms: open.start.elapsed().as_secs_f64() * 1000.0,
+            ms: (open.left.unwrap_or_else(Instant::now) - open.start).as_secs_f64() * 1000.0,
             error: open.error,
         };
         push_span(&mut recorder().state.lock().unwrap(), record);
@@ -489,6 +500,22 @@ mod tests {
         // A first start has nothing to load.
         fresh().load(&path)?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_span_ends_when_its_work_ends_not_when_a_spawned_child_does() {
+        use tracing::Instrument as _;
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer()));
+        let command = tracing::info_span!("command", cmd = "outlived_test");
+        // Like a cover download the chart stopped waiting for: it keeps running after the command is done.
+        let child = command.in_scope(|| {
+            tokio::spawn(tokio::time::sleep(Duration::from_millis(300)).instrument(tracing::info_span!("cover")))
+        });
+        let trace = trace_id(&command).unwrap();
+        drop(command);
+        child.await.unwrap();
+        let spans = recorder().spans(|s| s.id == trace);
+        assert!(spans[0].ms < 100.0, "command took {} ms", spans[0].ms);
     }
 
     #[test]

@@ -154,8 +154,10 @@ impl CoverCache {
             };
             // Cover hosts often take 3-4 s; a caller that stops waiting must not cancel the download, so its retry
             // (or the next chart) joins it instead of starting over. reqwest's own timeout bounds the task.
-            // in_current_span: the download's `http` span shows under the command that started it.
-            if tokio::time::timeout(COVER_TIMEOUT, tokio::spawn(tracing::Instrument::in_current_span(load))).await.is_err() {
+            // A child span, so the download shows under the command that started it (body included) without the
+            // command counting as busy while it finishes.
+            let span = tracing::info_span!("cover");
+            if tokio::time::timeout(COVER_TIMEOUT, tokio::spawn(tracing::Instrument::instrument(load, span))).await.is_err() {
                 return CoverResult::Unavailable;
             }
         }
