@@ -17,10 +17,10 @@ use crate::{chart::*, lb::thumb};
 pub(crate) const COVER_BYTES: usize = 512 * 1024;
 pub(crate) const COVER_CONCURRENCY: usize = 24;
 pub(crate) const PHOTO_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
-/// Prod, Dec 2026: archive.org answered in 3.3 s (p50) / 3.9 s (p95), coverartarchive.org in 1.4 s / 3.8 s. A shorter
-/// first attempt made nearly every cold cover start a fallback download and then retry anyway.
-pub(crate) const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(4);
-/// The retry's limit; it joins the download the first attempt left running.
+/// Short, so a slow cover frees its slot and every download of a big chart starts at once (they keep running).
+pub(crate) const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(1);
+/// The retry's limit; it joins the download the first attempt left running. Prod, Dec 2026: archive.org answered
+/// in 3.3 s (p50) / 3.9 s (p95), coverartarchive.org in 1.4 s / 3.8 s.
 pub(crate) const COVER_TIMEOUT: Duration = Duration::from_secs(6);
 /// Compressed covers (~50 KB each at 500 px) plus the decoded tiles still held; tiles go first when it fills.
 pub(crate) const COVER_CACHE_BYTES: usize = 48 << 20;
@@ -307,8 +307,10 @@ pub(crate) async fn cover_round<F: Future<Output = Option<String>>>(
                     Ok(CoverResult::Unavailable) => candidate.failed = true,
                     Err(_) => {
                         candidate.failed = true;
+                        // Wait for this download before starting a fallback's: most slow covers are just slow,
+                        // and a fallback for each one doubled the requests to the cover hosts.
                         if !retry {
-                            candidate.urls.push_back((url, true));
+                            candidate.urls.push_front((url, true));
                         }
                     }
                 }

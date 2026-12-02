@@ -236,7 +236,13 @@ impl Recorder {
         };
         let json = serde_json::to_vec(&snapshot)?;
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, zstd::encode_all(&json[..], 3)?)?;
+        // Owner-only: the logs name ListenBrainz users. A fresh file, since an existing one keeps its old mode.
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::io::Write::write_all(&mut options.open(&tmp)?, &zstd::encode_all(&json[..], 3)?)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -507,6 +513,8 @@ mod tests {
             state.logs.push_back(Log { at: Timestamp::now(), level: "WARN".into(), target: "t".into(), message: "m".into(), trace: Some(99), span: None });
         }
         before.save(&path)?;
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path)?.permissions()) & 0o777, 0o600);
         let after = fresh();
         after.state.lock().unwrap().spans.push_back(span(1, Timestamp::now()));
         after.load(&path)?;

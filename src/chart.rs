@@ -1499,6 +1499,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_cover_is_awaited_before_its_fallback_is_fetched() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let fallback = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (slow_url, fallback_url) = (format!("http://{}/cover", slow.local_addr()?), format!("http://{}/cover", fallback.local_addr()?));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = slow.accept().await?;
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await? > 0);
+            tokio::time::sleep(COVER_ATTEMPT_LIMIT + Duration::from_millis(300)).await;
+            let png = crate::draw::encode_opaque_png(Pixmap::new(250, 250).unwrap())?;
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+            socket.write_all(header.as_bytes()).await?;
+            socket.write_all(&png).await?;
+            anyhow::Ok(())
+        });
+        let lb = crate::lb::Lb::with_base(&slow_url, String::new());
+        let cache = CoverCache::default();
+        let candidates = vec![(Tile { lines: Vec::new(), plays: 1, image: None }, std::future::ready(None), [Some(slow_url), Some(fallback_url)])];
+        let (tiles, _) = download_tiles(&lb, &cache, candidates, 250, false, 1, tokio::time::Instant::now() + COVER_BUDGET).await;
+        assert!(tiles[0].image.is_some());
+        assert!(tokio::time::timeout(Duration::from_millis(50), fallback.accept()).await.is_err(), "the fallback was fetched too");
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retries_a_valid_cover_that_misses_the_first_round() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
