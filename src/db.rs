@@ -115,6 +115,7 @@ pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     let mut db = Db(pool, crypto, Arc::default());
     db.migrate_hashed_ids().await?;
     db.backfill_recording_counts().await?;
+    db.trim_stored_sources().await?;
     let registered: Vec<i64> = sqlx::query_scalar("SELECT discord_hash FROM users").fetch_all(&db.0).await?;
     db.2 = Arc::new(RwLock::new(registered.into_iter().collect()));
     Ok(db)
@@ -123,6 +124,40 @@ pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
 impl Db {
     pub fn is_registered(&self, discord_id: i64) -> bool {
         self.2.read().unwrap().contains(&self.1.id(discord_id))
+    }
+
+    /// Histories written before `trim_sources` keep every listen's source; drop the ones never read, once.
+    async fn trim_stored_sources(&self) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(7262873)").execute(&mut *tx).await?;
+        let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'trimmed_sources')")
+            .fetch_one(&mut *tx).await?;
+        if !done {
+            let users: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT user_id FROM history ORDER BY user_id")
+                .fetch_all(&mut *tx).await?;
+            for user in users {
+                let chunks: Vec<(i32, Vec<u8>)> = sqlx::query_as("SELECT seq, data FROM history WHERE user_id = $1 ORDER BY seq")
+                    .bind(user).fetch_all(&mut *tx).await?;
+                let decoded = chunks.iter().map(|(_, data)| history::decode(data)).collect::<Result<Vec<_>>>()?;
+                let newest = decoded.iter().rev().find_map(|c| c.last()).map_or(i64::MIN, |e| e.ts);
+                for ((seq, data), mut entries) in chunks.into_iter().zip(decoded) {
+                    if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
+                        continue;
+                    }
+                    for e in entries.iter_mut().filter(|e| e.ts < newest) {
+                        e.source = 0;
+                    }
+                    let trimmed = history::encode(&entries);
+                    if trimmed.len() < data.len() {
+                        sqlx::query("UPDATE history SET data = $3 WHERE user_id = $1 AND seq = $2")
+                            .bind(user).bind(seq).bind(trimmed).execute(&mut *tx).await?;
+                    }
+                }
+            }
+            sqlx::query("INSERT INTO app_state VALUES ('trimmed_sources')").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Extended history already has recording identities; rebuild their counters once on upgrade.
@@ -840,6 +875,7 @@ impl Db {
         };
         history::mark_repeats(&[earlier, pending.clone()].concat(), &mut entries);
         pending.extend_from_slice(&entries);
+        trim_sources(&mut pending);
         let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
         for (batch, chunks) in chunks.chunks(32).enumerate() {
             let start = seq + (batch * 32) as i32;
@@ -1248,6 +1284,15 @@ impl Db {
         sqlx::query("INSERT INTO guilds (guild_hash, prefix) VALUES ($1, $2) ON CONFLICT (guild_hash) DO UPDATE SET prefix = $2")
             .bind(self.1.id(guild)).bind(prefix).execute(&self.0).await?;
         Ok(())
+    }
+}
+
+/// Only the newest second's sources are read back (`reconcile_overlap`); older ones made up 41% of a stored
+/// history (prod, Dec 2026), as a random 64-bit fingerprint per listen. A zero costs next to nothing compressed.
+fn trim_sources(entries: &mut [Entry]) {
+    let newest = entries.last().map_or(i64::MIN, |e| e.ts);
+    for e in entries.iter_mut().filter(|e| e.ts < newest) {
+        e.source = 0;
     }
 }
 
@@ -1901,6 +1946,34 @@ mod tests {
 
         db.delete_user(u).await?;
         assert!(!db.is_registered(212));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_second_keeps_its_source() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let u = db.upsert_user(214, "trimmed-sources", "token").await?;
+        let mut batch = vec![listen(100, "Trim Artist", "Old", None), listen(200, "Trim Artist", "New", None)];
+        for (i, l) in batch.iter_mut().enumerate() {
+            l.recording_msid = Some(format!("trim-msid-{i}"));
+        }
+        db.store(u, db.intern(&batch).await?, true).await?;
+        let stored = |db: Db| async move {
+            let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = 0").bind(u).fetch_one(&db.0).await?;
+            anyhow::Ok(history::decode(&data)?.iter().map(|e| (e.ts, e.source != 0)).collect::<Vec<_>>())
+        };
+        assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+        // The newest second still deduplicates by source.
+        assert_eq!(db.append_listens(u, db.intern(&batch[1..]).await?).await?, 0);
+
+        // A history written before trimming is trimmed once at startup.
+        let full = db.intern(&batch).await?;
+        sqlx::query("UPDATE history SET data = $2 WHERE user_id = $1 AND seq = 0").bind(u).bind(history::encode(&full)).execute(&db.0).await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
+        db.trim_stored_sources().await?;
+        assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+        db.delete_user(u).await?;
         Ok(())
     }
 
