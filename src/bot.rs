@@ -55,9 +55,9 @@ pub struct Bot {
     /// For the WhoKnows title; filled by GUILD_CREATE.
     pub guild_names: RwLock<HashMap<i64, String>>,
     /// Card image/tag cache, so popular artists don't fill the MusicBrainz queue.
-    pub art_cache: std::sync::Mutex<HashMap<ArtKey, (std::time::Instant, Art)>>,
+    pub art_cache: crate::art::TtlCache<ArtKey, Art>,
     /// LB popularity by (entity, mbid): `None` = LB has no stats for it yet (see `meta`).
-    pub popularity_cache: std::sync::Mutex<PopularityCache>,
+    pub popularity_cache: PopularityCache,
     pub featured: Arc<crate::featured::Featured>,
     /// Discord id of the application owner, for owner-only commands.
     pub owner: Option<i64>,
@@ -86,7 +86,8 @@ impl Drop for IndexNotification {
 /// (artist, album or track name, (playing track name, its mapping))
 pub(crate) type Subject = (String, Option<String>, (Option<String>, Value));
 
-pub type PopularityCache = HashMap<(&'static str, String), (std::time::Instant, CachedPopularity)>;
+/// The time is when LB was asked, for the minute-long recheck of counts below the user's own.
+pub type PopularityCache = crate::art::TtlCache<(&'static str, String), (std::time::Instant, CachedPopularity)>;
 
 #[derive(Clone, Copy)]
 pub struct CachedPopularity {
@@ -1723,8 +1724,10 @@ pub(crate) mod tests {
         let footer = out.embed.footer.unwrap().text;
         assert!(footer.contains("showing 49 of 100"));
         assert!(footer.contains("some chart data could not be loaded"));
-        let image = crate::draw::decode_png(&out.files[0].file, 4096)?;
-        assert_eq!(image.width() / image.height(), 2);
+        let mut jpeg = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&out.files[0].file));
+        jpeg.decode_headers()?;
+        let (width, height) = jpeg.dimensions().context("no JPEG size")?;
+        assert_eq!(width / height, 2);
         Ok(())
     }
 
