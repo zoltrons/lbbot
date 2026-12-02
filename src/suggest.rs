@@ -99,7 +99,7 @@ impl Bot {
         let choices = match tokio::time::timeout_at(deadline, self.choices(i, data)).await {
             Ok(Ok(choices)) => choices,
             Ok(Err(e)) => {
-                tracing::warn!(error = ?e, "autocomplete failed");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "autocomplete failed");
                 Vec::new()
             }
             Err(_) => Vec::new(),
@@ -109,7 +109,7 @@ impl Bot {
             data: Some(InteractionResponseData { choices: Some(choices), ..Default::default() }),
         };
         if let Err(e) = self.http.interaction(self.app_id).create_response(i.id, &i.token, &resp).await {
-            tracing::debug!(error = ?e, "autocomplete answer not delivered");
+            tracing::debug!(error = %crate::bot::redacted(&e), "autocomplete answer not delivered");
         }
         Ok(())
     }

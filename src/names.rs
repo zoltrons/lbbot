@@ -131,10 +131,7 @@ fn spotify_album(url: &str) -> Option<String> {
 /// A MusicBrainz id in canonical form, lowercase. Anything else is `None`: one bad id would make Postgres refuse
 /// the whole batch of listens it is stored with.
 pub fn uuid(v: &Value) -> Option<String> {
-    let s = v.as_str()?.to_ascii_lowercase();
-    let ok = s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
-    ok.then_some(s)
+    Some(uuid::Uuid::try_parse(v.as_str()?).ok()?.hyphenated().to_string())
 }
 
 /// "A feat. B" → "A". `&` and `,` are not split: "Simon & Garfunkel", "Tyler, The Creator".

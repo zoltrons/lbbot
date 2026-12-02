@@ -79,7 +79,7 @@ The database test is skipped when `TEST_DATABASE_URL` is not set. Point it at a 
 
 ### Telemetry and the MCP server
 
-The bot times every command, Discord REST call, outside HTTP request (ListenBrainz, MusicBrainz, covers) and database query, and keeps them in memory with the latest 5,000 log lines and gateway heartbeat latency. Set `MCP_TOKEN` (`openssl rand -hex 32`) to serve them over MCP at `/mcp`. A coding agent can then read logs, p50/p95/p99 timings and per-command traces, post test cards to a Discord channel, and run commands as the bot owner. Commands that change the owner's account or settings are refused, but `update` still fetches the owner's new listens.
+The bot times every command, Discord REST call, outside HTTP request (ListenBrainz, MusicBrainz, covers) and database query, and keeps them for 48 hours with the log lines, plus the current gateway heartbeat latency. With `TELEMETRY_FILE` set (docker-compose.yml does), the log lines and timings are saved every 5 minutes and on shutdown, so a restart keeps them; heartbeat latency and gateway event counts start over. Set `MCP_TOKEN` (`openssl rand -hex 32`) to serve them over MCP at `/mcp`. A coding agent can then read logs, p50/p95/p99 timings and per-command traces, post test cards to a Discord channel, and run commands as the bot owner. Commands that change the owner's account or settings are refused, but `update` still fetches the owner's new listens.
 
 Every request needs the token. Keeping the port off the internet is up to the bind address and port mapping: outside Docker the server listens on `127.0.0.1:8787` (`MCP_ADDR` changes that), and the compose file publishes it only on the VPS's `127.0.0.1:8787`. Don't bind it to a public address. Reach it from your machine through an SSH tunnel, with the same token set in your local shell:
 
@@ -91,7 +91,7 @@ claude mcp add --transport http lbbot-prod http://127.0.0.1:8787/mcp --header "A
 
 To connect by a LAN address instead, change `127.0.0.1:8787:8787` in docker-compose.yml to that address (e.g. `192.168.1.10:8787:8787`) and list it in `MCP_ALLOWED_HOSTS` (comma-separated); the server refuses any other `Host`. The token then crosses the network as plain HTTP, so only do this on a network you trust.
 
-The buffers are cleared on restart.
+Without `TELEMETRY_FILE`, the buffers are cleared on restart.
 
 [docs/how-it-works.md](docs/how-it-works.md) explains how history is fetched, how names are matched and how the data is stored.
 

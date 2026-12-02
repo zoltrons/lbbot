@@ -1,6 +1,6 @@
 //! Card extras (cover, artist photo, tags, page link), looked up once and cached in memory for a day.
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -33,7 +33,7 @@ impl Bot {
             Kind::Track => track.unwrap_or_default(),
         };
         let (key, name_key) = art_keys(kind, artist, name, &mapping);
-        let cached = cache_get(&self.art_cache.lock().unwrap(), &key);
+        let cached = self.art_cache.get(&key);
         let mut art = match cached {
             Some(art) => art,
             None => {
@@ -83,18 +83,16 @@ impl Bot {
         match self.fetch_art(kind, artist, track, album, mapping).await {
             Ok((art, complete)) => {
                 if complete {
-                    let mut cache = self.art_cache.lock().unwrap();
-                    let now = std::time::Instant::now();
                     if key != name_key {
                         // Also overwrite the (possibly wrong) result of the name search with the right one.
-                        cache_put(&mut cache, name_key, art.clone(), now);
+                        self.art_cache.insert(name_key, art.clone());
                     }
-                    cache_put(&mut cache, key, art.clone(), now);
+                    self.art_cache.insert(key, art.clone());
                 }
                 art
             }
             Err(e) => {
-                tracing::warn!(error = ?e, "art lookup failed");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "art lookup failed");
                 Art::default()
             }
         }
@@ -150,16 +148,16 @@ impl Bot {
                 };
                 // Without a photo, or when Apple/Tidal fail, fall back to the album cover. This error doesn't block caching:
                 // retrying on every command while blocked makes the block last longer; the photo arrives the next day.
-                let photo = photo.inspect_err(|e| tracing::warn!(error = ?e, "artist photo failed")).ok().flatten();
+                let photo = photo.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist photo failed")).ok().flatten();
                 // If MusicBrainz is down, carry on with what we have (known id, iTunes photo); an incomplete result isn't cached.
                 let mut complete = searched.is_ok();
-                let a = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz artist failed")).ok().flatten();
+                let a = searched.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz artist failed")).ok().flatten();
                 let a = a.filter(|a| known.is_none_or(|k| a["id"].as_str() == Some(k)));
                 let mbid = known.or(a.as_ref().and_then(|a| a["id"].as_str()));
                 let cover = match (photo, mbid) {
                     (Some(photo), _) => Some(photo),
                     (None, Some(mbid)) => lb.artist_cover(mbid).await.unwrap_or_else(|e| {
-                        tracing::warn!(error = ?e, "artist cover failed");
+                        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist cover failed");
                         complete = false;
                         None
                     }),
@@ -181,7 +179,7 @@ impl Bot {
                 // If MusicBrainz is down, carry on with the playing track's cover; an incomplete result isn't cached,
                 // nor one made while the digital release is being looked up.
                 let complete = searched.is_ok() && cover.is_some() && !pending;
-                let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz album failed")).ok().flatten() else {
+                let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz album failed")).ok().flatten() else {
                     let url = mapping["release_group_mbid"].as_str().map(|m| crate::lb::page_url("album", m));
                     return Ok((Art { cover: digital.or(cover), tags: None, url }, complete));
                 };
@@ -209,7 +207,7 @@ impl Bot {
                     // For a merged (old) id the service returns nothing while the page redirects: use the mapping's cover then.
                     Ok(release) => (Art { cover: crate::lb::cover_url(&release).or_else(|| crate::lb::cover_url(&mapping)), tags: None, url }, true),
                     Err(e) => {
-                        tracing::warn!(error = ?e, "recording release failed");
+                        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "recording release failed");
                         (Art { cover: crate::lb::cover_url(&mapping), tags: None, url }, false)
                     }
                 }
@@ -219,7 +217,7 @@ impl Bot {
 
     /// The cached card of an artist, without a lookup: under its id key when the mapping has one, else its name.
     pub(crate) fn cached_artist_art(&self, artist: &str, mapping: &Value) -> Option<Art> {
-        cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", mapping).0)
+        self.art_cache.get(&art_keys(Kind::Artist, artist, "", mapping).0)
     }
 }
 
@@ -231,24 +229,29 @@ pub(crate) fn art_keys(kind: Kind, artist: &str, name: &str, mapping: &Value) ->
     (mbid.map_or_else(|| name_key.clone(), |m| (kind, m.to_owned(), "mbid".into())), name_key)
 }
 
-pub(crate) fn cache_get<K: Eq + std::hash::Hash, V: Clone>(cache: &HashMap<K, (std::time::Instant, V)>, key: &K) -> Option<V> {
-    cache.get(key).filter(|(at, _)| at.elapsed() < ART_TTL).map(|(_, art)| art.clone())
+/// A size-capped map whose entries expire after [`ART_TTL`]: the card, popularity and chart answer caches.
+pub(crate) struct TtlCache<K, V>(moka::sync::Cache<K, V>);
+
+impl<K: std::hash::Hash + Eq + Send + Sync + 'static, V: Clone + Send + Sync + 'static> Default for TtlCache<K, V> {
+    fn default() -> Self {
+        Self(moka::sync::Cache::builder().max_capacity(ART_CACHE_MAX as u64).time_to_live(ART_TTL).build())
+    }
 }
 
-pub(crate) fn cache_put<K: Eq + std::hash::Hash + Clone, V>(
-    cache: &mut HashMap<K, (std::time::Instant, V)>, key: K, art: V, at: std::time::Instant,
-) {
-    if !cache.contains_key(&key) && cache.len() >= ART_CACHE_MAX {
-        cache.retain(|_, (at, _)| at.elapsed() < ART_TTL);
-        if cache.len() >= ART_CACHE_MAX {
-            let mut oldest: Vec<_> = cache.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
-            oldest.sort_unstable_by_key(|(at, _)| *at);
-            for (_, k) in oldest.into_iter().take((ART_CACHE_MAX / 4).max(1)) {
-                cache.remove(&k);
-            }
-        }
+impl<K: std::hash::Hash + Eq + Send + Sync + 'static> TtlCache<K, Value> {
+    /// Capped by the answers' JSON size rather than their count, so memory stays bounded whatever LB returns.
+    pub(crate) fn json(max_bytes: u64) -> Self {
+        let weight = |_: &K, v: &Value| u32::try_from(v.to_string().len()).unwrap_or(u32::MAX);
+        Self(moka::sync::Cache::builder().weigher(weight).max_capacity(max_bytes).time_to_live(ART_TTL).build())
     }
-    cache.insert(key, (at, art));
+}
+
+impl<K, V> std::ops::Deref for TtlCache<K, V> {
+    type Target = moka::sync::Cache<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// Uses the cover as the thumbnail and the page link as the title link (a card without a title shows no link).
@@ -292,7 +295,7 @@ mod tests {
         received.await?;
         assert_eq!(art.cover, Some(cover));
         assert_eq!(art.url, Some(crate::lb::page_url("track", track_id)));
-        assert!(bot.art_cache.lock().unwrap().is_empty());
+        assert!(bot.art_cache.iter().next().is_none());
         Ok(())
     }
 
@@ -337,29 +340,13 @@ mod tests {
     }
 
     #[test]
-    fn art_cache_ttl_and_cap() {
-        let now = std::time::Instant::now();
-        let old = now - ART_TTL - std::time::Duration::from_secs(1);
-        let key = |i: usize| (Kind::Artist, format!("a{i}"), String::new());
-        let art = Art { cover: Some("u".into()), ..Art::default() };
-        let mut c = HashMap::new();
-        cache_put(&mut c, key(0), art.clone(), old);
-        assert_eq!(cache_get(&c, &key(0)), None, "expired entry is not served");
-        cache_put(&mut c, key(1), art.clone(), now);
-        assert_eq!(cache_get(&c, &key(1)), Some(art.clone()));
-        // When full, expired entries go first and fresh ones stay.
-        for i in 2..ART_CACHE_MAX {
-            cache_put(&mut c, key(i), art.clone(), now);
+    fn json_answer_cache_stays_within_its_byte_budget() {
+        let cache = TtlCache::<u32, Value>::json(1000);
+        for i in 0..10 {
+            cache.insert(i, Value::String("x".repeat(300)));
         }
-        cache_put(&mut c, key(ART_CACHE_MAX), art.clone(), now);
-        assert_eq!(c.len(), ART_CACHE_MAX);
-        assert!(!c.contains_key(&key(0)) && c.contains_key(&key(1)));
-        // When full of fresh entries, it evicts the oldest quarter rather than wiping the cache.
-        let newer = now + std::time::Duration::from_secs(1);
-        cache_put(&mut c, key(ART_CACHE_MAX - 1), art.clone(), newer);
-        cache_put(&mut c, key(ART_CACHE_MAX + 1), art.clone(), newer);
-        assert!(c.len() <= ART_CACHE_MAX && c.len() >= ART_CACHE_MAX * 3 / 4);
-        assert!(c.contains_key(&key(ART_CACHE_MAX - 1)));
-        assert!(c.contains_key(&key(ART_CACHE_MAX + 1)));
+        cache.run_pending_tasks();
+        assert!(cache.weighted_size() <= 1000, "{} bytes", cache.weighted_size());
+        assert!(cache.entry_count() > 0);
     }
 }

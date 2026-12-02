@@ -8,7 +8,6 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::{
-    art::cache_put,
     bot::{Bot, CachedPopularity},
     db::{Db, Kind, TrackFacts},
     names::{artist_key, uuid},
@@ -177,7 +176,7 @@ impl Bot {
         {
             match self.ingest.lb.lookup(artist, t, album).await {
                 Ok(m) => mapping = m,
-                Err(e) => tracing::warn!(error = ?e, "artist lookup failed"),
+                Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist lookup failed"),
             }
         }
         if mapping["artist_mbids"].get(0).is_none()
@@ -215,11 +214,11 @@ impl Bot {
         let mut missing = Vec::new();
         let mut rechecks = HashSet::new();
         {
-            let cache = self.popularity_cache.lock().unwrap();
+            let cache = &self.popularity_cache;
             for &id in mbids {
                 let key = (entity, id.to_owned());
                 let minimum = minimum.get(id).copied().unwrap_or(0);
-                if let Some((at, entry)) = cache.get(&key).filter(|(at, _)| at.elapsed() < crate::art::ART_TTL) {
+                if let Some((at, entry)) = cache.get(&key) {
                     let within_recheck_delay = at.elapsed() < MISMATCH_RECHECK_DELAY;
                     match entry.counts {
                         Some(counts) if counts.1 >= minimum || (entry.checked_below_minimum && within_recheck_delay) => {
@@ -243,18 +242,17 @@ impl Bot {
                 Err(error) if chunk.iter().all(|id| rechecks.contains(id))
                     || out.iter().any(|(id, &(_, plays))| minimum.get(id.as_str()).is_some_and(|&min| plays >= min)) =>
                 {
-                    tracing::warn!(?error, "popularity refresh failed");
+                    tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "popularity refresh failed");
                     incomplete = true;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
             let now = std::time::Instant::now();
-            let mut cache = self.popularity_cache.lock().unwrap();
             for &id in chunk {
                 let counts = got.get(id).copied();
                 let checked_below_minimum = counts.is_some_and(|(_, plays)| plays < minimum.get(id).copied().unwrap_or(0));
-                cache_put(&mut cache, (entity, id.to_owned()), CachedPopularity { counts, checked_below_minimum }, now);
+                self.popularity_cache.insert((entity, id.to_owned()), (now, CachedPopularity { counts, checked_below_minimum }));
                 if let Some(counts) = counts {
                     out.insert(id.to_owned(), counts);
                 }
@@ -282,25 +280,25 @@ impl Bot {
     /// A lookup takes a few MusicBrainz requests at one a second, so it runs on its own and this returns what is
     /// known now, and whether a lookup just started; a miss is looked up again after a day.
     pub(crate) async fn album_release(&self, album: i32) -> (Option<String>, bool) {
-        let known = self.db().album_release(album).await.inspect_err(|e| tracing::warn!(error = ?e, "album release read failed"));
+        let known = self.db().album_release(album).await.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release read failed"));
         if let Ok(Some(release)) = known {
             return (Some(release), false);
         }
-        let claim = self.db().claim_album_release(album).await.inspect_err(|e| tracing::warn!(error = ?e, "album release claim failed"));
+        let claim = self.db().claim_album_release(album).await.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release claim failed"));
         if let Ok(Some(hints)) = claim {
             let ingest = self.ingest.clone();
             tokio::spawn(async move {
                 match find_album_release(&ingest.lb, &hints).await {
                     Ok(Some(release)) => {
                         if let Err(e) = ingest.db.set_album_release(album, &release).await {
-                            tracing::warn!(error = ?e, "album release write failed");
+                            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release write failed");
                         }
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::debug!(error = ?e, "album release lookup failed");
+                        tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "album release lookup failed");
                         if let Err(e) = ingest.db.release_album_claim(album).await {
-                            tracing::warn!(error = ?e, "album release claim reset failed");
+                            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release claim reset failed");
                         }
                     }
                 }
@@ -683,7 +681,9 @@ pub(crate) mod tests {
         // Prime cache below minimum (minimum 5 > 1), then let the chunk re-check alongside an uncached id.
         let min = HashMap::from([(recheck_id, 5)]);
         bot.popularity_with_minimum("recording", &[recheck_id], &min).await?;
-        bot.popularity_cache.lock().unwrap().get_mut(&("recording", recheck_id.to_owned())).unwrap().0 -= Duration::from_secs(120);
+        let key = ("recording", recheck_id.to_owned());
+        let (at, entry) = bot.popularity_cache.get(&key).unwrap();
+        bot.popularity_cache.insert(key, (at - Duration::from_secs(120), entry));
         let result = bot.popularity_with_minimum("recording", &[recheck_id, fresh_id], &min).await;
         server.abort();
         assert!(result.is_err());

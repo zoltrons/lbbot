@@ -1,8 +1,7 @@
 //! In-memory telemetry: a `tracing` layer keeps the latest log lines and the duration of every span
 //! (commands, Discord and outside HTTP requests, database queries) for the MCP server to read.
 //!
-//! shortcut: everything lives in two ring buffers and is lost on restart; stdout logs stay the
-//! durable record. Upgrade to an OTLP exporter if history beyond the buffers is needed.
+//! The buffers keep [`RETENTION`] and survive restarts through a zstd snapshot ([`save`], [`load`]).
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -12,16 +11,19 @@ use std::{
 };
 
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{Event, Level, Subscriber, field::{Field, Visit}, span};
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
-const MAX_LOGS: usize = 5_000;
-const MAX_SPANS: usize = 20_000;
+/// How long logs and spans are kept, across restarts.
+pub const RETENTION: Duration = Duration::from_secs(48 * 3600);
+// Memory guards for a busy 48 h: a span takes ~250 bytes, so at most ~50 MB.
+const MAX_LOGS: usize = 50_000;
+const MAX_SPANS: usize = 200_000;
 /// What the recorder keeps, independent of RUST_LOG: sqlx logs every query's time at debug.
 pub const FILTER: &str = "info,sqlx::query=debug,rmcp=warn";
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Log {
     pub at: Timestamp,
     pub level: String,
@@ -33,7 +35,7 @@ pub struct Log {
     pub span: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SpanRecord {
     pub id: u64,
     pub parent: Option<u64>,
@@ -94,6 +96,8 @@ struct Open {
     parent: Option<u64>,
     trace: u64,
     start: Instant,
+    /// When the span was last left: its work's end, even while a spawned child keeps it open.
+    left: Option<Instant>,
     at: Timestamp,
     fields: Fields,
     error: bool,
@@ -182,6 +186,112 @@ fn push<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
     queue.push_back(item);
 }
 
+fn push_log(state: &mut State, log: Log) {
+    push(&mut state.logs, log, MAX_LOGS);
+}
+
+fn push_span(state: &mut State, span: SpanRecord) {
+    push(&mut state.spans, span, MAX_SPANS);
+}
+
+/// Drops everything older than [`RETENTION`]. Every record is checked: a span is added when it ends, so the
+/// queue isn't ordered by start time. Run every few minutes (`main`), so nothing outlives it by much.
+pub fn prune() {
+    recorder().prune();
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    logs: VecDeque<Log>,
+    spans: VecDeque<SpanRecord>,
+}
+
+/// Writes the buffers to `path` (zstd JSON), through a temporary file so a crash never leaves half a snapshot.
+pub fn save(path: &std::path::Path) -> anyhow::Result<()> {
+    recorder().save(path)
+}
+
+/// Puts a saved snapshot's last [`RETENTION`] in front of what this run recorded. Call it before the subscriber
+/// starts, so ids given out in this run come after the saved ones.
+pub fn load(path: &std::path::Path) -> anyhow::Result<()> {
+    recorder().load(path)
+}
+
+/// One save at a time: the periodic and the shutdown save share the temporary file, and the newest must land last.
+static SAVING: Mutex<()> = Mutex::new(());
+
+impl Recorder {
+    fn prune(&self) {
+        let oldest = Timestamp::now() - RETENTION;
+        let mut state = self.state.lock().unwrap();
+        state.logs.retain(|l| l.at >= oldest);
+        state.spans.retain(|s| s.at >= oldest);
+    }
+
+    fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let _saving = SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = {
+            let state = self.state.lock().unwrap();
+            Snapshot { logs: state.logs.clone(), spans: state.spans.clone() }
+        };
+        // Appended, not replacing the extension: a TELEMETRY_FILE ending in .tmp must not be its own temporary file.
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        // Owner-only: the logs name ListenBrainz users. A fresh file, since an existing one keeps its old mode.
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        // Streamed: the JSON is never held whole next to the records and their copy.
+        let mut encoder = zstd::Encoder::new(options.open(&tmp)?, 3)?;
+        serde_json::to_writer(&mut encoder, &snapshot)?;
+        encoder.finish()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    fn load(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        // A snapshot within the record caps decodes to well under this; a bigger one fails to load (and is
+        // replaced by the next save) instead of filling memory at every start.
+        self.load_within(path, 256 << 20)
+    }
+
+    fn load_within(&self, path: &std::path::Path, max_decoded: u64) -> anyhow::Result<()> {
+        let file = match std::fs::File::open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            file => file?,
+        };
+        // One byte over the cap: a snapshot that reaches it is too big, not cut short to look complete.
+        let mut json = std::io::BufReader::new(std::io::Read::take(zstd::Decoder::new(file)?, max_decoded + 1));
+        let parsed: Result<Snapshot, _> = serde_json::from_reader(&mut json);
+        anyhow::ensure!(json.get_ref().limit() > 0, "telemetry snapshot is over {max_decoded} bytes");
+        let mut saved = anyhow::Context::context(parsed, "telemetry snapshot unreadable")?;
+        let oldest = Timestamp::now() - RETENTION;
+        saved.logs.retain(|l| l.at >= oldest);
+        saved.spans.retain(|s| s.at >= oldest);
+        // A log can name a trace whose root span was still open when the snapshot was taken.
+        let last_id = saved.spans.iter().map(|s| s.id.max(s.trace)).chain(saved.logs.iter().filter_map(|l| l.trace)).max().unwrap_or(0);
+        self.next_id.fetch_max(last_id + 1, std::sync::atomic::Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap();
+        for log in std::mem::take(&mut state.logs) {
+            saved.logs.push_back(log);
+        }
+        for span in std::mem::take(&mut state.spans) {
+            saved.spans.push_back(span);
+        }
+        while saved.logs.len() > MAX_LOGS {
+            saved.logs.pop_front();
+        }
+        while saved.spans.len() > MAX_SPANS {
+            saved.spans.pop_front();
+        }
+        (state.logs, state.spans) = (saved.logs, saved.spans);
+        Ok(())
+    }
+}
+
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
@@ -194,6 +304,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             parent: parent.map(|p| p.0),
             trace: parent.map_or(own, |p| p.1),
             start: Instant::now(),
+            left: None,
             at: Timestamp::now(),
             fields,
             error: false,
@@ -247,7 +358,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
                 ms,
                 error: warn,
             };
-            push(&mut state.spans, record, MAX_SPANS);
+            push_span(&mut state, record);
             if !warn {
                 return;
             }
@@ -260,7 +371,15 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             let _ = write!(message, " {}", fields.text);
         }
         let log = Log { at: now, level: meta.level().to_string(), target: meta.target().to_owned(), message, trace, span: current };
-        push(&mut state.logs, log, MAX_LOGS);
+        push_log(&mut state, log);
+    }
+
+    fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id)
+            && let Some(open) = span.extensions_mut().get_mut::<Open>()
+        {
+            open.left = Some(Instant::now());
+        }
     }
 
     fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
@@ -274,10 +393,10 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             label: open.fields.label.unwrap_or_default(),
             fields: open.fields.text,
             at: open.at,
-            ms: open.start.elapsed().as_secs_f64() * 1000.0,
+            ms: (open.left.unwrap_or_else(Instant::now) - open.start).as_secs_f64() * 1000.0,
             error: open.error,
         };
-        push(&mut recorder().state.lock().unwrap().spans, record, MAX_SPANS);
+        push_span(&mut recorder().state.lock().unwrap(), record);
     }
 }
 
@@ -339,6 +458,18 @@ impl Recorder {
         self.state.lock().unwrap().spans.iter().filter(|s| keep(s)).cloned().collect()
     }
 
+    /// The first `limit` matching spans, slowest or newest first. Only those are copied: the buffer can hold 200,000.
+    pub fn top_spans(&self, keep: impl Fn(&SpanRecord) -> bool, slowest: bool, limit: usize) -> Vec<SpanRecord> {
+        let state = self.state.lock().unwrap();
+        if !slowest {
+            return state.spans.iter().rev().filter(|s| keep(s)).take(limit).cloned().collect();
+        }
+        // Oldest first into a stable sort: equal times keep the order they always had.
+        let mut found: Vec<&SpanRecord> = state.spans.iter().filter(|s| keep(s)).collect();
+        found.sort_by(|x, y| y.ms.total_cmp(&x.ms));
+        found.into_iter().take(limit).cloned().collect()
+    }
+
     /// Percentiles per (span name, label), the most total time first.
     pub fn timings(&self, keep: impl Fn(&SpanRecord) -> bool) -> Vec<Timing> {
         let mut groups: HashMap<(String, String), (Vec<f64>, usize)> = HashMap::new();
@@ -391,6 +522,93 @@ mod tests {
         assert_eq!(route("/1/user/some user/listens"), "/1/user/{user}/listens");
         assert_eq!(route("/ws/2/release-group/0383dadf-2a4e-4d10-a46a-e9e041da8eb3"), "/ws/2/release-group/{mbid}");
         assert_eq!(route("/"), "/");
+    }
+
+    #[test]
+    fn a_snapshot_keeps_48_hours_across_a_restart() -> anyhow::Result<()> {
+        let fresh = || Recorder { state: Mutex::default(), started: Instant::now(), next_id: 1.into() };
+        let span = |id, at| SpanRecord {
+            id, parent: None, trace: id, name: "command".into(), label: "np".into(), fields: String::new(), at, ms: 1.0, error: false,
+        };
+        let path = std::env::temp_dir().join(format!("lbbot-telemetry-test-{}.zst", std::process::id()));
+        let before = fresh();
+        {
+            let mut state = before.state.lock().unwrap();
+            state.spans.push_back(span(7, Timestamp::now() - RETENTION - Duration::from_secs(60)));
+            state.spans.push_back(span(41, Timestamp::now()));
+            // Root span 99 was still open: only its log made it into the snapshot.
+            state.logs.push_back(Log { at: Timestamp::now(), level: "WARN".into(), target: "t".into(), message: "m".into(), trace: Some(99), span: None });
+        }
+        before.save(&path)?;
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path)?.permissions()) & 0o777, 0o600);
+        let after = fresh();
+        after.state.lock().unwrap().spans.push_back(span(1, Timestamp::now()));
+        after.load(&path)?;
+        std::fs::remove_file(&path)?;
+        let ids: Vec<u64> = after.state.lock().unwrap().spans.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [41, 1], "older than 48 h dropped, saved before this run's");
+        assert_eq!(after.state.lock().unwrap().logs.len(), 1);
+        assert!(after.next_id.load(std::sync::atomic::Ordering::Relaxed) > 99, "new ids don't collide with saved spans or traces");
+        // One that decodes past the cap is refused whole, even if what fits is a valid snapshot plus padding.
+        let mut padded = Vec::new();
+        let mut encoder = zstd::Encoder::new(&mut padded, 3)?;
+        std::io::Write::write_all(&mut encoder, b"{\"logs\":[],\"spans\":[]}")?;
+        std::io::Write::write_all(&mut encoder, &[b' '; 100])?;
+        std::io::Write::write_all(&mut encoder, b"junk")?;
+        encoder.finish()?;
+        std::fs::write(&path, padded)?;
+        assert!(fresh().load_within(&path, 110).is_err(), "junk past the cap must not pass as the end");
+        std::fs::remove_file(&path)?;
+        // A first start has nothing to load.
+        fresh().load(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn top_spans_copies_only_the_requested_ones_in_order() {
+        let recorder = Recorder { state: Mutex::default(), started: Instant::now(), next_id: 1.into() };
+        for (id, ms) in [(1, 1.0), (2, 5.0), (3, 3.0)] {
+            recorder.state.lock().unwrap().spans.push_back(SpanRecord {
+                id, parent: None, trace: id, name: "command".into(), label: "np".into(), fields: String::new(), at: Timestamp::now(), ms, error: false,
+            });
+        }
+        let ids = |spans: Vec<SpanRecord>| spans.iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(recorder.top_spans(|_| true, true, 2)), [2, 3], "slowest first");
+        assert_eq!(ids(recorder.top_spans(|_| true, false, 2)), [3, 2], "newest first");
+    }
+
+    #[test]
+    fn pruning_drops_expired_records_behind_newer_ones() {
+        let recorder = Recorder { state: Mutex::default(), started: Instant::now(), next_id: 1.into() };
+        let span = |id, at| SpanRecord {
+            id, parent: None, trace: id, name: "command".into(), label: "np".into(), fields: String::new(), at, ms: 1.0, error: false,
+        };
+        {
+            // Spans are added when they end: a long one that started 49 h ago lands behind a newer one.
+            let mut state = recorder.state.lock().unwrap();
+            state.spans.push_back(span(2, Timestamp::now()));
+            state.spans.push_back(span(1, Timestamp::now() - RETENTION - Duration::from_secs(3600)));
+        }
+        recorder.prune();
+        let ids: Vec<u64> = recorder.state.lock().unwrap().spans.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [2]);
+    }
+
+    #[tokio::test]
+    async fn a_span_ends_when_its_work_ends_not_when_a_spawned_child_does() {
+        use tracing::Instrument as _;
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer()));
+        let command = tracing::info_span!("command", cmd = "outlived_test");
+        // Like a cover download the chart stopped waiting for: it keeps running after the command is done.
+        let child = command.in_scope(|| {
+            tokio::spawn(tokio::time::sleep(Duration::from_millis(300)).instrument(tracing::info_span!("cover")))
+        });
+        let trace = trace_id(&command).unwrap();
+        drop(command);
+        child.await.unwrap();
+        let spans = recorder().spans(|s| s.id == trace);
+        assert!(spans[0].ms < 100.0, "command took {} ms", spans[0].ms);
     }
 
     #[test]

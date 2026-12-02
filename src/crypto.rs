@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chacha20poly1305::{
-    ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce,
+    Key, XChaCha20Poly1305, XNonce,
     aead::{Aead, Generate, KeyInit, Payload},
 };
 
@@ -15,9 +15,6 @@ const TOKEN_V2: u8 = 2;
 pub struct Crypto {
     tokens: XChaCha20Poly1305,
     ids: [u8; 32],
-    /// The first format: ChaCha20-Poly1305 with the raw key and no associated data. Read only by the
-    /// startup migration that rewrites old rows (`Db::migrate_hashed_ids`).
-    legacy: ChaCha20Poly1305,
 }
 
 impl Crypto {
@@ -29,7 +26,6 @@ impl Crypto {
         Ok(Self {
             tokens: XChaCha20Poly1305::new(&Key::from(tokens)),
             ids: blake3::derive_key("lbbot 2026 discord id hash", &raw),
-            legacy: ChaCha20Poly1305::new(&raw),
         })
     }
 
@@ -71,22 +67,6 @@ impl Crypto {
             .map_err(|_| anyhow!("token decryption failed"))?;
         Ok(String::from_utf8(plain)?)
     }
-
-    pub fn decrypt_legacy(&self, data: &[u8]) -> Result<String> {
-        ensure!(data.len() >= 12 + 16, "stored token too short");
-        let (nonce, ct) = data.split_at(12);
-        let nonce = Nonce::try_from(nonce).context("bad nonce")?;
-        let plain = self.legacy.decrypt(&nonce, ct).map_err(|_| anyhow!("token decryption failed"))?;
-        Ok(String::from_utf8(plain)?)
-    }
-
-    #[cfg(test)]
-    pub fn encrypt_legacy(&self, plain: &str) -> Vec<u8> {
-        let nonce = Nonce::generate();
-        let mut out = nonce.to_vec();
-        out.extend(self.legacy.encrypt(&nonce, plain.as_bytes()).expect("encrypting into Vec cannot fail"));
-        out
-    }
 }
 
 #[cfg(test)]
@@ -103,13 +83,9 @@ mod tests {
         assert_eq!(c.decrypt(&enc, 42).unwrap(), "secret-token");
         assert!(c.decrypt(&enc, 43).is_err(), "a token copied to another user must not decrypt");
         assert_ne!(c.encrypt("secret-token", 42), enc);
-        assert!(c.decrypt(&c.encrypt_legacy("secret-token"), 42).is_err());
-        assert_eq!(c.decrypt_legacy(&c.encrypt_legacy("secret-token")).unwrap(), "secret-token");
 
         let empty = c.encrypt("", 42);
         assert_eq!(c.decrypt(&empty, 42).unwrap(), "");
-        let empty_legacy = c.encrypt_legacy("");
-        assert_eq!(c.decrypt_legacy(&empty_legacy).unwrap(), "");
 
         let mut wrong_version = enc.clone();
         wrong_version[0] = 99;
@@ -120,12 +96,6 @@ mod tests {
         assert!(c.decrypt(&tampered, 42).is_err());
         assert!(c.decrypt(&enc[..enc.len() - 1], 42).is_err());
         assert!(c.decrypt(&[], 42).is_err());
-
-        let mut tampered_legacy = empty_legacy.clone();
-        let last = tampered_legacy.len() - 1;
-        tampered_legacy[last] ^= 1;
-        assert!(c.decrypt_legacy(&tampered_legacy).is_err());
-        assert!(c.decrypt_legacy(&empty_legacy[..empty_legacy.len() - 1]).is_err());
     }
 
     #[test]

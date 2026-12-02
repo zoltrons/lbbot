@@ -39,11 +39,19 @@ fn var(name: &str) -> Result<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Where the MCP server's logs and timings survive restarts; unset keeps them in memory only.
+    let telemetry_file = env::var_os("TELEMETRY_FILE").map(std::path::PathBuf::from);
+    // Before the subscriber starts, so this run's span ids follow the saved ones.
+    let loaded = telemetry_file.as_deref().map(telemetry::load);
     // RUST_LOG picks what goes to stdout; telemetry keeps its own fixed set for the MCP server.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())))
+        .with(stdout_layer(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()), std::io::stdout))
         .with(telemetry::layer().with_filter(EnvFilter::new(telemetry::FILTER)))
         .init();
+    if let Some(Err(e)) = loaded {
+        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't load saved telemetry");
+    }
+    tokio::spawn(telemetry_loop(telemetry_file.clone()));
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let token = var("DISCORD_TOKEN")?;
@@ -56,7 +64,7 @@ async fn main() -> Result<()> {
     match lb.validate_token(&var("LB_TOKEN")?).await {
         Ok(Some(_)) => {}
         Ok(None) => anyhow::bail!("LB_TOKEN is not a valid ListenBrainz token"),
-        Err(e) => tracing::warn!(error = ?e, "couldn't check LB_TOKEN, ListenBrainz may be down"),
+        Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't check LB_TOKEN, ListenBrainz may be down"),
     }
     let ingest = ingest::Ingest::new(db.clone(), lb);
     // Resume any pending history imports using their saved export IDs.
@@ -75,7 +83,7 @@ async fn main() -> Result<()> {
     http.interaction(app_id).set_global_commands(&bot::slash_commands(user_install)).await?;
     // Kept in the code so every deployment shows the same profile text; edits in the Developer Portal are overwritten.
     if let Err(e) = http.update_current_user_application().description(DESCRIPTION).await {
-        tracing::warn!(error = ?e, "couldn't set the app description");
+        tracing::warn!(error = %crate::bot::redacted(&e), "couldn't set the app description");
     }
 
     let featured = Arc::new(featured::Featured::default());
@@ -115,7 +123,7 @@ async fn main() -> Result<()> {
         let bot = bot.clone();
         tokio::spawn(async move {
             if let Err(e) = mcp::serve(listener, bot, token, hosts).await {
-                tracing::error!(error = ?e, "MCP server failed");
+                tracing::error!(error = %crate::bot::redacted(e.as_ref()), "MCP server failed");
             }
         });
     }
@@ -137,7 +145,7 @@ async fn main() -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(not(unix))]
     let terminate = std::future::pending::<Option<()>>();
-    tokio::select! {
+    let result = tokio::select! {
         signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
         _ = async {
             #[cfg(unix)]
@@ -145,9 +153,51 @@ async fn main() -> Result<()> {
             #[cfg(not(unix))]
             let _ = terminate.await;
         } => Ok(()),
-        task = tasks.join_next() => {
+        // A closure, so a failing shard's error still reaches the telemetry save below.
+        task = tasks.join_next() => (|| -> Result<()> {
             task.context("no Discord gateway shards")???;
-            anyhow::bail!("Discord gateway shard stopped");
+            anyhow::bail!("Discord gateway shard stopped")
+        })(),
+    };
+    if let Some(path) = telemetry_file
+        && let Err(e) = telemetry::save(&path)
+    {
+        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't save telemetry");
+    }
+    result
+}
+
+/// Log lines for stdout. twilight's REST spans and rate limiter events carry the raw request path, which for
+/// interaction replies holds a live token: every `path` field prints as its route, with ids and tokens replaced, as
+/// telemetry stores it. Nothing is filtered out, so RUST_LOG directives on those spans keep working.
+fn stdout_layer<S, W>(filter: EnvFilter, writer: W) -> impl tracing_subscriber::Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + 'static,
+{
+    use tracing_subscriber::field::MakeExt as _;
+    let fields = tracing_subscriber::fmt::format::debug_fn(|w, field, value| match field.name() {
+        "message" => write!(w, "{value:?}"),
+        "path" => write!(w, "path={}", telemetry::route(format!("{value:?}").trim_matches('"'))),
+        name => write!(w, "{name}={value:?}"),
+    })
+    .delimited(" ");
+    tracing_subscriber::fmt::layer().fmt_fields(fields).with_writer(writer).with_filter(filter)
+}
+
+/// Every 5 minutes: drops what is past the retention, then saves, so a crash loses at most that much (shutdown
+/// saves the rest).
+async fn telemetry_loop(path: Option<std::path::PathBuf>) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(300));
+    every.tick().await;
+    loop {
+        every.tick().await;
+        telemetry::prune();
+        let Some(path) = path.clone() else { continue };
+        match tokio::task::spawn_blocking(move || telemetry::save(&path)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't save telemetry"),
+            Err(e) => tracing::warn!(error = %crate::bot::redacted(&e), "telemetry save task failed"),
         }
     }
 }
@@ -167,7 +217,7 @@ async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<b
         let users = match bot.db().user_count().await {
             Ok(n) => format!(" · {}", bot::count(n, "user")),
             Err(e) => {
-                tracing::warn!(error = ?e, "user count");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "user count");
                 String::new()
             }
         };
@@ -175,7 +225,7 @@ async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<b
             Ok(presence) => senders.iter().for_each(|s| {
                 let _ = s.command(&presence);
             }),
-            Err(e) => tracing::warn!(error = ?e, "bad presence"),
+            Err(e) => tracing::warn!(error = %crate::bot::redacted(&e), "bad presence"),
         }
         bot.prune_suggestions();
         bot.prune_member_refreshes();
@@ -368,7 +418,14 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
                 send_roster_event(&bot, &guild_events, &capacity, event, received, guild)?;
             }
             Err(e) => {
-                tracing::warn!(error = ?e, "gateway error");
+                // Only the kind: a deserializing error carries the whole event, which can hold a /login token
+                // (a modal submission) or a message's text.
+                let kind = match e.kind() {
+                    twilight_gateway::error::ReceiveMessageErrorType::Deserializing { .. } => "event could not be deserialized",
+                    twilight_gateway::error::ReceiveMessageErrorType::Reconnect => "reconnect failed",
+                    _ => "message could not be decompressed",
+                };
+                tracing::warn!(kind, "gateway error");
                 telemetry::shard(&shard);
             }
         }
@@ -380,6 +437,36 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdout_logs_leave_out_tokens_in_rest_paths() {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::registry().with(stdout_layer(EnvFilter::new("debug"), move || writer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            // What twilight's rate limiter does when Discord answers 429 to an interaction follow-up.
+            let _span = tracing::info_span!(target: "twilight_http_ratelimiting::actor", "response", method = "POST", path = format!("webhooks/1234567890/SENTINEL{}", "x".repeat(60))).entered();
+            tracing::info!(target: "twilight_http_ratelimiting::actor", "exhausted");
+            // At RUST_LOG=debug the rate limiter also logs the path as a field of its own.
+            tracing::debug!(target: "twilight_http_ratelimiting::actor", path = format!("webhooks/1234567890/SENTINEL{}", "x".repeat(60)), "permitted");
+        });
+        let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("exhausted"), "{out}");
+        assert!(!out.contains("SENTINEL"), "{out}");
+        assert!(out.contains("path=webhooks/{id}/{token}") && out.contains("permitted"), "{out}");
+    }
     use std::time::{Duration, Instant};
     use twilight_model::{gateway::payload::incoming::GuildDelete, id::Id};
 

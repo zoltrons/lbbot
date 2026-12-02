@@ -111,18 +111,86 @@ pub enum IdentityMatch {
 
 pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
+    // Before migrating: a migration this release adds would stop 92c089e, the release that converts them, from starting.
+    refuse_unconverted_ids(&pool).await?;
     sqlx::migrate!().run(&pool).await?;
     let mut db = Db(pool, crypto, Arc::default());
     db.migrate_hashed_ids().await?;
     db.backfill_recording_counts().await?;
+    db.trim_stored_sources().await?;
     let registered: Vec<i64> = sqlx::query_scalar("SELECT discord_hash FROM users").fetch_all(&db.0).await?;
     db.2 = Arc::new(RwLock::new(registered.into_iter().collect()));
     Ok(db)
 }
 
+/// Databases from before migration 0003 hold raw Discord ids and old-format tokens. Releases up to 92c089e convert
+/// them at startup; this one can't, so it refuses them without touching the database.
+async fn refuse_unconverted_ids(pool: &PgPool) -> Result<()> {
+    // `users`, `guilds` and `guild_members` all come from migration 0001; `app_state` from 0003.
+    let (schema, state): (Option<String>, Option<String>) = sqlx::query_as("SELECT to_regclass('users')::text, to_regclass('app_state')::text")
+        .fetch_one(pool).await?;
+    if schema.is_none() {
+        return Ok(());
+    }
+    let converted = match state {
+        Some(_) => sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'hashed_ids')").fetch_one(pool).await?,
+        None => false,
+    };
+    let rows: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM guilds) OR EXISTS (SELECT 1 FROM guild_members)")
+        .fetch_one(pool).await?;
+    anyhow::ensure!(converted || !rows, "this database still has raw Discord ids and old-format tokens; run lbbot 92c089e once to convert them, then this version");
+    Ok(())
+}
+
 impl Db {
     pub fn is_registered(&self, discord_id: i64) -> bool {
         self.2.read().unwrap().contains(&self.1.id(discord_id))
+    }
+
+    /// Histories written before `trim_sources` keep every listen's source; drop the ones never read, once. One
+    /// transaction and one chunk at a time per user, so a big history needs neither the memory nor the disk to be
+    /// rewritten at once, and a stop partway keeps what is done (chunks already trimmed are skipped next time).
+    async fn trim_stored_sources(&self) -> Result<()> {
+        let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'trimmed_sources')")
+            .fetch_one(&self.0).await?;
+        if done {
+            return Ok(());
+        }
+        let users: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT user_id FROM history ORDER BY user_id").fetch_all(&self.0).await?;
+        for user in users {
+            let mut tx = self.0.begin().await?;
+            // An append from another process (an older release during a rollout) must not land between read and write.
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user).execute(&mut *tx).await?;
+            let seqs: Vec<i32> = sqlx::query_scalar("SELECT seq FROM history WHERE user_id = $1 ORDER BY seq").bind(user).fetch_all(&mut *tx).await?;
+            let mut newest = None;
+            for &seq in seqs.iter().rev() {
+                // Saving space must not keep the bot from starting: a chunk that doesn't decode is left as it is.
+                let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
+                    .bind(user).bind(seq).fetch_one(&mut *tx).await?;
+                let mut entries = match history::decode(&data) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        tracing::warn!(user, seq, error = %crate::bot::redacted(error.as_ref()), "history chunk not trimmed: it doesn't decode");
+                        continue;
+                    }
+                };
+                // Chunks go newest first, so the first one with listens holds the newest second.
+                let Some(last) = entries.last() else { continue };
+                let newest = *newest.get_or_insert(last.ts);
+                if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
+                    continue;
+                }
+                trim_sources(&mut entries, newest);
+                let trimmed = history::encode(&entries);
+                if trimmed.len() < data.len() {
+                    sqlx::query("UPDATE history SET data = $3 WHERE user_id = $1 AND seq = $2")
+                        .bind(user).bind(seq).bind(trimmed).execute(&mut *tx).await?;
+                }
+            }
+            tx.commit().await?;
+        }
+        sqlx::query("INSERT INTO app_state VALUES ('trimmed_sources') ON CONFLICT DO NOTHING").execute(&self.0).await?;
+        Ok(())
     }
 
     /// Extended history already has recording identities; rebuild their counters once on upgrade.
@@ -152,10 +220,10 @@ impl Db {
         tx.commit().await?;
         Ok(())
     }
-    /// One-time conversion for databases from before migration 0003 (see `hash_ids`), recorded in `app_state`.
+    /// Checks `TOKEN_KEY` against the one this database was set up with, and marks a new database's ids as hashed.
     async fn migrate_hashed_ids(&self) -> Result<()> {
         let mut tx = self.0.begin().await?;
-        // Two processes starting together must not both convert (and hash the ids twice).
+        // Two processes starting together must not both record the key.
         sqlx::query("SELECT pg_advisory_xact_lock(7262871)").execute(&mut *tx).await?;
         // Hashes made with a different key match nobody; refuse to start instead of orphaning every user.
         let check = format!("key:{}", self.1.key_check());
@@ -165,33 +233,11 @@ impl Db {
             sqlx::query("INSERT INTO app_state VALUES ($1)").bind(&check).execute(&mut *tx).await?;
         }
         let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'hashed_ids')").fetch_one(&mut *tx).await?;
-        if done {
-            return Ok(tx.commit().await?);
+        // `refuse_unconverted_ids` already turned away a database with rows and no marker.
+        if !done {
+            sqlx::query("INSERT INTO app_state VALUES ('hashed_ids')").execute(&mut *tx).await?;
         }
-        let (users, guilds) = self.hash_ids(&mut tx).await?;
-        sqlx::query("INSERT INTO app_state VALUES ('hashed_ids')").execute(&mut *tx).await?;
-        tx.commit().await?;
-        tracing::info!(users, guilds, "hashed discord ids");
-        Ok(())
-    }
-
-    /// Raw Discord ids become keyed hashes, and tokens move to the current format, bound to their owner.
-    async fn hash_ids(&self, tx: &mut Tx<'_>) -> Result<(usize, usize)> {
-        let users: Vec<(i32, i64, Option<Vec<u8>>)> = sqlx::query_as("SELECT id, discord_hash, lb_token FROM users").fetch_all(&mut **tx).await?;
-        for (id, discord_id, token) in &users {
-            let hash = self.1.id(*discord_id);
-            let token = token.as_ref().map(|t| self.1.decrypt_legacy(t).map(|t| self.1.encrypt(&t, hash))).transpose()?;
-            sqlx::query("UPDATE users SET discord_hash = $2, lb_token = $3 WHERE id = $1")
-                .bind(id).bind(hash).bind(token).execute(&mut **tx).await?;
-        }
-        let guilds: Vec<i64> = sqlx::query_scalar("SELECT guild_hash FROM guild_members UNION SELECT guild_hash FROM guilds")
-            .fetch_all(&mut **tx).await?;
-        for guild in &guilds {
-            let hash = self.1.id(*guild);
-            sqlx::query("UPDATE guild_members SET guild_hash = $2 WHERE guild_hash = $1").bind(guild).bind(hash).execute(&mut **tx).await?;
-            sqlx::query("UPDATE guilds SET guild_hash = $2 WHERE guild_hash = $1").bind(guild).bind(hash).execute(&mut **tx).await?;
-        }
-        Ok((users.len(), guilds.len()))
+        Ok(tx.commit().await?)
     }
 
     pub async fn user_count(&self) -> Result<i64> {
@@ -353,10 +399,10 @@ impl Db {
         // The ids are extras that a lookup fills in later; a failure here (a deadlock with another user's index
         // writing the same rows) must not fail the download.
         if let Err(e) = self.save_mapping(listens, &artists, &tracks).await {
-            tracing::warn!(error = ?e, "storing mapping ids failed");
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "storing mapping ids failed");
         }
         if let Err(e) = self.save_album_hints(listens, &artists, &albums).await {
-            tracing::warn!(error = ?e, "storing album hints failed");
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "storing album hints failed");
         }
 
         let mut artist_mbids: Vec<(i32, &str)> = Vec::new();
@@ -859,6 +905,8 @@ impl Db {
         };
         history::mark_repeats(&[earlier, pending.clone()].concat(), &mut entries);
         pending.extend_from_slice(&entries);
+        let newest = pending.last().map_or(i64::MIN, |e| e.ts);
+        trim_sources(&mut pending, newest);
         let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
         for (batch, chunks) in chunks.chunks(32).enumerate() {
             let start = seq + (batch * 32) as i32;
@@ -1267,6 +1315,14 @@ impl Db {
         sqlx::query("INSERT INTO guilds (guild_hash, prefix) VALUES ($1, $2) ON CONFLICT (guild_hash) DO UPDATE SET prefix = $2")
             .bind(self.1.id(guild)).bind(prefix).execute(&self.0).await?;
         Ok(())
+    }
+}
+
+/// Only the newest second's sources are read back (`reconcile_overlap`); older ones made up 41% of a stored
+/// history (prod, Dec 2026), as a random 64-bit fingerprint per listen. A zero costs next to nothing compressed.
+fn trim_sources(entries: &mut [Entry], newest: i64) {
+    for e in entries.iter_mut().filter(|e| e.ts < newest) {
+        e.source = 0;
     }
 }
 
@@ -1850,10 +1906,10 @@ mod tests {
         Ok(())
     }
 
-    /// Rows written before migration 0003 (raw ids, old token format) are converted at startup and still work.
-    /// Uses its own database, because the conversion rewrites every row.
+    /// Startup checks: counters are rebuilt once, a different `TOKEN_KEY` is refused, and so is a database whose
+    /// rows predate hashed ids. Uses its own database, because it rewrites `app_state`.
     #[tokio::test]
-    async fn old_rows_get_hashed_ids_and_new_tokens() -> Result<()> {
+    async fn startup_checks_key_ids_and_rebuilds_counters_once() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let name = format!("lbbot_migration_test_{}", std::process::id());
         let admin = PgPoolOptions::new().max_connections(1).connect(&url).await?;
@@ -1862,38 +1918,38 @@ mod tests {
         let (base, _) = url.rsplit_once('/').expect("database url has a path");
         let db = connect(&format!("{base}/{name}"), Arc::new(crate::crypto::test_crypto())).await?;
 
-        let (discord, guild) = (555_000_000_000_000_001i64, 555_000_000_000_000_002i64);
-        let id: i32 = sqlx::query_scalar("INSERT INTO users (discord_hash, lb_name, lb_token) VALUES ($1, 'old', $2) RETURNING id")
-            .bind(discord).bind(db.1.encrypt_legacy("old-token")).fetch_one(&db.0).await?;
-        sqlx::query("INSERT INTO guild_members VALUES ($1, $2, 'Old')").bind(guild).bind(id).execute(&db.0).await?;
-        sqlx::query("INSERT INTO guilds VALUES ($1, '!')").bind(guild).execute(&db.0).await?;
+        let id = db.upsert_user(555, "startup", "token").await?;
         let mut mapped = listen(100, "Migration Artist", "Existing recording", None);
         mapped.track_metadata.recording_mbid = Some("5da64f24-f9a1-4800-aaee-000000000003".into());
         let entry = db.intern(&[mapped]).await?[0];
         db.store(id, vec![entry], true).await?;
         // Simulate extended history written before recording counters existed.
         sqlx::query("DELETE FROM user_recording_identities").execute(&db.0).await?;
-        sqlx::query("DELETE FROM app_state").execute(&db.0).await?;
-
-        db.migrate_hashed_ids().await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'recording_counts'").execute(&db.0).await?;
         db.backfill_recording_counts().await?;
-        db.migrate_hashed_ids().await?;
-        db.backfill_recording_counts().await?; // a second start must not duplicate counts or hash ids again
+        db.backfill_recording_counts().await?; // a second start must not count twice
         assert_eq!(db.plays(Kind::Track, entry.recording, id, false).await?, 1);
+        db.migrate_hashed_ids().await?;
+
         let other = Db(
             db.0.clone(),
             Arc::new(crate::crypto::Crypto::from_base64("HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo=")?),
             Arc::default(),
         );
         assert!(other.migrate_hashed_ids().await.is_err(), "a different TOKEN_KEY must be refused");
-        let user = db.user_by_discord(discord).await?.expect("user found by its raw discord id");
-        assert_eq!((user.id, user.discord_hash), (id, db.1.id(discord)));
-        assert_eq!(db.token(&user)?.as_deref(), Some("old-token"));
-        assert_eq!(db.prefix(guild).await?.as_deref(), Some("!"));
-        let members: i64 = sqlx::query_scalar("SELECT count(*) FROM guild_members WHERE guild_hash = $1").bind(db.1.id(guild)).fetch_one(&db.0).await?;
-        assert_eq!(members, 1);
-
         db.0.close().await;
+
+        // A database from before migration 0003 is refused before any migration runs, so 92c089e can still open it.
+        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}"))).execute(&admin).await?;
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await?;
+        let old = PgPoolOptions::new().max_connections(1).connect(&format!("{base}/{name}")).await?;
+        sqlx::raw_sql("CREATE TABLE users (id serial PRIMARY KEY, discord_id bigint); CREATE TABLE guilds (id bigint);
+                       CREATE TABLE guild_members (guild_id bigint); INSERT INTO users (discord_id) VALUES (555)").execute(&old).await?;
+        let refused = connect(&format!("{base}/{name}"), Arc::new(crate::crypto::test_crypto())).await.err().expect("refused").to_string();
+        assert!(refused.contains("92c089e"), "{refused}");
+        let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text").fetch_one(&old).await?;
+        assert_eq!(migrated, None, "no migration ran");
+        old.close().await;
         sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}"))).execute(&admin).await?;
         Ok(())
     }
@@ -1928,6 +1984,47 @@ mod tests {
 
         db.delete_user(u).await?;
         assert!(!db.is_registered(212));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_second_keeps_its_source() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let u = db.upsert_user(214, "trimmed-sources", "token").await?;
+        let mut batch = vec![listen(100, "Trim Artist", "Old", None), listen(200, "Trim Artist", "New", None)];
+        for (i, l) in batch.iter_mut().enumerate() {
+            l.recording_msid = Some(format!("trim-msid-{i}"));
+        }
+        db.store(u, db.intern(&batch).await?, true).await?;
+        let stored = |db: Db| async move {
+            let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = 0").bind(u).fetch_one(&db.0).await?;
+            anyhow::Ok(history::decode(&data)?.iter().map(|e| (e.ts, e.source != 0)).collect::<Vec<_>>())
+        };
+        assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+        // The newest second still deduplicates by source.
+        assert_eq!(db.append_listens(u, db.intern(&batch[1..]).await?).await?, 0);
+
+        // A history written before trimming is trimmed once at startup.
+        let full = db.intern(&batch).await?;
+        sqlx::query("UPDATE history SET data = $2 WHERE user_id = $1 AND seq = 0").bind(u).bind(history::encode(&full)).execute(&db.0).await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
+        db.trim_stored_sources().await?;
+        assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+
+        // An empty newest chunk doesn't stop the older ones from being trimmed.
+        sqlx::query("UPDATE history SET data = $2 WHERE user_id = $1 AND seq = 0").bind(u).bind(history::encode(&full)).execute(&db.0).await?;
+        sqlx::query("INSERT INTO history (user_id, seq, data) VALUES ($1, 1, $2)").bind(u).bind(history::encode(&[])).execute(&db.0).await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
+        db.trim_stored_sources().await?;
+        assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+        sqlx::query("DELETE FROM history WHERE user_id = $1 AND seq = 1").bind(u).execute(&db.0).await?;
+
+        // A chunk that doesn't decode is left alone instead of stopping the bot from starting.
+        sqlx::query("UPDATE history SET data = '\\x02ff' WHERE user_id = $1 AND seq = 0").bind(u).execute(&db.0).await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
+        db.trim_stored_sources().await?;
+        db.delete_user(u).await?;
         Ok(())
     }
 

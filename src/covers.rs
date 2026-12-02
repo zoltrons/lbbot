@@ -18,6 +18,7 @@ pub(crate) const COVER_BYTES: usize = 512 * 1024;
 pub(crate) const COVER_CONCURRENCY: usize = 24;
 pub(crate) const PHOTO_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
 pub(crate) const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(1);
+/// The retry's limit; it joins the download the first attempt left running.
 pub(crate) const COVER_TIMEOUT: Duration = Duration::from_secs(3);
 /// Compressed covers (~50 KB each at 500 px) plus the decoded tiles still held; tiles go first when it fills.
 pub(crate) const COVER_CACHE_BYTES: usize = 48 << 20;
@@ -149,9 +150,12 @@ impl CoverCache {
                     Err(error) => cache.publish_cover(&url, &cell, Err(error)),
                 }
             };
-            // Cover hosts often take 1.5-2 s; a caller that stops waiting must not cancel the download, so its retry
+            // Cover hosts often take 3-4 s; a caller that stops waiting must not cancel the download, so its retry
             // (or the next chart) joins it instead of starting over. reqwest's own timeout bounds the task.
-            if tokio::time::timeout(COVER_TIMEOUT, tokio::spawn(load)).await.is_err() {
+            // A child span, so the download shows under the command that started it (body included) without the
+            // command counting as busy while it finishes.
+            let span = tracing::info_span!("cover");
+            if tokio::time::timeout(COVER_TIMEOUT, tokio::spawn(tracing::Instrument::instrument(load, span))).await.is_err() {
                 return CoverResult::Unavailable;
             }
         }
@@ -194,7 +198,7 @@ impl CoverCache {
         let result = match result {
             Ok(source) => CoverResult::Image(source),
             Err(error) => {
-                tracing::debug!(?error, "chart cover failed");
+                tracing::debug!(error = %crate::bot::redacted(&error), "chart cover failed");
                 match error {
                     ImageFetchError::Unavailable(_) => CoverResult::Unavailable,
                     ImageFetchError::Missing(_) | ImageFetchError::Invalid(_) => CoverResult::Missing,
@@ -301,6 +305,9 @@ pub(crate) async fn cover_round<F: Future<Output = Option<String>>>(
                     Ok(CoverResult::Unavailable) => candidate.failed = true,
                     Err(_) => {
                         candidate.failed = true;
+                        // Fallbacks before the retry: a slow cover that ends up failing must not use up the deadline
+                        // its fallbacks need. shortcut: a slow cover that does arrive was fetched twice (prod, Dec
+                        // 2026: 169 requests for ~85 cold tiles); retry first only if the deadline can cover both.
                         if !retry {
                             candidate.urls.push_back((url, true));
                         }

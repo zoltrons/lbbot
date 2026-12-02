@@ -14,7 +14,7 @@ futures-util = "0.3.34"
 jiff = { version = "1", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 png = "0.18.1"
 rmcp = { version = "3.12.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "gzip", "http2"] }
 resvg = { version = "0.50", default-features = false, features = ["system-fonts", "text"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,9 +27,20 @@ twilight-gateway = "0.18.0"
 twilight-http = "0.18.0"
 twilight-model = "0.18.0"
 twilight-util = { version = "0.18.0", features = ["builder"] }
-zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = "0.14.5"
 zune-jpeg = "0.5.15"
+jpeg-encoder = "0.7.1"
+uuid = { version = "1.29.3", default-features = false, features = ["std"] }
+moka = { version = "0.12.16", features = ["sync"] }
 
 [dev-dependencies]
 twilight-validate = "0.18.0"
+
+# Measured Dec 2026 (clean, stripped, M1): 39.3 MB without LTO, 39.8 MB with thin LTO, 28.0 MB with fat LTO
+# and one codegen unit, for a build about 3 minutes longer. No panic = "abort": a panicking command must only
+# end its own task, not the bot.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

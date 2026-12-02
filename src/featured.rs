@@ -48,11 +48,11 @@ pub async fn run(featured: Arc<Featured>, http: Arc<Client>, ingest: Arc<Ingest>
     match async { anyhow::Ok(http.current_user().await?.model().await?) }.await {
         Ok(me) if me.avatar.is_none() => {
             if let Err(e) = rotate(&mut *featured.0.lock().await, &http, &ingest).await {
-                tracing::warn!(error = ?e, "first featured avatar failed");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "first featured avatar failed");
             }
         }
         Ok(_) => {}
-        Err(e) => tracing::warn!(error = ?e, "couldn't read the bot's avatar"),
+        Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't read the bot's avatar"),
     }
     loop {
         // On the hour, not at startup: frequent restarts would hit Discord's avatar change limit.
@@ -60,7 +60,7 @@ pub async fn run(featured: Arc<Featured>, http: Arc<Client>, ingest: Arc<Ingest>
         tokio::time::sleep(Duration::from_secs(3600 - now % 3600)).await;
         let mut state = featured.0.lock().await;
         if let Err(e) = rotate(&mut state, &http, &ingest).await {
-            tracing::warn!(error = ?e, "featured avatar failed");
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "featured avatar failed");
         }
     }
 }
@@ -80,7 +80,7 @@ impl Featured {
             Ok(Some(label)) => return Ok(format!("Blocked release group {rg}. New avatar: {label}.")),
             Ok(None) => "no new album was found".to_owned(),
             Err(e) => {
-                tracing::warn!(error = ?e, "featured avatar after block failed");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "featured avatar after block failed");
                 format!("setting a new avatar failed ({e})")
             }
         };
@@ -104,7 +104,7 @@ where
     for album in albums.iter().filter(fresh) {
         match fetch(&album.cover).await {
             Ok(data) => return Some((album, data)),
-            Err(error) => tracing::warn!(%user, release_group = %album.release_group, ?error, "featured cover download failed"),
+            Err(error) => tracing::warn!(%user, release_group = %album.release_group, error = %crate::bot::redacted(error.as_ref()), "featured cover download failed"),
         }
     }
     None
@@ -123,7 +123,7 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
         let albums = match ingest.lb.featured_albums(&user, range).await {
             Ok(albums) => albums,
             Err(error) => {
-                tracing::warn!(%user, ?error, "featured album lookup failed");
+                tracing::warn!(%user, error = %crate::bot::redacted(error.as_ref()), "featured album lookup failed");
                 continue;
             }
         };
@@ -140,7 +140,7 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
         match me.avatar.as_ref().map(ToString::to_string) {
             Some(hash) => {
                 if let Err(error) = ingest.db.set_featured_avatar(Some((&album.release_group, &hash))).await {
-                    tracing::warn!(?error, "couldn't save featured release group");
+                    tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "couldn't save featured release group");
                 }
             }
             None => tracing::warn!("Discord returned no avatar after updating it"),

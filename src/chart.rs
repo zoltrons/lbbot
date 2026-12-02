@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -556,7 +556,7 @@ impl Bot {
         // MusicBrainz), and the release group the player named, which decides whose covers belong to the album.
         let stored = if c.kind != Kind::Artist {
             let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).collect();
-            self.db().album_covers(&albums).await.inspect_err(|e| tracing::warn!(error = ?e, "album covers read failed")).unwrap_or_default()
+            self.db().album_covers(&albums).await.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album covers read failed")).unwrap_or_default()
         } else {
             HashMap::new()
         };
@@ -670,7 +670,7 @@ impl Bot {
         let Ok(_render_slot) = self.chart_slots.try_acquire() else {
             return Ok(with_edit(reply("The bot is drawing other charts. Try again in a bit.")));
         };
-        let png = tokio::task::spawn_blocking(move || render(&drawn, tiles)).await??;
+        let jpeg = tokio::task::spawn_blocking(move || crate::draw::encode_jpeg(&render(&drawn, tiles)?)).await??;
         tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = shown, missing, "chart completed");
 
         let mut settings = Vec::new();
@@ -706,13 +706,13 @@ impl Bot {
         let mut embed = EmbedBuilder::new()
             .color(COLOR)
             .title(title.chars().take(256).collect::<String>())
-            .image(ImageSource::attachment("chart.png")?)
+            .image(ImageSource::attachment("chart.jpg")?)
             .footer(EmbedFooterBuilder::new(footer));
         if !settings.is_empty() {
             embed = embed.description(settings.join("\n"));
         }
         let mut out = with_edit(with_note(embed.build(), note));
-        out.files = vec![Attachment::from_bytes("chart.png".into(), png, 0)];
+        out.files = vec![Attachment::from_bytes("chart.jpg".into(), jpeg, 0)];
         Ok(out)
     }
 }
@@ -725,10 +725,9 @@ fn chart_artist_mapping(mut mapping: Value, artist_mbid: Option<&str>) -> Value 
     mapping
 }
 
-type Answers<K> = Mutex<HashMap<K, (Instant, Value)>>;
+type Answers<K> = crate::art::TtlCache<K, Value>;
 
 /// LB's answers per item, so a chart whose ranking moved only asks about the new entries.
-#[derive(Default)]
 pub(crate) struct ChartCache {
     covers: CoverCache,
     /// (artist, track, album) → the lookup's mapping.
@@ -737,6 +736,21 @@ pub(crate) struct ChartCache {
     releases: Answers<String>,
     /// Release group id → its record.
     groups: Answers<String>,
+}
+
+/// Per answer cache, as JSON text (the parsed form takes a few times more). LB's answers run from a few hundred
+/// bytes to a few KB, so each holds thousands: far more than a 10x10 chart asks about.
+const ANSWER_BYTES: u64 = 4 << 20;
+
+impl Default for ChartCache {
+    fn default() -> Self {
+        Self {
+            covers: CoverCache::default(),
+            lookups: Answers::json(ANSWER_BYTES),
+            releases: Answers::json(ANSWER_BYTES),
+            groups: Answers::json(ANSWER_BYTES),
+        }
+    }
 }
 
 impl ChartCache {
@@ -762,15 +776,14 @@ fn accent_rgb(rgb: [f32; 3]) -> Option<u32> {
 
 /// The answers `cache` holds for `keys`, plus one `fetch` for the rest. Only found answers are kept, so an item
 /// without a match yet, or a failed request, is asked again by the next chart.
-async fn answers<K: Eq + std::hash::Hash + Clone, F: Future<Output = (HashMap<K, Value>, bool)>>(
+async fn answers<K: Eq + std::hash::Hash + Clone + Send + Sync + 'static, F: Future<Output = (HashMap<K, Value>, bool)>>(
     cache: &Answers<K>, keys: impl IntoIterator<Item = K>, fetch: impl FnOnce(Vec<K>) -> F,
 ) -> (HashMap<K, Value>, bool) {
     let mut out = HashMap::new();
     let mut missing = Vec::new();
     {
-        let cache = cache.lock().unwrap();
         for key in keys {
-            match crate::art::cache_get(&cache, &key) {
+            match cache.get(&key) {
                 Some(value) => { out.insert(key, value); }
                 None if !missing.contains(&key) => missing.push(key),
                 None => {}
@@ -781,11 +794,9 @@ async fn answers<K: Eq + std::hash::Hash + Clone, F: Future<Output = (HashMap<K,
         return (out, false);
     }
     let (got, failed) = fetch(missing).await;
-    let mut cache = cache.lock().unwrap();
-    let now = Instant::now();
     for (key, value) in got {
         if !value.is_null() {
-            crate::art::cache_put(&mut cache, key.clone(), value.clone(), now);
+            cache.insert(key.clone(), value.clone());
             out.insert(key, value);
         }
     }
@@ -839,7 +850,7 @@ impl Bot {
             let save_deadline = deadline.min(tokio::time::Instant::now() + METADATA_REQUEST_LIMIT);
             tokio::spawn(async move {
                 if let Ok(Err(error)) = tokio::time::timeout_at(save_deadline, crate::meta::save_found(&db, &tracks, &mappings)).await {
-                    tracing::warn!(?error, "storing a chart's lookups failed");
+                    tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "storing a chart's lookups failed");
                 }
             });
         }
@@ -909,7 +920,7 @@ async fn chart_request<T: Default>(deadline: tokio::time::Instant, request: impl
     match tokio::time::timeout_at(deadline.min(now + METADATA_REQUEST_LIMIT), request).await {
         Ok(Ok(data)) => (data, false),
         Ok(Err(error)) => {
-            tracing::debug!(?error, "chart metadata request failed");
+            tracing::debug!(error = %crate::bot::redacted(error.as_ref()), "chart metadata request failed");
             (T::default(), true)
         }
         Err(_) => (T::default(), true),
@@ -1003,7 +1014,7 @@ fn keep(c: &Chart, group: Option<&Value>, incomplete: bool) -> bool {
     c.year.is_none_or(|y| year == Some(y)) && c.decade.is_none_or(|d| year.is_some_and(|y| y / 10 * 10 == d)) && !excluded
 }
 
-fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
+fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Pixmap> {
     if c.rainbow {
         rainbow(&mut tiles);
     }
@@ -1030,7 +1041,7 @@ fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
         canvas.draw_pixmap(0, 0, cover.pixels.as_ref(), &COVER_PAINT, transform, None);
     }
     paint_labels(c, &tiles, &mut canvas, px)?;
-    crate::draw::encode_opaque_png(canvas)
+    Ok(canvas)
 }
 
 fn paint_labels(c: &Chart, tiles: &[Tile], canvas: &mut Pixmap, px: u32) -> Result<()> {
@@ -1155,6 +1166,7 @@ fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tokio::sync::OnceCell;
 
     use crate::lb::thumb;
@@ -1429,7 +1441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artist_photo_lookup_can_take_longer_than_a_cover_download() {
+    async fn artist_photo_lookup_gets_its_own_limit() {
         let url = "http://127.0.0.1:1/cover";
         let lb = crate::lb::Lb::with_base(url, String::new());
         let cache = CoverCache::default();
@@ -1443,7 +1455,7 @@ mod tests {
             ..Default::default()
         }));
         let photo = async move {
-            tokio::time::sleep(COVER_ATTEMPT_LIMIT + Duration::from_millis(150)).await;
+            tokio::time::sleep(PHOTO_LOOKUP_LIMIT - Duration::from_millis(300)).await;
             Some(url.into())
         };
         let candidates = vec![(Tile { lines: Vec::new(), plays: 1, image: None }, photo, [None::<String>; 0])];
@@ -1512,6 +1524,36 @@ mod tests {
         assert!(tiles[0].image.is_some());
         assert!(!failed);
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cover_downloads_show_under_the_command_that_started_them() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/cover", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await? > 0);
+            let png = crate::draw::encode_opaque_png(Pixmap::new(250, 250).unwrap())?;
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+            socket.write_all(header.as_bytes()).await?;
+            socket.write_all(&png).await?;
+            anyhow::Ok(())
+        });
+        // Global, not per thread: a scoped subscriber missed spans when other tests ran alongside.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(crate::telemetry::layer()));
+        let lb = crate::lb::Lb::with_base(&url, String::new());
+        let command = tracing::info_span!("command", cmd = "cover_span_test");
+        let cover = tracing::Instrument::instrument(CoverCache::default().get(&lb, url, 250), command.clone()).await;
+        assert!(matches!(cover, CoverResult::Image(_)));
+        server.await??;
+        let trace = crate::telemetry::trace_id(&command).expect("command span recorded");
+        drop(command);
+        assert!(crate::telemetry::recorder().spans(|s| s.trace == trace).iter().any(|s| s.name == "http"));
         Ok(())
     }
 
@@ -1954,14 +1996,13 @@ mod tests {
         let order: Vec<&str> = sorted.iter().map(|t| t.lines[1].as_str()).collect();
         assert_eq!(order, ["Red", "Blue", "Grey", "No cover"]);
         c.titles = true;
-        let png = render(&c, tiles).unwrap();
-        let pixmap = crate::draw::decode_png(&png, 4096).unwrap();
+        let pixmap = render(&c, tiles).unwrap();
         assert_eq!(pixmap.pixel(75, 75).unwrap().red(), 230);
         assert_eq!(pixmap.pixel(375, 75).unwrap().blue(), 230);
         assert_eq!(pixmap.pixel(75, 375).unwrap().red(), 128);
-        // For a look: CHART_OUT=/path/to.png cargo test chart
+        // For a look: CHART_OUT=/path/to.jpg cargo test chart
         if let Ok(path) = std::env::var("CHART_OUT") {
-            std::fs::write(path, &png).unwrap();
+            std::fs::write(path, crate::draw::encode_jpeg(&pixmap).unwrap()).unwrap();
         }
     }
 
@@ -1993,9 +2034,8 @@ mod tests {
             plays: i as u32,
             image: Some(covers[(i / 10) % 2].clone()),
         }).collect();
-        let png = render(&chart, tiles)?;
-        assert!(png.len() < 9 << 20);
-        let pixels = crate::draw::decode_png(&png, 4096)?;
+        let pixels = render(&chart, tiles)?;
+        assert!(crate::draw::encode_jpeg(&pixels)?.len() < 9 << 20);
         for row in 0..10 {
             let y = row * px;
             assert_eq!(pixels.pixel(px / 2, y + px / 2).unwrap().red(), [35, 95][row as usize % 2]);
@@ -2049,11 +2089,11 @@ mod tests {
             let tiles = albums.iter().cycle().zip(images).map(|(a, image)| Tile { lines: a.label.split(" - ").map(str::to_owned).collect(), plays: 42, image }).collect();
             let (c, _) = parse(Kind::Album, &format!("{name} pc rainbow"));
             let started = std::time::Instant::now();
-            let png = render(&c, tiles).unwrap();
-            println!("{name}: {decoded}/{} covers fetched in {fetched:?}, drawn in {:?}, {} KB", side * side, started.elapsed(), png.len() / 1024);
-            assert!(png.len() < 9 << 20, "{name} is {} bytes; Discord takes 10 MB", png.len());
+            let jpeg = crate::draw::encode_jpeg(&render(&c, tiles).unwrap()).unwrap();
+            println!("{name}: {decoded}/{} covers fetched in {fetched:?}, drawn in {:?}, {} KB", side * side, started.elapsed(), jpeg.len() / 1024);
+            assert!(jpeg.len() < 9 << 20, "{name} is {} bytes; Discord takes 10 MB", jpeg.len());
             if let Ok(dir) = std::env::var("CHART_OUT") {
-                std::fs::write(format!("{dir}/live-{name}.png"), &png).unwrap();
+                std::fs::write(format!("{dir}/live-{name}.jpg"), &jpeg).unwrap();
             }
         }
     }

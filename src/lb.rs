@@ -313,7 +313,8 @@ async fn timed(req: RequestBuilder) -> reqwest::Result<Response> {
     };
     let span = tracing::info_span!("http", route, status = tracing::field::Empty);
     async {
-        let resp = client.execute(req).await;
+        // Without the URL: it can hold what a user typed (a search term) and ends up in the logs with the error.
+        let resp = client.execute(req).await.map_err(reqwest::Error::without_url);
         // Warned inside the span so telemetry counts the failure against this request. The error's text
         // holds the URL, so only its kind is logged; 404 and 410 are expected answers for covers.
         match &resp {
@@ -496,7 +497,7 @@ impl Lb {
             if let Err(error) = resp.error_for_status_ref() {
                 let detail = read_body(resp, 64 << 10).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                 let detail = detail.as_ref().and_then(|body| body["error"].as_str()).unwrap_or("unknown error");
-                return Err(error).context(format!("listenbrainz {status}: {detail}"));
+                return Err(error.without_url()).context(format!("listenbrainz {status}: {detail}"));
             }
             let bytes = read_body(resp, 16 << 20).await?;
             match serde_json::from_slice::<Value>(&bytes) {
@@ -658,11 +659,8 @@ impl Lb {
         self.wait_for_musicbrainz_slot().await?;
         let resp = timed(self.http.get(url)).await?;
         let status = resp.status();
-        if !status.is_success() {
-            let body = read_body(resp, 64 << 10).await.unwrap_or_default();
-            let text = String::from_utf8_lossy(&body);
-            bail!("musicbrainz {status}: {}", text.chars().take(200).collect::<String>());
-        }
+        // Only the status: MusicBrainz's error text can repeat the query, which holds what the user typed.
+        anyhow::ensure!(status.is_success(), "musicbrainz {status}");
         let bytes = read_body(resp, 2 << 20).await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -882,7 +880,7 @@ impl Lb {
                 if !status.is_success() {
                     failure = Some(RequestFailure::Http(status));
                 }
-                let bytes = read_body(response.error_for_status()?, 1 << 20).await?;
+                let bytes = read_body(response.error_for_status().map_err(reqwest::Error::without_url)?, 1 << 20).await?;
                 Ok::<Export, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }.await;
             match result {
@@ -919,7 +917,7 @@ impl Lb {
     pub async fn download_export(&self, token: &str, id: i64, file: &mut tokio::fs::File) -> Result<()> {
         let id = id.to_string();
         let req = self.req(Method::GET, &["1", "export", &id, "download"], Some(token)).timeout(Duration::from_secs(1800));
-        let mut resp = self.send_with_attempts(req, Prio::Background, &mut None, 1).await?.error_for_status()?;
+        let mut resp = self.send_with_attempts(req, Prio::Background, &mut None, 1).await?.error_for_status().map_err(reqwest::Error::without_url)?;
         let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("")
             .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !resp.status().is_success() || !kind.starts_with("application/zip") {
@@ -1036,18 +1034,18 @@ pub fn tags(v: &Value) -> Option<String> {
 async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), ImageFetchError> {
     let parsed = Url::parse(url).map_err(|e| ImageFetchError::Invalid(e.into()))?;
     if !cfg!(test) && !is_public_url(&parsed) {
-        return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url {url}")));
+        return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url")));
     }
-    let mut resp = timed(http.get(parsed)).await?.error_for_status()?;
+    let mut resp = timed(http.get(parsed)).await?.error_for_status().map_err(reqwest::Error::without_url)?;
     let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default()
         .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     if kind == "text/html" {
-        return Err(ImageFetchError::Unavailable(anyhow::anyhow!("cover {url} returned HTML")));
+        return Err(ImageFetchError::Unavailable(anyhow::anyhow!("cover returned HTML")));
     }
     if !matches!(kind.as_str(), "image/jpeg" | "image/png") {
-        return Err(ImageFetchError::Invalid(anyhow::anyhow!("cover {url} has content-type {kind:?}")));
+        return Err(ImageFetchError::Invalid(anyhow::anyhow!("cover has content-type {kind:?}")));
     }
-    let too_large = || ImageFetchError::Invalid(anyhow::anyhow!("cover {url} exceeds {max_bytes} bytes"));
+    let too_large = || ImageFetchError::Invalid(anyhow::anyhow!("cover exceeds {max_bytes} bytes"));
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return Err(too_large());
     }
@@ -1209,6 +1207,41 @@ pub(crate) mod tests {
     }
 
     /// Hits the real MusicBrainz/Apple: `cargo test -- --ignored live_art --nocapture`
+    #[tokio::test]
+    async fn request_errors_leave_out_the_url() {
+        // Nothing listens on port 1: the connection fails, and the error is what callers log.
+        let error = super::timed(reqwest::Client::new().get("http://127.0.0.1:1/ws?term=SENTINEL-QUERY")).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
+
+        // Nor does a status error, made after the response came back.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cover.jpg?term=SENTINEL-QUERY", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let error = super::image_bytes(reqwest::Client::new(), &url, 1 << 20).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
+        server.await.unwrap();
+
+        // Nor does a cover that answers with a page instead of an image.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cover.jpg?term=SENTINEL-QUERY", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").await.unwrap();
+        });
+        let error = super::image_bytes(reqwest::Client::new(), &url, 1 << 20).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_art() {
@@ -1594,6 +1627,11 @@ pub(crate) mod tests {
             "additional_info": {"duration_ms": -5}}));
         assert_eq!((m.recording_mbid, m.length_ms), (None, None));
         assert_eq!(crate::names::uuid(&serde_json::json!("e97f805a-ab48-4c52-855e-07049142113")), None, "too short");
+        let canonical = Some("e97f805a-ab48-4c52-855e-07049142113f".to_owned());
+        assert_eq!(crate::names::uuid(&serde_json::json!("E97F805A-AB48-4C52-855E-07049142113F")), canonical, "lowercased");
+        assert_eq!(crate::names::uuid(&serde_json::json!("e97f805aab484c52855e07049142113f")), canonical, "hyphens added");
+        assert_eq!(crate::names::uuid(&serde_json::json!("e97f805a-ab48-4c52-855e-07049142113g")), None, "not hex");
+        assert_eq!(crate::names::uuid(&serde_json::json!(42)), None, "not a string");
 
         assert_eq!(super::date_number("1994-08-22"), Some(19_940_822));
         assert_eq!(super::date_number("1994-08"), Some(19_940_800));
