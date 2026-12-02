@@ -258,7 +258,7 @@ impl Bot {
             self.member_state(guild).lock_owned().await.refresh = None;
         }
         if cleanup && let Err(error) = self.forget_guild(guild).await {
-            tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't discard previous server installation");
+            tracing::warn!(guild = %self.db().1.log_id(guild), error = %crate::bot::redacted(error.as_ref()), "couldn't discard previous server installation");
             self.roster_gate.lock().unwrap().retry(guild, repair, true);
             return;
         }
@@ -272,7 +272,7 @@ impl Bot {
             Repair::Refresh | Repair::Overflow => self.refresh_guild(id, sender).await,
         };
         if let Err(error) = result {
-            tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't repair server roster");
+            tracing::warn!(guild = %self.db().1.log_id(guild), error = %crate::bot::redacted(error.as_ref()), "couldn't repair server roster");
             self.roster_gate.lock().unwrap().retry(guild, Repair::Refresh, false);
         }
     }
@@ -294,7 +294,7 @@ impl Bot {
                 }
             }
             if let Err(error) = self.forget_guild(guild).await {
-                tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't discard stale server after READY");
+                tracing::warn!(guild = %self.db().1.log_id(guild), error = %crate::bot::redacted(error.as_ref()), "couldn't discard stale server after READY");
             }
         }
     }

@@ -142,7 +142,7 @@ impl Ingest {
     pub(crate) async fn index_now(&self, user_id: i32, _guard: BusyGuard) -> Result<Option<i32>> {
         let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET).await;
         if let Err(e) = &result {
-            tracing::error!(user_id, error = ?e, "index failed");
+            tracing::error!(user_id, error = %crate::bot::redacted(e.as_ref()), "index failed");
         }
         result
     }
@@ -331,7 +331,7 @@ impl Ingest {
                 Ok(Refresh::TimedOut { .. }) => Ok(None),
             };
             if let Err(error) = &result {
-                tracing::warn!(user_id = user.id, ?error, "command refresh failed");
+                tracing::warn!(user_id = user.id, error = %crate::bot::redacted(error.as_ref()), "command refresh failed");
             }
             result
         });
@@ -600,7 +600,7 @@ pub async fn rebuild_loop(ingest: Arc<Ingest>) {
     loop {
         let users = match ingest.db.outdated_users().await {
             Ok(users) => users.into_iter().filter(|id| !failed.contains(id)).collect::<Vec<_>>(),
-            Err(error) => return tracing::warn!(?error, "rebuild: listing users failed"),
+            Err(error) => return tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "rebuild: listing users failed"),
         };
         if users.is_empty() {
             return;
@@ -610,7 +610,7 @@ pub async fn rebuild_loop(ingest: Arc<Ingest>) {
                 Ok(Some(counted)) => tracing::info!(user_id, counted, "rebuilt history with the current counting rules"),
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(user_id, ?error, "history rebuild failed");
+                    tracing::warn!(user_id, error = %crate::bot::redacted(error.as_ref()), "history rebuild failed");
                     failed.insert(user_id);
                 }
             }
@@ -625,12 +625,12 @@ pub async fn rebuild_loop(ingest: Arc<Ingest>) {
 pub async fn credits_loop(ingest: Arc<Ingest>) {
     let users = match ingest.db.unscanned_credit_users().await {
         Ok(users) => users,
-        Err(error) => return tracing::warn!(?error, "credits: listing users failed"),
+        Err(error) => return tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "credits: listing users failed"),
     };
     for user_id in users {
         match ingest.scan_credits(user_id).await {
             Ok(read) => tracing::info!(user_id, read, "read credited artists"),
-            Err(error) => tracing::warn!(user_id, ?error, "reading credited artists failed"),
+            Err(error) => tracing::warn!(user_id, error = %crate::bot::redacted(error.as_ref()), "reading credited artists failed"),
         }
     }
 }
@@ -696,7 +696,7 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
         let users = match ingest.db.active_users().await {
             Ok(users) => users,
             Err(e) => {
-                tracing::warn!(error = ?e, "refresh: listing users failed");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "refresh: listing users failed");
                 continue;
             }
         };
@@ -758,11 +758,11 @@ async fn finish_refreshes(updates: impl futures_util::Stream<Item = (i32, Result
             }
             Ok(Refresh::Failed { added: n, error }) => {
                 added += n;
-                tracing::warn!(user_id, added = n, ?error, "refresh failed");
+                tracing::warn!(user_id, added = n, error = %crate::bot::redacted(error.as_ref()), "refresh failed");
                 true
             }
             Err(e) => {
-                tracing::warn!(user_id, error = ?e, "refresh failed");
+                tracing::warn!(user_id, error = %crate::bot::redacted(e.as_ref()), "refresh failed");
                 true
             }
         };

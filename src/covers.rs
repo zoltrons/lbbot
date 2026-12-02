@@ -198,7 +198,7 @@ impl CoverCache {
         let result = match result {
             Ok(source) => CoverResult::Image(source),
             Err(error) => {
-                tracing::debug!(?error, "chart cover failed");
+                tracing::debug!(error = %crate::bot::redacted(&error), "chart cover failed");
                 match error {
                     ImageFetchError::Unavailable(_) => CoverResult::Unavailable,
                     ImageFetchError::Missing(_) | ImageFetchError::Invalid(_) => CoverResult::Missing,

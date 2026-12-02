@@ -170,7 +170,7 @@ impl Db {
                 let mut entries = match history::decode(&data) {
                     Ok(entries) => entries,
                     Err(error) => {
-                        tracing::warn!(user, seq, ?error, "history chunk not trimmed: it doesn't decode");
+                        tracing::warn!(user, seq, error = %crate::bot::redacted(error.as_ref()), "history chunk not trimmed: it doesn't decode");
                         continue;
                     }
                 };
@@ -398,10 +398,10 @@ impl Db {
         // The ids are extras that a lookup fills in later; a failure here (a deadlock with another user's index
         // writing the same rows) must not fail the download.
         if let Err(e) = self.save_mapping(listens, &artists, &tracks).await {
-            tracing::warn!(error = ?e, "storing mapping ids failed");
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "storing mapping ids failed");
         }
         if let Err(e) = self.save_album_hints(listens, &artists, &albums).await {
-            tracing::warn!(error = ?e, "storing album hints failed");
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "storing album hints failed");
         }
 
         let mut artist_mbids: Vec<(i32, &str)> = Vec::new();

@@ -556,7 +556,7 @@ impl Bot {
         // MusicBrainz), and the release group the player named, which decides whose covers belong to the album.
         let stored = if c.kind != Kind::Artist {
             let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).collect();
-            self.db().album_covers(&albums).await.inspect_err(|e| tracing::warn!(error = ?e, "album covers read failed")).unwrap_or_default()
+            self.db().album_covers(&albums).await.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album covers read failed")).unwrap_or_default()
         } else {
             HashMap::new()
         };
@@ -850,7 +850,7 @@ impl Bot {
             let save_deadline = deadline.min(tokio::time::Instant::now() + METADATA_REQUEST_LIMIT);
             tokio::spawn(async move {
                 if let Ok(Err(error)) = tokio::time::timeout_at(save_deadline, crate::meta::save_found(&db, &tracks, &mappings)).await {
-                    tracing::warn!(?error, "storing a chart's lookups failed");
+                    tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "storing a chart's lookups failed");
                 }
             });
         }
@@ -920,7 +920,7 @@ async fn chart_request<T: Default>(deadline: tokio::time::Instant, request: impl
     match tokio::time::timeout_at(deadline.min(now + METADATA_REQUEST_LIMIT), request).await {
         Ok(Ok(data)) => (data, false),
         Ok(Err(error)) => {
-            tracing::debug!(?error, "chart metadata request failed");
+            tracing::debug!(error = %crate::bot::redacted(error.as_ref()), "chart metadata request failed");
             (T::default(), true)
         }
         Err(_) => (T::default(), true),

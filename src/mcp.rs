@@ -208,17 +208,12 @@ impl Dev {
     #[tool(description = "Individual spans, slowest or most recent first. Use a result's `trace` with the `trace` tool to see what happened inside it.")]
     async fn spans(&self, Parameters(a): Parameters<SpanArgs>) -> Result<String, String> {
         let from = since(a.minutes);
-        let mut spans = recorder().spans(|s| {
+        let keep = |s: &SpanRecord| {
             keep(s, from, a.name.as_ref(), a.label.as_ref())
                 && s.ms >= a.min_ms.unwrap_or(0.0)
                 && (!a.errors_only.unwrap_or(false) || s.error)
-        });
-        match a.sort.as_deref() {
-            Some("recent") => spans.reverse(),
-            _ => spans.sort_by(|x, y| y.ms.total_cmp(&x.ms)),
-        }
-        spans.truncate(a.limit.unwrap_or(20));
-        json_text(spans)
+        };
+        json_text(recorder().top_spans(keep, a.sort.as_deref() != Some("recent"), a.limit.unwrap_or(20)))
     }
 
     #[tool(description = "One trace as a tree: every span with its start offset from the root in ms, and the log lines written inside it. Shows where a slow or failed command spent its time.")]

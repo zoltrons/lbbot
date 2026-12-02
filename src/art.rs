@@ -92,7 +92,7 @@ impl Bot {
                 art
             }
             Err(e) => {
-                tracing::warn!(error = ?e, "art lookup failed");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "art lookup failed");
                 Art::default()
             }
         }
@@ -148,16 +148,16 @@ impl Bot {
                 };
                 // Without a photo, or when Apple/Tidal fail, fall back to the album cover. This error doesn't block caching:
                 // retrying on every command while blocked makes the block last longer; the photo arrives the next day.
-                let photo = photo.inspect_err(|e| tracing::warn!(error = ?e, "artist photo failed")).ok().flatten();
+                let photo = photo.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist photo failed")).ok().flatten();
                 // If MusicBrainz is down, carry on with what we have (known id, iTunes photo); an incomplete result isn't cached.
                 let mut complete = searched.is_ok();
-                let a = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz artist failed")).ok().flatten();
+                let a = searched.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz artist failed")).ok().flatten();
                 let a = a.filter(|a| known.is_none_or(|k| a["id"].as_str() == Some(k)));
                 let mbid = known.or(a.as_ref().and_then(|a| a["id"].as_str()));
                 let cover = match (photo, mbid) {
                     (Some(photo), _) => Some(photo),
                     (None, Some(mbid)) => lb.artist_cover(mbid).await.unwrap_or_else(|e| {
-                        tracing::warn!(error = ?e, "artist cover failed");
+                        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist cover failed");
                         complete = false;
                         None
                     }),
@@ -179,7 +179,7 @@ impl Bot {
                 // If MusicBrainz is down, carry on with the playing track's cover; an incomplete result isn't cached,
                 // nor one made while the digital release is being looked up.
                 let complete = searched.is_ok() && cover.is_some() && !pending;
-                let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz album failed")).ok().flatten() else {
+                let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz album failed")).ok().flatten() else {
                     let url = mapping["release_group_mbid"].as_str().map(|m| crate::lb::page_url("album", m));
                     return Ok((Art { cover: digital.or(cover), tags: None, url }, complete));
                 };
@@ -207,7 +207,7 @@ impl Bot {
                     // For a merged (old) id the service returns nothing while the page redirects: use the mapping's cover then.
                     Ok(release) => (Art { cover: crate::lb::cover_url(&release).or_else(|| crate::lb::cover_url(&mapping)), tags: None, url }, true),
                     Err(e) => {
-                        tracing::warn!(error = ?e, "recording release failed");
+                        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "recording release failed");
                         (Art { cover: crate::lb::cover_url(&mapping), tags: None, url }, false)
                     }
                 }

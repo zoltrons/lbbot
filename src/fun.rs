@@ -132,7 +132,7 @@ impl Bot {
         let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.recording_key())).into_iter().take(300).collect();
         // Only the release section needs ListenBrainz; when it's down the years above still show.
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::RecordingDetails).await.unwrap_or_else(|e| {
-            tracing::warn!(error = ?e, "release dates for on this day failed");
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "release dates for on this day failed");
             HashMap::new()
         });
         let md = (month * 100 + day) as i32;
@@ -249,7 +249,7 @@ impl Bot {
                 Ok(resolved) => facts.extend(resolved),
                 Err(error) => {
                     lookup_failed = true;
-                    tracing::warn!(?error, "some hidden gems lookups failed");
+                    tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "some hidden gems lookups failed");
                     // Earlier batches may have completed before the error.
                     facts.extend(self.db().track_facts(&unresolved).await?);
                 }

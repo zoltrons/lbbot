@@ -452,6 +452,16 @@ impl Recorder {
         self.state.lock().unwrap().spans.iter().filter(|s| keep(s)).cloned().collect()
     }
 
+    /// The first `limit` matching spans, slowest or newest first. Only those are copied: the buffer can hold 200,000.
+    pub fn top_spans(&self, keep: impl Fn(&SpanRecord) -> bool, slowest: bool, limit: usize) -> Vec<SpanRecord> {
+        let state = self.state.lock().unwrap();
+        let mut found: Vec<&SpanRecord> = state.spans.iter().rev().filter(|s| keep(s)).collect();
+        if slowest {
+            found.sort_by(|x, y| y.ms.total_cmp(&x.ms));
+        }
+        found.into_iter().take(limit).cloned().collect()
+    }
+
     /// Percentiles per (span name, label), the most total time first.
     pub fn timings(&self, keep: impl Fn(&SpanRecord) -> bool) -> Vec<Timing> {
         let mut groups: HashMap<(String, String), (Vec<f64>, usize)> = HashMap::new();
@@ -535,6 +545,19 @@ mod tests {
         // A first start has nothing to load.
         fresh().load(&path)?;
         Ok(())
+    }
+
+    #[test]
+    fn top_spans_copies_only_the_requested_ones_in_order() {
+        let recorder = Recorder { state: Mutex::default(), started: Instant::now(), next_id: 1.into() };
+        for (id, ms) in [(1, 1.0), (2, 5.0), (3, 3.0)] {
+            recorder.state.lock().unwrap().spans.push_back(SpanRecord {
+                id, parent: None, trace: id, name: "command".into(), label: "np".into(), fields: String::new(), at: Timestamp::now(), ms, error: false,
+            });
+        }
+        let ids = |spans: Vec<SpanRecord>| spans.iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(recorder.top_spans(|_| true, true, 2)), [2, 3], "slowest first");
+        assert_eq!(ids(recorder.top_spans(|_| true, false, 2)), [3, 2], "newest first");
     }
 
     #[test]

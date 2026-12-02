@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
         .with(telemetry::layer().with_filter(EnvFilter::new(telemetry::FILTER)))
         .init();
     if let Some(Err(e)) = loaded {
-        tracing::warn!(error = ?e, "couldn't load saved telemetry");
+        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't load saved telemetry");
     }
     tokio::spawn(telemetry_loop(telemetry_file.clone()));
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -64,7 +64,7 @@ async fn main() -> Result<()> {
     match lb.validate_token(&var("LB_TOKEN")?).await {
         Ok(Some(_)) => {}
         Ok(None) => anyhow::bail!("LB_TOKEN is not a valid ListenBrainz token"),
-        Err(e) => tracing::warn!(error = ?e, "couldn't check LB_TOKEN, ListenBrainz may be down"),
+        Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't check LB_TOKEN, ListenBrainz may be down"),
     }
     let ingest = ingest::Ingest::new(db.clone(), lb);
     // Resume any pending history imports using their saved export IDs.
@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
     http.interaction(app_id).set_global_commands(&bot::slash_commands(user_install)).await?;
     // Kept in the code so every deployment shows the same profile text; edits in the Developer Portal are overwritten.
     if let Err(e) = http.update_current_user_application().description(DESCRIPTION).await {
-        tracing::warn!(error = ?e, "couldn't set the app description");
+        tracing::warn!(error = %crate::bot::redacted(&e), "couldn't set the app description");
     }
 
     let featured = Arc::new(featured::Featured::default());
@@ -123,7 +123,7 @@ async fn main() -> Result<()> {
         let bot = bot.clone();
         tokio::spawn(async move {
             if let Err(e) = mcp::serve(listener, bot, token, hosts).await {
-                tracing::error!(error = ?e, "MCP server failed");
+                tracing::error!(error = %crate::bot::redacted(e.as_ref()), "MCP server failed");
             }
         });
     }
@@ -162,20 +162,23 @@ async fn main() -> Result<()> {
     if let Some(path) = telemetry_file
         && let Err(e) = telemetry::save(&path)
     {
-        tracing::warn!(error = ?e, "couldn't save telemetry");
+        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't save telemetry");
     }
     result
 }
 
-/// Log lines for stdout. twilight's REST spans (`request`, `response`) carry the raw path, which for interaction
-/// replies holds a live token; they are left out, so events inside them (e.g. a rate limit) print without it.
+/// Log lines for stdout. twilight's REST spans (`request`, `response`) and its rate limiter's events carry the raw
+/// path, which for interaction replies holds a live token: those that have a `path` field are left out, and events
+/// inside the spans (e.g. a rate limit) print without it.
 fn stdout_layer<S, W>(filter: EnvFilter, writer: W) -> impl tracing_subscriber::Layer<S>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + 'static,
 {
     use tracing_subscriber::filter::FilterExt as _;
-    let no_rest_spans = tracing_subscriber::filter::filter_fn(|meta| !(meta.is_span() && meta.target().starts_with("twilight_http")));
+    let no_rest_spans = tracing_subscriber::filter::filter_fn(|meta| {
+        !(meta.target().starts_with("twilight_http") && meta.fields().field("path").is_some())
+    });
     tracing_subscriber::fmt::layer().with_writer(writer).with_filter(filter.and(no_rest_spans))
 }
 
@@ -190,8 +193,8 @@ async fn telemetry_loop(path: Option<std::path::PathBuf>) {
         let Some(path) = path.clone() else { continue };
         match tokio::task::spawn_blocking(move || telemetry::save(&path)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = ?e, "couldn't save telemetry"),
-            Err(e) => tracing::warn!(error = ?e, "telemetry save task failed"),
+            Ok(Err(e)) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't save telemetry"),
+            Err(e) => tracing::warn!(error = %crate::bot::redacted(&e), "telemetry save task failed"),
         }
     }
 }
@@ -211,7 +214,7 @@ async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<b
         let users = match bot.db().user_count().await {
             Ok(n) => format!(" · {}", bot::count(n, "user")),
             Err(e) => {
-                tracing::warn!(error = ?e, "user count");
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "user count");
                 String::new()
             }
         };
@@ -219,7 +222,7 @@ async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<b
             Ok(presence) => senders.iter().for_each(|s| {
                 let _ = s.command(&presence);
             }),
-            Err(e) => tracing::warn!(error = ?e, "bad presence"),
+            Err(e) => tracing::warn!(error = %crate::bot::redacted(&e), "bad presence"),
         }
         bot.prune_suggestions();
         bot.prune_member_refreshes();
@@ -447,12 +450,14 @@ mod tests {
         }
         let buffer = Buffer::default();
         let writer = buffer.clone();
-        let subscriber = tracing_subscriber::registry().with(stdout_layer(EnvFilter::new("info"), move || writer.clone()));
+        let subscriber = tracing_subscriber::registry().with(stdout_layer(EnvFilter::new("debug"), move || writer.clone()));
         tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
             // What twilight's rate limiter does when Discord answers 429 to an interaction follow-up.
             let _span = tracing::info_span!(target: "twilight_http_ratelimiting::actor", "response", method = "POST", path = "webhooks/1/SENTINEL-TOKEN").entered();
             tracing::info!(target: "twilight_http_ratelimiting::actor", "exhausted");
+            // At RUST_LOG=debug the rate limiter also logs the path as a field of its own.
+            tracing::debug!(target: "twilight_http_ratelimiting::actor", path = "webhooks/1/SENTINEL-TOKEN", "permitted");
         });
         let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("exhausted"), "{out}");

@@ -313,7 +313,8 @@ async fn timed(req: RequestBuilder) -> reqwest::Result<Response> {
     };
     let span = tracing::info_span!("http", route, status = tracing::field::Empty);
     async {
-        let resp = client.execute(req).await;
+        // Without the URL: it can hold what a user typed (a search term) and ends up in the logs with the error.
+        let resp = client.execute(req).await.map_err(reqwest::Error::without_url);
         // Warned inside the span so telemetry counts the failure against this request. The error's text
         // holds the URL, so only its kind is logged; 404 and 410 are expected answers for covers.
         match &resp {
@@ -658,11 +659,8 @@ impl Lb {
         self.wait_for_musicbrainz_slot().await?;
         let resp = timed(self.http.get(url)).await?;
         let status = resp.status();
-        if !status.is_success() {
-            let body = read_body(resp, 64 << 10).await.unwrap_or_default();
-            let text = String::from_utf8_lossy(&body);
-            bail!("musicbrainz {status}: {}", text.chars().take(200).collect::<String>());
-        }
+        // Only the status: MusicBrainz's error text can repeat the query, which holds what the user typed.
+        anyhow::ensure!(status.is_success(), "musicbrainz {status}");
         let bytes = read_body(resp, 2 << 20).await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -1209,6 +1207,13 @@ pub(crate) mod tests {
     }
 
     /// Hits the real MusicBrainz/Apple: `cargo test -- --ignored live_art --nocapture`
+    #[tokio::test]
+    async fn request_errors_leave_out_the_url() {
+        // Nothing listens on port 1: the connection fails, and the error is what callers log.
+        let error = super::timed(reqwest::Client::new().get("http://127.0.0.1:1/ws?term=SENTINEL-QUERY")).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_art() {

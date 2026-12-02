@@ -176,7 +176,7 @@ impl Bot {
         {
             match self.ingest.lb.lookup(artist, t, album).await {
                 Ok(m) => mapping = m,
-                Err(e) => tracing::warn!(error = ?e, "artist lookup failed"),
+                Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist lookup failed"),
             }
         }
         if mapping["artist_mbids"].get(0).is_none()
@@ -242,7 +242,7 @@ impl Bot {
                 Err(error) if chunk.iter().all(|id| rechecks.contains(id))
                     || out.iter().any(|(id, &(_, plays))| minimum.get(id.as_str()).is_some_and(|&min| plays >= min)) =>
                 {
-                    tracing::warn!(?error, "popularity refresh failed");
+                    tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "popularity refresh failed");
                     incomplete = true;
                     continue;
                 }
@@ -280,25 +280,25 @@ impl Bot {
     /// A lookup takes a few MusicBrainz requests at one a second, so it runs on its own and this returns what is
     /// known now, and whether a lookup just started; a miss is looked up again after a day.
     pub(crate) async fn album_release(&self, album: i32) -> (Option<String>, bool) {
-        let known = self.db().album_release(album).await.inspect_err(|e| tracing::warn!(error = ?e, "album release read failed"));
+        let known = self.db().album_release(album).await.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release read failed"));
         if let Ok(Some(release)) = known {
             return (Some(release), false);
         }
-        let claim = self.db().claim_album_release(album).await.inspect_err(|e| tracing::warn!(error = ?e, "album release claim failed"));
+        let claim = self.db().claim_album_release(album).await.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release claim failed"));
         if let Ok(Some(hints)) = claim {
             let ingest = self.ingest.clone();
             tokio::spawn(async move {
                 match find_album_release(&ingest.lb, &hints).await {
                     Ok(Some(release)) => {
                         if let Err(e) = ingest.db.set_album_release(album, &release).await {
-                            tracing::warn!(error = ?e, "album release write failed");
+                            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release write failed");
                         }
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::debug!(error = ?e, "album release lookup failed");
+                        tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "album release lookup failed");
                         if let Err(e) = ingest.db.release_album_claim(album).await {
-                            tracing::warn!(error = ?e, "album release claim reset failed");
+                            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album release claim reset failed");
                         }
                     }
                 }

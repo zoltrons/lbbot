@@ -491,11 +491,25 @@ fn interaction_label(i: &Interaction) -> String {
     }
 }
 
+/// An error for the logs. twilight-http puts Discord's whole answer in its error text, and that can echo the
+/// request (an interaction token in a webhook path); keep only the status and Discord's error code from it.
+pub(crate) fn redacted(error: &(dyn std::error::Error + 'static)) -> String {
+    use twilight_http::{api_error::ApiError, error::ErrorType};
+    std::iter::successors(Some(error), |e| e.source()).map(|cause| match cause.downcast_ref::<twilight_http::Error>().map(twilight_http::Error::kind) {
+        Some(ErrorType::Response { status, error, .. }) => match error {
+            ApiError::General(general) => format!("discord answered {status} (code {})", general.code),
+            _ => format!("discord answered {status}"),
+        },
+        Some(ErrorType::Parsing { .. }) => "discord's answer couldn't be read".to_owned(),
+        _ => cause.to_string(),
+    }).collect::<Vec<_>>().join(": ")
+}
+
 /// Runs a command's handler in its span and logs a failure there, so telemetry counts it against the command.
 async fn traced(span: tracing::Span, handler: impl std::future::Future<Output = Result<()>>) -> Result<()> {
     use tracing::Instrument as _;
     if let Err(e) = handler.instrument(span.clone()).await {
-        span.in_scope(|| tracing::error!(error = ?e, "command reply failed"));
+        span.in_scope(|| tracing::error!(error = %redacted(e.as_ref()), "command reply failed"));
     }
     Ok(())
 }
@@ -548,7 +562,7 @@ impl Bot {
             if let Some(guild) = roster {
                 self.roster_gate.lock().unwrap().retry(guild.get() as i64, if leaves { Repair::Leave } else { Repair::Refresh }, leaves);
             }
-            tracing::error!(error = ?e, "event handler failed");
+            tracing::error!(error = %redacted(e.as_ref()), "event handler failed");
         }
     }
 
@@ -618,7 +632,7 @@ impl Bot {
             let out = self.run_text(&ctx, &prefix, cmd).await;
             let sent = self.http.create_message(channel).flags(V2).components(&out.card()).attachments(&out.files).await;
             // Logged inside the span, so telemetry counts the failure against the command.
-            sent.inspect_err(|e| tracing::error!(error = ?e, "command reply failed"))?;
+            sent.inspect_err(|e| tracing::error!(error = %redacted(e), "command reply failed"))?;
             anyhow::Ok(())
         }.instrument(span).await?;
         Ok(trace)
@@ -684,7 +698,7 @@ impl Bot {
                         Some(g) => match self.request_members(g, sender).await {
                             Ok(()) => "Reloading the member list. WhoKnows will reflect it once the list is complete.",
                             Err(e) => {
-                                tracing::warn!(error = ?e, "couldn't request server membership");
+                                tracing::warn!(error = %redacted(e.as_ref()), "couldn't request server membership");
                                 "Couldn't request the member list. Please try again."
                             }
                         },
@@ -796,7 +810,7 @@ impl Bot {
         if let Some(g) = ctx.guild
             && let Err(e) = self.remember_member(ctx, g).await
         {
-            tracing::warn!(error = ?e, "couldn't register server membership during login");
+            tracing::warn!(error = %redacted(e.as_ref()), "couldn't register server membership during login");
         }
         // Each /login downloads the full history once; the token is deleted when that finishes.
         self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), ctx.received, Some(guard), notification);
@@ -849,7 +863,7 @@ impl Bot {
                 dm_card(&http, discord_id, &card).await
             };
             if let Err(e) = sent {
-                tracing::warn!(user_id, error = ?e, "couldn't tell the user their index finished");
+                tracing::warn!(user_id, error = %redacted(e.as_ref()), "couldn't tell the user their index finished");
             }
         });
     }
@@ -906,7 +920,7 @@ impl Bot {
     async fn np(&self, ctx: &Ctx, user: &crate::db::User) -> Result<Out> {
         let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(user));
         if let Err(e) = updated {
-            tracing::warn!(error = ?e, "update during np failed");
+            tracing::warn!(error = %redacted(e.as_ref()), "update during np failed");
         }
         let Some((t, played_at, mapping)) = now? else { return Ok(reply("No listens yet.").into()) };
         let album = t.release_name.as_deref().filter(|a| !a.is_empty());
@@ -1033,7 +1047,7 @@ impl Bot {
                 // The refresh only adds listens, so it runs beside the LB call that names the subject.
                 let (subject, refreshed) = tokio::join!(self.subject(&user, kind, query), self.ingest.refresh_for_command(&user));
                 if let Err(e) = refreshed {
-                    tracing::warn!(error = ?e, "update during wk failed");
+                    tracing::warn!(error = %redacted(e.as_ref()), "update during wk failed");
                 }
                 let (artist, name, now) = match subject? {
                     Ok(s) => s,
@@ -1288,7 +1302,7 @@ pub(crate) fn escape(s: &str) -> String {
 }
 
 fn error_reply(e: anyhow::Error) -> Embed {
-    tracing::error!(error = ?e, "command failed");
+    tracing::error!(error = %redacted(e.as_ref()), "command failed");
     EmbedBuilder::new().color(ERROR_COLOR).description("Something went wrong. Try again in a bit.").build()
 }
 
