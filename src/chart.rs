@@ -670,7 +670,7 @@ impl Bot {
         let Ok(_render_slot) = self.chart_slots.try_acquire() else {
             return Ok(with_edit(reply("The bot is drawing other charts. Try again in a bit.")));
         };
-        let png = tokio::task::spawn_blocking(move || render(&drawn, tiles)).await??;
+        let jpeg = tokio::task::spawn_blocking(move || crate::draw::encode_jpeg(&render(&drawn, tiles)?)).await??;
         tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = shown, missing, "chart completed");
 
         let mut settings = Vec::new();
@@ -706,13 +706,13 @@ impl Bot {
         let mut embed = EmbedBuilder::new()
             .color(COLOR)
             .title(title.chars().take(256).collect::<String>())
-            .image(ImageSource::attachment("chart.png")?)
+            .image(ImageSource::attachment("chart.jpg")?)
             .footer(EmbedFooterBuilder::new(footer));
         if !settings.is_empty() {
             embed = embed.description(settings.join("\n"));
         }
         let mut out = with_edit(with_note(embed.build(), note));
-        out.files = vec![Attachment::from_bytes("chart.png".into(), png, 0)];
+        out.files = vec![Attachment::from_bytes("chart.jpg".into(), jpeg, 0)];
         Ok(out)
     }
 }
@@ -1003,7 +1003,7 @@ fn keep(c: &Chart, group: Option<&Value>, incomplete: bool) -> bool {
     c.year.is_none_or(|y| year == Some(y)) && c.decade.is_none_or(|d| year.is_some_and(|y| y / 10 * 10 == d)) && !excluded
 }
 
-fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
+fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Pixmap> {
     if c.rainbow {
         rainbow(&mut tiles);
     }
@@ -1030,7 +1030,7 @@ fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
         canvas.draw_pixmap(0, 0, cover.pixels.as_ref(), &COVER_PAINT, transform, None);
     }
     paint_labels(c, &tiles, &mut canvas, px)?;
-    crate::draw::encode_opaque_png(canvas)
+    Ok(canvas)
 }
 
 fn paint_labels(c: &Chart, tiles: &[Tile], canvas: &mut Pixmap, px: u32) -> Result<()> {
@@ -1984,14 +1984,13 @@ mod tests {
         let order: Vec<&str> = sorted.iter().map(|t| t.lines[1].as_str()).collect();
         assert_eq!(order, ["Red", "Blue", "Grey", "No cover"]);
         c.titles = true;
-        let png = render(&c, tiles).unwrap();
-        let pixmap = crate::draw::decode_png(&png, 4096).unwrap();
+        let pixmap = render(&c, tiles).unwrap();
         assert_eq!(pixmap.pixel(75, 75).unwrap().red(), 230);
         assert_eq!(pixmap.pixel(375, 75).unwrap().blue(), 230);
         assert_eq!(pixmap.pixel(75, 375).unwrap().red(), 128);
-        // For a look: CHART_OUT=/path/to.png cargo test chart
+        // For a look: CHART_OUT=/path/to.jpg cargo test chart
         if let Ok(path) = std::env::var("CHART_OUT") {
-            std::fs::write(path, &png).unwrap();
+            std::fs::write(path, crate::draw::encode_jpeg(&pixmap).unwrap()).unwrap();
         }
     }
 
@@ -2023,9 +2022,8 @@ mod tests {
             plays: i as u32,
             image: Some(covers[(i / 10) % 2].clone()),
         }).collect();
-        let png = render(&chart, tiles)?;
-        assert!(png.len() < 9 << 20);
-        let pixels = crate::draw::decode_png(&png, 4096)?;
+        let pixels = render(&chart, tiles)?;
+        assert!(crate::draw::encode_jpeg(&pixels)?.len() < 9 << 20);
         for row in 0..10 {
             let y = row * px;
             assert_eq!(pixels.pixel(px / 2, y + px / 2).unwrap().red(), [35, 95][row as usize % 2]);
@@ -2079,11 +2077,11 @@ mod tests {
             let tiles = albums.iter().cycle().zip(images).map(|(a, image)| Tile { lines: a.label.split(" - ").map(str::to_owned).collect(), plays: 42, image }).collect();
             let (c, _) = parse(Kind::Album, &format!("{name} pc rainbow"));
             let started = std::time::Instant::now();
-            let png = render(&c, tiles).unwrap();
-            println!("{name}: {decoded}/{} covers fetched in {fetched:?}, drawn in {:?}, {} KB", side * side, started.elapsed(), png.len() / 1024);
-            assert!(png.len() < 9 << 20, "{name} is {} bytes; Discord takes 10 MB", png.len());
+            let jpeg = crate::draw::encode_jpeg(&render(&c, tiles).unwrap()).unwrap();
+            println!("{name}: {decoded}/{} covers fetched in {fetched:?}, drawn in {:?}, {} KB", side * side, started.elapsed(), jpeg.len() / 1024);
+            assert!(jpeg.len() < 9 << 20, "{name} is {} bytes; Discord takes 10 MB", jpeg.len());
             if let Ok(dir) = std::env::var("CHART_OUT") {
-                std::fs::write(format!("{dir}/live-{name}.png"), &png).unwrap();
+                std::fs::write(format!("{dir}/live-{name}.jpg"), &jpeg).unwrap();
             }
         }
     }
