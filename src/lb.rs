@@ -1594,6 +1594,11 @@ pub(crate) mod tests {
             "additional_info": {"duration_ms": -5}}));
         assert_eq!((m.recording_mbid, m.length_ms), (None, None));
         assert_eq!(crate::names::uuid(&serde_json::json!("e97f805a-ab48-4c52-855e-07049142113")), None, "too short");
+        let canonical = Some("e97f805a-ab48-4c52-855e-07049142113f".to_owned());
+        assert_eq!(crate::names::uuid(&serde_json::json!("E97F805A-AB48-4C52-855E-07049142113F")), canonical, "lowercased");
+        assert_eq!(crate::names::uuid(&serde_json::json!("e97f805aab484c52855e07049142113f")), canonical, "hyphens added");
+        assert_eq!(crate::names::uuid(&serde_json::json!("e97f805a-ab48-4c52-855e-07049142113g")), None, "not hex");
+        assert_eq!(crate::names::uuid(&serde_json::json!(42)), None, "not a string");
 
         assert_eq!(super::date_number("1994-08-22"), Some(19_940_822));
         assert_eq!(super::date_number("1994-08"), Some(19_940_800));

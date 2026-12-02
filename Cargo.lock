@@ -1347,6 +1347,7 @@ dependencies = [
  "twilight-model",
  "twilight-util",
  "twilight-validate",
+ "uuid",
  "zip",
  "zstd",
  "zune-jpeg",
