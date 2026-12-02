@@ -1429,7 +1429,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artist_photo_lookup_can_take_longer_than_a_cover_download() {
+    async fn artist_photo_lookup_gets_its_own_limit() {
         let url = "http://127.0.0.1:1/cover";
         let lb = crate::lb::Lb::with_base(url, String::new());
         let cache = CoverCache::default();
@@ -1443,7 +1443,7 @@ mod tests {
             ..Default::default()
         }));
         let photo = async move {
-            tokio::time::sleep(COVER_ATTEMPT_LIMIT + Duration::from_millis(150)).await;
+            tokio::time::sleep(PHOTO_LOOKUP_LIMIT - Duration::from_millis(300)).await;
             Some(url.into())
         };
         let candidates = vec![(Tile { lines: Vec::new(), plays: 1, image: None }, photo, [None::<String>; 0])];
@@ -1512,6 +1512,36 @@ mod tests {
         assert!(tiles[0].image.is_some());
         assert!(!failed);
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cover_downloads_show_under_the_command_that_started_them() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/cover", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await? > 0);
+            let png = crate::draw::encode_opaque_png(Pixmap::new(250, 250).unwrap())?;
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+            socket.write_all(header.as_bytes()).await?;
+            socket.write_all(&png).await?;
+            anyhow::Ok(())
+        });
+        // Global, not per thread: a scoped subscriber missed spans when other tests ran alongside.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(crate::telemetry::layer()));
+        let lb = crate::lb::Lb::with_base(&url, String::new());
+        let command = tracing::info_span!("command", cmd = "cover_span_test");
+        let cover = tracing::Instrument::instrument(CoverCache::default().get(&lb, url, 250), command.clone()).await;
+        assert!(matches!(cover, CoverResult::Image(_)));
+        server.await??;
+        let trace = crate::telemetry::trace_id(&command).expect("command span recorded");
+        drop(command);
+        assert!(crate::telemetry::recorder().spans(|s| s.trace == trace).iter().any(|s| s.name == "http"));
         Ok(())
     }
 
