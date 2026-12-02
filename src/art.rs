@@ -238,6 +238,14 @@ impl<K: std::hash::Hash + Eq + Send + Sync + 'static, V: Clone + Send + Sync + '
     }
 }
 
+impl<K: std::hash::Hash + Eq + Send + Sync + 'static> TtlCache<K, Value> {
+    /// Capped by the answers' JSON size rather than their count, so memory stays bounded whatever LB returns.
+    pub(crate) fn json(max_bytes: u64) -> Self {
+        let weight = |_: &K, v: &Value| u32::try_from(v.to_string().len()).unwrap_or(u32::MAX);
+        Self(moka::sync::Cache::builder().weigher(weight).max_capacity(max_bytes).time_to_live(ART_TTL).build())
+    }
+}
+
 impl<K, V> std::ops::Deref for TtlCache<K, V> {
     type Target = moka::sync::Cache<K, V>;
 
@@ -329,5 +337,16 @@ mod tests {
         // Albums and tracks don't use the id key.
         let (key, name) = art_keys(Kind::Album, "Eden", "Vertigo", &mapped);
         assert_eq!(key, name);
+    }
+
+    #[test]
+    fn json_answer_cache_stays_within_its_byte_budget() {
+        let cache = TtlCache::<u32, Value>::json(1000);
+        for i in 0..10 {
+            cache.insert(i, Value::String("x".repeat(300)));
+        }
+        cache.run_pending_tasks();
+        assert!(cache.weighted_size() <= 1000, "{} bytes", cache.weighted_size());
+        assert!(cache.entry_count() > 0);
     }
 }

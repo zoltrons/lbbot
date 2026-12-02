@@ -728,7 +728,6 @@ fn chart_artist_mapping(mut mapping: Value, artist_mbid: Option<&str>) -> Value 
 type Answers<K> = crate::art::TtlCache<K, Value>;
 
 /// LB's answers per item, so a chart whose ranking moved only asks about the new entries.
-#[derive(Default)]
 pub(crate) struct ChartCache {
     covers: CoverCache,
     /// (artist, track, album) → the lookup's mapping.
@@ -737,6 +736,21 @@ pub(crate) struct ChartCache {
     releases: Answers<String>,
     /// Release group id → its record.
     groups: Answers<String>,
+}
+
+/// Per answer cache, as JSON text (the parsed form takes a few times more). LB's answers run from a few hundred
+/// bytes to a few KB, so each holds thousands: far more than a 10x10 chart asks about.
+const ANSWER_BYTES: u64 = 4 << 20;
+
+impl Default for ChartCache {
+    fn default() -> Self {
+        Self {
+            covers: CoverCache::default(),
+            lookups: Answers::json(ANSWER_BYTES),
+            releases: Answers::json(ANSWER_BYTES),
+            groups: Answers::json(ANSWER_BYTES),
+        }
+    }
 }
 
 impl ChartCache {
