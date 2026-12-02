@@ -38,8 +38,9 @@ services:
       POSTGRES_USER: lbbot
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: lbbot
-    # Small VPS: writes are batched and few connections are needed.
-    command: postgres -c shared_buffers=128MB -c max_connections=20 -c wal_compression=on
+    # Small VPS: writes are batched and few connections are needed. zstd WAL and lz4 TOAST compress better and
+    # cost less CPU than the default pglz.
+    command: postgres -c shared_buffers=128MB -c max_connections=20 -c wal_compression=zstd -c default_toast_compression=lz4
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
