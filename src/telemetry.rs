@@ -235,7 +235,10 @@ impl Recorder {
             Snapshot { logs: state.logs.clone(), spans: state.spans.clone() }
         };
         let json = serde_json::to_vec(&snapshot)?;
-        let tmp = path.with_extension("tmp");
+        // Appended, not replacing the extension: a TELEMETRY_FILE ending in .tmp must not be its own temporary file.
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
         // Owner-only: the logs name ListenBrainz users. A fresh file, since an existing one keeps its old mode.
         let _ = std::fs::remove_file(&tmp);
         let mut options = std::fs::OpenOptions::new();
