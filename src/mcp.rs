@@ -55,6 +55,16 @@ fn since(minutes: Option<u64>) -> Timestamp {
     Timestamp::now().checked_sub(jiff::SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MIN)
 }
 
+/// Resident and peak memory from /proc (Linux), to judge allocator and cache changes against real use.
+fn memory_kb() -> Option<serde_json::Value> {
+    memory_from(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+fn memory_from(status: &str) -> Option<serde_json::Value> {
+    let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
+    Some(json!({ "resident": field("VmRSS:")?, "peak": field("VmHWM:")? }))
+}
+
 fn level_rank(level: &str) -> u8 {
     match level.to_ascii_uppercase().as_str() {
         "ERROR" => 0,
@@ -167,6 +177,7 @@ impl Dev {
             "shards": r.shards(),
             "gateway_events": r.gateway_events(),
             "buffered": { "logs": logs, "spans": spans },
+            "memory_kb": memory_kb(),
             "last_hour": {
                 "errors": recent.iter().filter(|l| l.level == "ERROR").count(),
                 "warnings": recent.iter().filter(|l| l.level == "WARN").count(),
@@ -272,6 +283,13 @@ fn channel(id: &str) -> Result<Id<twilight_model::id::marker::ChannelMarker>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_comes_from_proc_status() {
+        let status = "Name:\tlbbot\nVmHWM:\t  188304 kB\nVmRSS:\t    5488 kB\nThreads:\t5\n";
+        assert_eq!(memory_from(status), Some(json!({ "resident": 5488, "peak": 188304 })));
+        assert_eq!(memory_from("Name:\tlbbot\n"), None);
+    }
 
     #[tokio::test]
     async fn owner_commands_that_change_the_account_are_refused() -> Result<()> {
