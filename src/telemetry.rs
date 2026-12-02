@@ -461,10 +461,12 @@ impl Recorder {
     /// The first `limit` matching spans, slowest or newest first. Only those are copied: the buffer can hold 200,000.
     pub fn top_spans(&self, keep: impl Fn(&SpanRecord) -> bool, slowest: bool, limit: usize) -> Vec<SpanRecord> {
         let state = self.state.lock().unwrap();
-        let mut found: Vec<&SpanRecord> = state.spans.iter().rev().filter(|s| keep(s)).collect();
-        if slowest {
-            found.sort_by(|x, y| y.ms.total_cmp(&x.ms));
+        if !slowest {
+            return state.spans.iter().rev().filter(|s| keep(s)).take(limit).cloned().collect();
         }
+        // Oldest first into a stable sort: equal times keep the order they always had.
+        let mut found: Vec<&SpanRecord> = state.spans.iter().filter(|s| keep(s)).collect();
+        found.sort_by(|x, y| y.ms.total_cmp(&x.ms));
         found.into_iter().take(limit).cloned().collect()
     }
 

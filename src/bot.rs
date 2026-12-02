@@ -495,7 +495,8 @@ fn interaction_label(i: &Interaction) -> String {
 /// request (an interaction token in a webhook path); keep only the status and Discord's error code from it.
 pub(crate) fn redacted(error: &(dyn std::error::Error + 'static)) -> String {
     use twilight_http::{api_error::ApiError, error::ErrorType};
-    std::iter::successors(Some(error), |e| e.source()).map(|cause| match cause.downcast_ref::<twilight_http::Error>().map(twilight_http::Error::kind) {
+    // A twilight error's source parsed Discord's answer, so the chain stops there.
+    std::iter::successors(Some(error), |e| if e.is::<twilight_http::Error>() { None } else { e.source() }).map(|cause| match cause.downcast_ref::<twilight_http::Error>().map(twilight_http::Error::kind) {
         Some(ErrorType::Response { status, error, .. }) => match error {
             ApiError::General(general) => format!("discord answered {status} (code {})", general.code),
             _ => format!("discord answered {status}"),
@@ -855,7 +856,7 @@ impl Bot {
                 match http.interaction(app_id).create_followup(&token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await {
                     Ok(_) => Ok(()),
                     Err(error) => {
-                        tracing::warn!(user_id, ?error, "login followup failed, falling back to DM");
+                        tracing::warn!(user_id, error = %redacted(&error), "login followup failed, falling back to DM");
                         dm_card(&http, discord_id, &card).await
                     }
                 }

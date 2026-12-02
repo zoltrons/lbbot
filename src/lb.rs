@@ -497,7 +497,7 @@ impl Lb {
             if let Err(error) = resp.error_for_status_ref() {
                 let detail = read_body(resp, 64 << 10).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                 let detail = detail.as_ref().and_then(|body| body["error"].as_str()).unwrap_or("unknown error");
-                return Err(error).context(format!("listenbrainz {status}: {detail}"));
+                return Err(error.without_url()).context(format!("listenbrainz {status}: {detail}"));
             }
             let bytes = read_body(resp, 16 << 20).await?;
             match serde_json::from_slice::<Value>(&bytes) {
@@ -880,7 +880,7 @@ impl Lb {
                 if !status.is_success() {
                     failure = Some(RequestFailure::Http(status));
                 }
-                let bytes = read_body(response.error_for_status()?, 1 << 20).await?;
+                let bytes = read_body(response.error_for_status().map_err(reqwest::Error::without_url)?, 1 << 20).await?;
                 Ok::<Export, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }.await;
             match result {
@@ -917,7 +917,7 @@ impl Lb {
     pub async fn download_export(&self, token: &str, id: i64, file: &mut tokio::fs::File) -> Result<()> {
         let id = id.to_string();
         let req = self.req(Method::GET, &["1", "export", &id, "download"], Some(token)).timeout(Duration::from_secs(1800));
-        let mut resp = self.send_with_attempts(req, Prio::Background, &mut None, 1).await?.error_for_status()?;
+        let mut resp = self.send_with_attempts(req, Prio::Background, &mut None, 1).await?.error_for_status().map_err(reqwest::Error::without_url)?;
         let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("")
             .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !resp.status().is_success() || !kind.starts_with("application/zip") {
@@ -1036,7 +1036,7 @@ async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Resu
     if !cfg!(test) && !is_public_url(&parsed) {
         return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url {url}")));
     }
-    let mut resp = timed(http.get(parsed)).await?.error_for_status()?;
+    let mut resp = timed(http.get(parsed)).await?.error_for_status().map_err(reqwest::Error::without_url)?;
     let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default()
         .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     if kind == "text/html" {
@@ -1212,6 +1212,20 @@ pub(crate) mod tests {
         // Nothing listens on port 1: the connection fails, and the error is what callers log.
         let error = super::timed(reqwest::Client::new().get("http://127.0.0.1:1/ws?term=SENTINEL-QUERY")).await.unwrap_err();
         assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
+
+        // Nor does a status error, made after the response came back.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cover.jpg?term=SENTINEL-QUERY", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let error = super::image_bytes(reqwest::Client::new(), &url, 1 << 20).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
+        server.await.unwrap();
     }
 
     #[tokio::test]
