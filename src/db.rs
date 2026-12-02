@@ -152,10 +152,11 @@ impl Db {
         tx.commit().await?;
         Ok(())
     }
-    /// One-time conversion for databases from before migration 0003 (see `hash_ids`), recorded in `app_state`.
+    /// Checks `TOKEN_KEY` against the one this database was set up with, and that its ids are hashed. Databases
+    /// from before migration 0003 were converted at startup by releases up to 92c089e; this one no longer can.
     async fn migrate_hashed_ids(&self) -> Result<()> {
         let mut tx = self.0.begin().await?;
-        // Two processes starting together must not both convert (and hash the ids twice).
+        // Two processes starting together must not both record the key.
         sqlx::query("SELECT pg_advisory_xact_lock(7262871)").execute(&mut *tx).await?;
         // Hashes made with a different key match nobody; refuse to start instead of orphaning every user.
         let check = format!("key:{}", self.1.key_check());
@@ -165,33 +166,13 @@ impl Db {
             sqlx::query("INSERT INTO app_state VALUES ($1)").bind(&check).execute(&mut *tx).await?;
         }
         let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'hashed_ids')").fetch_one(&mut *tx).await?;
-        if done {
-            return Ok(tx.commit().await?);
+        if !done {
+            let old_rows: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM guilds) OR EXISTS (SELECT 1 FROM guild_members)")
+                .fetch_one(&mut *tx).await?;
+            anyhow::ensure!(!old_rows, "this database still has raw Discord ids and old-format tokens; run lbbot 92c089e once to convert them, then this version");
+            sqlx::query("INSERT INTO app_state VALUES ('hashed_ids')").execute(&mut *tx).await?;
         }
-        let (users, guilds) = self.hash_ids(&mut tx).await?;
-        sqlx::query("INSERT INTO app_state VALUES ('hashed_ids')").execute(&mut *tx).await?;
-        tx.commit().await?;
-        tracing::info!(users, guilds, "hashed discord ids");
-        Ok(())
-    }
-
-    /// Raw Discord ids become keyed hashes, and tokens move to the current format, bound to their owner.
-    async fn hash_ids(&self, tx: &mut Tx<'_>) -> Result<(usize, usize)> {
-        let users: Vec<(i32, i64, Option<Vec<u8>>)> = sqlx::query_as("SELECT id, discord_hash, lb_token FROM users").fetch_all(&mut **tx).await?;
-        for (id, discord_id, token) in &users {
-            let hash = self.1.id(*discord_id);
-            let token = token.as_ref().map(|t| self.1.decrypt_legacy(t).map(|t| self.1.encrypt(&t, hash))).transpose()?;
-            sqlx::query("UPDATE users SET discord_hash = $2, lb_token = $3 WHERE id = $1")
-                .bind(id).bind(hash).bind(token).execute(&mut **tx).await?;
-        }
-        let guilds: Vec<i64> = sqlx::query_scalar("SELECT guild_hash FROM guild_members UNION SELECT guild_hash FROM guilds")
-            .fetch_all(&mut **tx).await?;
-        for guild in &guilds {
-            let hash = self.1.id(*guild);
-            sqlx::query("UPDATE guild_members SET guild_hash = $2 WHERE guild_hash = $1").bind(guild).bind(hash).execute(&mut **tx).await?;
-            sqlx::query("UPDATE guilds SET guild_hash = $2 WHERE guild_hash = $1").bind(guild).bind(hash).execute(&mut **tx).await?;
-        }
-        Ok((users.len(), guilds.len()))
+        Ok(tx.commit().await?)
     }
 
     pub async fn user_count(&self) -> Result<i64> {
@@ -1850,10 +1831,10 @@ mod tests {
         Ok(())
     }
 
-    /// Rows written before migration 0003 (raw ids, old token format) are converted at startup and still work.
-    /// Uses its own database, because the conversion rewrites every row.
+    /// Startup checks: counters are rebuilt once, a different `TOKEN_KEY` is refused, and so is a database whose
+    /// rows predate hashed ids. Uses its own database, because it rewrites `app_state`.
     #[tokio::test]
-    async fn old_rows_get_hashed_ids_and_new_tokens() -> Result<()> {
+    async fn startup_checks_key_ids_and_rebuilds_counters_once() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let name = format!("lbbot_migration_test_{}", std::process::id());
         let admin = PgPoolOptions::new().max_connections(1).connect(&url).await?;
@@ -1862,36 +1843,28 @@ mod tests {
         let (base, _) = url.rsplit_once('/').expect("database url has a path");
         let db = connect(&format!("{base}/{name}"), Arc::new(crate::crypto::test_crypto())).await?;
 
-        let (discord, guild) = (555_000_000_000_000_001i64, 555_000_000_000_000_002i64);
-        let id: i32 = sqlx::query_scalar("INSERT INTO users (discord_hash, lb_name, lb_token) VALUES ($1, 'old', $2) RETURNING id")
-            .bind(discord).bind(db.1.encrypt_legacy("old-token")).fetch_one(&db.0).await?;
-        sqlx::query("INSERT INTO guild_members VALUES ($1, $2, 'Old')").bind(guild).bind(id).execute(&db.0).await?;
-        sqlx::query("INSERT INTO guilds VALUES ($1, '!')").bind(guild).execute(&db.0).await?;
+        let id = db.upsert_user(555, "startup", "token").await?;
         let mut mapped = listen(100, "Migration Artist", "Existing recording", None);
         mapped.track_metadata.recording_mbid = Some("5da64f24-f9a1-4800-aaee-000000000003".into());
         let entry = db.intern(&[mapped]).await?[0];
         db.store(id, vec![entry], true).await?;
         // Simulate extended history written before recording counters existed.
         sqlx::query("DELETE FROM user_recording_identities").execute(&db.0).await?;
-        sqlx::query("DELETE FROM app_state").execute(&db.0).await?;
-
-        db.migrate_hashed_ids().await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'recording_counts'").execute(&db.0).await?;
         db.backfill_recording_counts().await?;
-        db.migrate_hashed_ids().await?;
-        db.backfill_recording_counts().await?; // a second start must not duplicate counts or hash ids again
+        db.backfill_recording_counts().await?; // a second start must not count twice
         assert_eq!(db.plays(Kind::Track, entry.recording, id, false).await?, 1);
+        db.migrate_hashed_ids().await?;
+
         let other = Db(
             db.0.clone(),
             Arc::new(crate::crypto::Crypto::from_base64("HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo=")?),
             Arc::default(),
         );
         assert!(other.migrate_hashed_ids().await.is_err(), "a different TOKEN_KEY must be refused");
-        let user = db.user_by_discord(discord).await?.expect("user found by its raw discord id");
-        assert_eq!((user.id, user.discord_hash), (id, db.1.id(discord)));
-        assert_eq!(db.token(&user)?.as_deref(), Some("old-token"));
-        assert_eq!(db.prefix(guild).await?.as_deref(), Some("!"));
-        let members: i64 = sqlx::query_scalar("SELECT count(*) FROM guild_members WHERE guild_hash = $1").bind(db.1.id(guild)).fetch_one(&db.0).await?;
-        assert_eq!(members, 1);
+        sqlx::query("DELETE FROM app_state WHERE name = 'hashed_ids'").execute(&db.0).await?;
+        let refused = db.migrate_hashed_ids().await.unwrap_err().to_string();
+        assert!(refused.contains("92c089e"), "{refused}");
 
         db.0.close().await;
         sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}"))).execute(&admin).await?;
