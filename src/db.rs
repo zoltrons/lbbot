@@ -111,6 +111,8 @@ pub enum IdentityMatch {
 
 pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
+    // Before migrating: a migration this release adds would stop 92c089e, the release that converts them, from starting.
+    refuse_unconverted_ids(&pool).await?;
     sqlx::migrate!().run(&pool).await?;
     let mut db = Db(pool, crypto, Arc::default());
     db.migrate_hashed_ids().await?;
@@ -119,6 +121,25 @@ pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     let registered: Vec<i64> = sqlx::query_scalar("SELECT discord_hash FROM users").fetch_all(&db.0).await?;
     db.2 = Arc::new(RwLock::new(registered.into_iter().collect()));
     Ok(db)
+}
+
+/// Databases from before migration 0003 hold raw Discord ids and old-format tokens. Releases up to 92c089e convert
+/// them at startup; this one can't, so it refuses them without touching the database.
+async fn refuse_unconverted_ids(pool: &PgPool) -> Result<()> {
+    // `users`, `guilds` and `guild_members` all come from migration 0001; `app_state` from 0003.
+    let (schema, state): (Option<String>, Option<String>) = sqlx::query_as("SELECT to_regclass('users')::text, to_regclass('app_state')::text")
+        .fetch_one(pool).await?;
+    if schema.is_none() {
+        return Ok(());
+    }
+    let converted = match state {
+        Some(_) => sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'hashed_ids')").fetch_one(pool).await?,
+        None => false,
+    };
+    let rows: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM guilds) OR EXISTS (SELECT 1 FROM guild_members)")
+        .fetch_one(pool).await?;
+    anyhow::ensure!(converted || !rows, "this database still has raw Discord ids and old-format tokens; run lbbot 92c089e once to convert them, then this version");
+    Ok(())
 }
 
 impl Db {
@@ -136,9 +157,18 @@ impl Db {
             let users: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT user_id FROM history ORDER BY user_id")
                 .fetch_all(&mut *tx).await?;
             for user in users {
+                // An append from another process (an older release during a rollout) must not land between read and write.
+                sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user).execute(&mut *tx).await?;
                 let chunks: Vec<(i32, Vec<u8>)> = sqlx::query_as("SELECT seq, data FROM history WHERE user_id = $1 ORDER BY seq")
                     .bind(user).fetch_all(&mut *tx).await?;
-                let decoded = chunks.iter().map(|(_, data)| history::decode(data)).collect::<Result<Vec<_>>>()?;
+                // Saving space must not keep the bot from starting: a chunk that doesn't decode leaves its user as is.
+                let decoded = match chunks.iter().map(|(_, data)| history::decode(data)).collect::<Result<Vec<_>>>() {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        tracing::warn!(user, ?error, "history not trimmed: a chunk doesn't decode");
+                        continue;
+                    }
+                };
                 let newest = decoded.iter().rev().find_map(|c| c.last()).map_or(i64::MIN, |e| e.ts);
                 for ((seq, data), mut entries) in chunks.into_iter().zip(decoded) {
                     if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
@@ -185,8 +215,7 @@ impl Db {
         tx.commit().await?;
         Ok(())
     }
-    /// Checks `TOKEN_KEY` against the one this database was set up with, and that its ids are hashed. Databases
-    /// from before migration 0003 were converted at startup by releases up to 92c089e; this one no longer can.
+    /// Checks `TOKEN_KEY` against the one this database was set up with, and marks a new database's ids as hashed.
     async fn migrate_hashed_ids(&self) -> Result<()> {
         let mut tx = self.0.begin().await?;
         // Two processes starting together must not both record the key.
@@ -199,10 +228,8 @@ impl Db {
             sqlx::query("INSERT INTO app_state VALUES ($1)").bind(&check).execute(&mut *tx).await?;
         }
         let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'hashed_ids')").fetch_one(&mut *tx).await?;
+        // `refuse_unconverted_ids` already turned away a database with rows and no marker.
         if !done {
-            let old_rows: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM guilds) OR EXISTS (SELECT 1 FROM guild_members)")
-                .fetch_one(&mut *tx).await?;
-            anyhow::ensure!(!old_rows, "this database still has raw Discord ids and old-format tokens; run lbbot 92c089e once to convert them, then this version");
             sqlx::query("INSERT INTO app_state VALUES ('hashed_ids')").execute(&mut *tx).await?;
         }
         Ok(tx.commit().await?)
@@ -1905,11 +1932,19 @@ mod tests {
             Arc::default(),
         );
         assert!(other.migrate_hashed_ids().await.is_err(), "a different TOKEN_KEY must be refused");
-        sqlx::query("DELETE FROM app_state WHERE name = 'hashed_ids'").execute(&db.0).await?;
-        let refused = db.migrate_hashed_ids().await.unwrap_err().to_string();
-        assert!(refused.contains("92c089e"), "{refused}");
-
         db.0.close().await;
+
+        // A database from before migration 0003 is refused before any migration runs, so 92c089e can still open it.
+        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}"))).execute(&admin).await?;
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await?;
+        let old = PgPoolOptions::new().max_connections(1).connect(&format!("{base}/{name}")).await?;
+        sqlx::raw_sql("CREATE TABLE users (id serial PRIMARY KEY, discord_id bigint); CREATE TABLE guilds (id bigint);
+                       CREATE TABLE guild_members (guild_id bigint); INSERT INTO users (discord_id) VALUES (555)").execute(&old).await?;
+        let refused = connect(&format!("{base}/{name}"), Arc::new(crate::crypto::test_crypto())).await.err().expect("refused").to_string();
+        assert!(refused.contains("92c089e"), "{refused}");
+        let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text").fetch_one(&old).await?;
+        assert_eq!(migrated, None, "no migration ran");
+        old.close().await;
         sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}"))).execute(&admin).await?;
         Ok(())
     }
@@ -1971,6 +2006,11 @@ mod tests {
         sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
         db.trim_stored_sources().await?;
         assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+
+        // A chunk that doesn't decode is left alone instead of stopping the bot from starting.
+        sqlx::query("UPDATE history SET data = '\\x02ff' WHERE user_id = $1 AND seq = 0").bind(u).execute(&db.0).await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
+        db.trim_stored_sources().await?;
         db.delete_user(u).await?;
         Ok(())
     }

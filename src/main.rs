@@ -51,9 +51,7 @@ async fn main() -> Result<()> {
     if let Some(Err(e)) = loaded {
         tracing::warn!(error = ?e, "couldn't load saved telemetry");
     }
-    if let Some(path) = telemetry_file.clone() {
-        tokio::spawn(save_telemetry_loop(path));
-    }
+    tokio::spawn(telemetry_loop(telemetry_file.clone()));
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let token = var("DISCORD_TOKEN")?;
@@ -169,13 +167,15 @@ async fn main() -> Result<()> {
     result
 }
 
-/// Every 5 minutes, so a crash loses at most that much; shutdown saves the rest.
-async fn save_telemetry_loop(path: std::path::PathBuf) {
+/// Every 5 minutes: drops what is past the retention, then saves, so a crash loses at most that much (shutdown
+/// saves the rest).
+async fn telemetry_loop(path: Option<std::path::PathBuf>) {
     let mut every = tokio::time::interval(std::time::Duration::from_secs(300));
     every.tick().await;
     loop {
         every.tick().await;
-        let path = path.clone();
+        telemetry::prune();
+        let Some(path) = path.clone() else { continue };
         match tokio::task::spawn_blocking(move || telemetry::save(&path)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(error = ?e, "couldn't save telemetry"),

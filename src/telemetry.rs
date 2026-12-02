@@ -179,20 +179,25 @@ pub fn route(path: &str) -> String {
     segments.join("/")
 }
 
-fn push<T>(queue: &mut VecDeque<T>, item: T, max: usize, at: impl Fn(&T) -> Timestamp) {
-    let oldest = Timestamp::now() - RETENTION;
-    while queue.len() >= max || queue.front().is_some_and(|first| at(first) < oldest) {
+fn push<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
+    if queue.len() == max {
         queue.pop_front();
     }
     queue.push_back(item);
 }
 
 fn push_log(state: &mut State, log: Log) {
-    push(&mut state.logs, log, MAX_LOGS, |l| l.at);
+    push(&mut state.logs, log, MAX_LOGS);
 }
 
 fn push_span(state: &mut State, span: SpanRecord) {
-    push(&mut state.spans, span, MAX_SPANS, |s| s.at);
+    push(&mut state.spans, span, MAX_SPANS);
+}
+
+/// Drops everything older than [`RETENTION`]. Every record is checked: a span is added when it ends, so the
+/// queue isn't ordered by start time. Run every few minutes (`main`), so nothing outlives it by much.
+pub fn prune() {
+    recorder().prune();
 }
 
 #[derive(Serialize, Deserialize)]
@@ -212,8 +217,19 @@ pub fn load(path: &std::path::Path) -> anyhow::Result<()> {
     recorder().load(path)
 }
 
+/// One save at a time: the periodic and the shutdown save share the temporary file, and the newest must land last.
+static SAVING: Mutex<()> = Mutex::new(());
+
 impl Recorder {
+    fn prune(&self) {
+        let oldest = Timestamp::now() - RETENTION;
+        let mut state = self.state.lock().unwrap();
+        state.logs.retain(|l| l.at >= oldest);
+        state.spans.retain(|s| s.at >= oldest);
+    }
+
     fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let _saving = SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = {
             let state = self.state.lock().unwrap();
             Snapshot { logs: state.logs.clone(), spans: state.spans.clone() }
@@ -234,7 +250,8 @@ impl Recorder {
         let oldest = Timestamp::now() - RETENTION;
         saved.logs.retain(|l| l.at >= oldest);
         saved.spans.retain(|s| s.at >= oldest);
-        let last_id = saved.spans.iter().map(|s| s.id.max(s.trace)).max().unwrap_or(0);
+        // A log can name a trace whose root span was still open when the snapshot was taken.
+        let last_id = saved.spans.iter().map(|s| s.id.max(s.trace)).chain(saved.logs.iter().filter_map(|l| l.trace)).max().unwrap_or(0);
         self.next_id.fetch_max(last_id + 1, std::sync::atomic::Ordering::Relaxed);
         let mut state = self.state.lock().unwrap();
         for log in std::mem::take(&mut state.logs) {
@@ -486,7 +503,8 @@ mod tests {
             let mut state = before.state.lock().unwrap();
             state.spans.push_back(span(7, Timestamp::now() - RETENTION - Duration::from_secs(60)));
             state.spans.push_back(span(41, Timestamp::now()));
-            state.logs.push_back(Log { at: Timestamp::now(), level: "WARN".into(), target: "t".into(), message: "m".into(), trace: Some(41), span: None });
+            // Root span 99 was still open: only its log made it into the snapshot.
+            state.logs.push_back(Log { at: Timestamp::now(), level: "WARN".into(), target: "t".into(), message: "m".into(), trace: Some(99), span: None });
         }
         before.save(&path)?;
         let after = fresh();
@@ -496,10 +514,27 @@ mod tests {
         let ids: Vec<u64> = after.state.lock().unwrap().spans.iter().map(|s| s.id).collect();
         assert_eq!(ids, [41, 1], "older than 48 h dropped, saved before this run's");
         assert_eq!(after.state.lock().unwrap().logs.len(), 1);
-        assert!(after.next_id.load(std::sync::atomic::Ordering::Relaxed) > 41, "new ids don't collide with saved ones");
+        assert!(after.next_id.load(std::sync::atomic::Ordering::Relaxed) > 99, "new ids don't collide with saved spans or traces");
         // A first start has nothing to load.
         fresh().load(&path)?;
         Ok(())
+    }
+
+    #[test]
+    fn pruning_drops_expired_records_behind_newer_ones() {
+        let recorder = Recorder { state: Mutex::default(), started: Instant::now(), next_id: 1.into() };
+        let span = |id, at| SpanRecord {
+            id, parent: None, trace: id, name: "command".into(), label: "np".into(), fields: String::new(), at, ms: 1.0, error: false,
+        };
+        {
+            // Spans are added when they end: a long one that started 49 h ago lands behind a newer one.
+            let mut state = recorder.state.lock().unwrap();
+            state.spans.push_back(span(2, Timestamp::now()));
+            state.spans.push_back(span(1, Timestamp::now() - RETENTION - Duration::from_secs(3600)));
+        }
+        recorder.prune();
+        let ids: Vec<u64> = recorder.state.lock().unwrap().spans.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [2]);
     }
 
     #[tokio::test]
