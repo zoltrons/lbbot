@@ -1034,18 +1034,18 @@ pub fn tags(v: &Value) -> Option<String> {
 async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), ImageFetchError> {
     let parsed = Url::parse(url).map_err(|e| ImageFetchError::Invalid(e.into()))?;
     if !cfg!(test) && !is_public_url(&parsed) {
-        return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url {url}")));
+        return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url")));
     }
     let mut resp = timed(http.get(parsed)).await?.error_for_status().map_err(reqwest::Error::without_url)?;
     let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default()
         .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     if kind == "text/html" {
-        return Err(ImageFetchError::Unavailable(anyhow::anyhow!("cover {url} returned HTML")));
+        return Err(ImageFetchError::Unavailable(anyhow::anyhow!("cover returned HTML")));
     }
     if !matches!(kind.as_str(), "image/jpeg" | "image/png") {
-        return Err(ImageFetchError::Invalid(anyhow::anyhow!("cover {url} has content-type {kind:?}")));
+        return Err(ImageFetchError::Invalid(anyhow::anyhow!("cover has content-type {kind:?}")));
     }
-    let too_large = || ImageFetchError::Invalid(anyhow::anyhow!("cover {url} exceeds {max_bytes} bytes"));
+    let too_large = || ImageFetchError::Invalid(anyhow::anyhow!("cover exceeds {max_bytes} bytes"));
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return Err(too_large());
     }
@@ -1222,6 +1222,20 @@ pub(crate) mod tests {
             let mut request = [0; 1024];
             let _ = socket.read(&mut request).await;
             socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let error = super::image_bytes(reqwest::Client::new(), &url, 1 << 20).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
+        server.await.unwrap();
+
+        // Nor does a cover that answers with a page instead of an image.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cover.jpg?term=SENTINEL-QUERY", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").await.unwrap();
         });
         let error = super::image_bytes(reqwest::Client::new(), &url, 1 << 20).await.unwrap_err();
         assert!(!format!("{error} {error:?}").contains("SENTINEL"), "{error:?}");
