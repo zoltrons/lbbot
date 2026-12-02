@@ -147,44 +147,48 @@ impl Db {
         self.2.read().unwrap().contains(&self.1.id(discord_id))
     }
 
-    /// Histories written before `trim_sources` keep every listen's source; drop the ones never read, once.
+    /// Histories written before `trim_sources` keep every listen's source; drop the ones never read, once. One
+    /// transaction and one chunk at a time per user, so a big history needs neither the memory nor the disk to be
+    /// rewritten at once, and a stop partway keeps what is done (chunks already trimmed are skipped next time).
     async fn trim_stored_sources(&self) -> Result<()> {
-        let mut tx = self.0.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(7262873)").execute(&mut *tx).await?;
         let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'trimmed_sources')")
-            .fetch_one(&mut *tx).await?;
-        if !done {
-            let users: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT user_id FROM history ORDER BY user_id")
-                .fetch_all(&mut *tx).await?;
-            for user in users {
-                // An append from another process (an older release during a rollout) must not land between read and write.
-                sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user).execute(&mut *tx).await?;
-                let chunks: Vec<(i32, Vec<u8>)> = sqlx::query_as("SELECT seq, data FROM history WHERE user_id = $1 ORDER BY seq")
-                    .bind(user).fetch_all(&mut *tx).await?;
-                // Saving space must not keep the bot from starting: a chunk that doesn't decode leaves its user as is.
-                let decoded = match chunks.iter().map(|(_, data)| history::decode(data)).collect::<Result<Vec<_>>>() {
-                    Ok(decoded) => decoded,
+            .fetch_one(&self.0).await?;
+        if done {
+            return Ok(());
+        }
+        let users: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT user_id FROM history ORDER BY user_id").fetch_all(&self.0).await?;
+        for user in users {
+            let mut tx = self.0.begin().await?;
+            // An append from another process (an older release during a rollout) must not land between read and write.
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user).execute(&mut *tx).await?;
+            let seqs: Vec<i32> = sqlx::query_scalar("SELECT seq FROM history WHERE user_id = $1 ORDER BY seq").bind(user).fetch_all(&mut *tx).await?;
+            let mut newest = None;
+            for &seq in seqs.iter().rev() {
+                // Saving space must not keep the bot from starting: a chunk that doesn't decode is left as it is.
+                let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
+                    .bind(user).bind(seq).fetch_one(&mut *tx).await?;
+                let mut entries = match history::decode(&data) {
+                    Ok(entries) => entries,
                     Err(error) => {
-                        tracing::warn!(user, ?error, "history not trimmed: a chunk doesn't decode");
+                        tracing::warn!(user, seq, ?error, "history chunk not trimmed: it doesn't decode");
                         continue;
                     }
                 };
-                let newest = decoded.iter().rev().find_map(|c| c.last()).map_or(i64::MIN, |e| e.ts);
-                for ((seq, data), mut entries) in chunks.into_iter().zip(decoded) {
-                    if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
-                        continue;
-                    }
-                    trim_sources(&mut entries, newest);
-                    let trimmed = history::encode(&entries);
-                    if trimmed.len() < data.len() {
-                        sqlx::query("UPDATE history SET data = $3 WHERE user_id = $1 AND seq = $2")
-                            .bind(user).bind(seq).bind(trimmed).execute(&mut *tx).await?;
-                    }
+                // Chunks go newest first, so the first one with listens holds the newest second.
+                let Some(newest) = *newest.get_or_insert_with(|| entries.last().map(|e| e.ts)) else { continue };
+                if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
+                    continue;
+                }
+                trim_sources(&mut entries, newest);
+                let trimmed = history::encode(&entries);
+                if trimmed.len() < data.len() {
+                    sqlx::query("UPDATE history SET data = $3 WHERE user_id = $1 AND seq = $2")
+                        .bind(user).bind(seq).bind(trimmed).execute(&mut *tx).await?;
                 }
             }
-            sqlx::query("INSERT INTO app_state VALUES ('trimmed_sources')").execute(&mut *tx).await?;
+            tx.commit().await?;
         }
-        tx.commit().await?;
+        sqlx::query("INSERT INTO app_state VALUES ('trimmed_sources') ON CONFLICT DO NOTHING").execute(&self.0).await?;
         Ok(())
     }
 

@@ -234,7 +234,6 @@ impl Recorder {
             let state = self.state.lock().unwrap();
             Snapshot { logs: state.logs.clone(), spans: state.spans.clone() }
         };
-        let json = serde_json::to_vec(&snapshot)?;
         // Appended, not replacing the extension: a TELEMETRY_FILE ending in .tmp must not be its own temporary file.
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -245,17 +244,24 @@ impl Recorder {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(&mut options.open(&tmp)?, &zstd::encode_all(&json[..], 3)?)?;
+        // Streamed: the JSON is never held whole next to the records and their copy.
+        let mut encoder = zstd::Encoder::new(options.open(&tmp)?, 3)?;
+        serde_json::to_writer(&mut encoder, &snapshot)?;
+        encoder.finish()?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
     fn load(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        let bytes = match std::fs::read(path) {
+        let file = match std::fs::File::open(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            bytes => bytes?,
+            file => file?,
         };
-        let mut saved: Snapshot = serde_json::from_slice(&zstd::decode_all(&bytes[..])?)?;
+        // A snapshot within the record caps decodes to well under this; a bigger one fails to load (and is
+        // replaced by the next save) instead of filling memory at every start.
+        const MAX_DECODED: u64 = 256 << 20;
+        let json = std::io::BufReader::new(std::io::Read::take(zstd::Decoder::new(file)?, MAX_DECODED));
+        let mut saved: Snapshot = anyhow::Context::context(serde_json::from_reader(json), "telemetry snapshot unreadable or over 256 MiB")?;
         let oldest = Timestamp::now() - RETENTION;
         saved.logs.retain(|l| l.at >= oldest);
         saved.spans.retain(|s| s.at >= oldest);

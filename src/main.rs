@@ -45,7 +45,7 @@ async fn main() -> Result<()> {
     let loaded = telemetry_file.as_deref().map(telemetry::load);
     // RUST_LOG picks what goes to stdout; telemetry keeps its own fixed set for the MCP server.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())))
+        .with(stdout_layer(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()), std::io::stdout))
         .with(telemetry::layer().with_filter(EnvFilter::new(telemetry::FILTER)))
         .init();
     if let Some(Err(e)) = loaded {
@@ -165,6 +165,18 @@ async fn main() -> Result<()> {
         tracing::warn!(error = ?e, "couldn't save telemetry");
     }
     result
+}
+
+/// Log lines for stdout. twilight's REST spans (`request`, `response`) carry the raw path, which for interaction
+/// replies holds a live token; they are left out, so events inside them (e.g. a rate limit) print without it.
+fn stdout_layer<S, W>(filter: EnvFilter, writer: W) -> impl tracing_subscriber::Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + 'static,
+{
+    use tracing_subscriber::filter::FilterExt as _;
+    let no_rest_spans = tracing_subscriber::filter::filter_fn(|meta| !(meta.is_span() && meta.target().starts_with("twilight_http")));
+    tracing_subscriber::fmt::layer().with_writer(writer).with_filter(filter.and(no_rest_spans))
 }
 
 /// Every 5 minutes: drops what is past the retention, then saves, so a crash loses at most that much (shutdown
@@ -400,7 +412,14 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
                 send_roster_event(&bot, &guild_events, &capacity, event, received, guild)?;
             }
             Err(e) => {
-                tracing::warn!(error = ?e, "gateway error");
+                // Only the kind: a deserializing error carries the whole event, which can hold a /login token
+                // (a modal submission) or a message's text.
+                let kind = match e.kind() {
+                    twilight_gateway::error::ReceiveMessageErrorType::Deserializing { .. } => "event could not be deserialized",
+                    twilight_gateway::error::ReceiveMessageErrorType::Reconnect => "reconnect failed",
+                    _ => "message could not be decompressed",
+                };
+                tracing::warn!(kind, "gateway error");
                 telemetry::shard(&shard);
             }
         }
@@ -412,6 +431,33 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdout_logs_leave_out_tokens_in_rest_paths() {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::registry().with(stdout_layer(EnvFilter::new("info"), move || writer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            // What twilight's rate limiter does when Discord answers 429 to an interaction follow-up.
+            let _span = tracing::info_span!(target: "twilight_http_ratelimiting::actor", "response", method = "POST", path = "webhooks/1/SENTINEL-TOKEN").entered();
+            tracing::info!(target: "twilight_http_ratelimiting::actor", "exhausted");
+        });
+        let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("exhausted"), "{out}");
+        assert!(!out.contains("SENTINEL-TOKEN"), "{out}");
+    }
     use std::time::{Duration, Instant};
     use twilight_model::{gateway::payload::incoming::GuildDelete, id::Id};
 
