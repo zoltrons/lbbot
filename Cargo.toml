@@ -37,7 +37,7 @@ moka = { version = "0.12.16", features = ["sync"] }
 [dev-dependencies]
 twilight-validate = "0.18.0"
 
-# Measured Dec 2026: the binary drops from 37.5 MB to about 19 MB. No panic = "abort": a panicking command
+# Measured Dec 2026: the binary drops from 37.5 MB to 22.5 MB. No panic = "abort": a panicking command
 # must only end its own task, not the bot.
 [profile.release]
 lto = "fat"
