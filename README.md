@@ -2,7 +2,7 @@
 
 lbbot is a Discord bot for [ListenBrainz](https://listenbrainz.org), modeled on [fmbot](https://github.com/fmbot-discord/fmbot). It shows what you are listening to and who else in your server listens to the same artist, album or track.
 
-[Add lbbot to your server](https://discord.com/oauth2/authorize?client_id=1575552236925493248)
+[Add lbbot to your server](https://discord.com/oauth2/authorize?client_id=1575552236925493248) · [Website and command preview](https://zoltrons.github.io/lbbot/)
 
 ## Commands
 

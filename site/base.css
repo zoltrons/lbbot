@@ -1,0 +1,101 @@
+/* Shared by index.html and privacy.html: tokens, type, the top bar, buttons, prose and the footer. */
+:root {
+  /* ListenBrainz's own two colours: its purple (#353070), deepened for the page, and its orange (#eb743b) as the accent. */
+  --page: #24204a; --card: #2c2858; --raised: #363166; --raised-hover: #403a73;
+  --ink: #f4f2fb; --soft: #c9c5e2; --muted: #a9a4cb; --line: rgba(244, 242, 251, .12); --line-strong: rgba(244, 242, 251, .22);
+  --orange: #eb743b; --on-orange: #16132e; /* 6.1:1 on the orange */
+  --ease: cubic-bezier(.22, 1, .36, 1);
+  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --serif: "Instrument Serif", Georgia, serif;
+  /* Type scale, five sizes per viewport: 56 or 44 display, 44 or 32 section, 18 lead, 16 body, 14 small.
+     Inside the Discord window the messages keep Discord's own sizes (16 text, 12 timestamps). */
+  /* Discord's dark theme, for the window only */
+  --bg: #1a1a1e; --text: #dbdee1; --dmuted: #b5bac1; --head: #f2f3f5; --link: #00a8fc; --ddeep: #121214;
+  --dsurf: #222327; --dline: rgba(255, 255, 255, .08); --dhover: rgba(255, 255, 255, .07);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 400 16px/24px "Instrument Sans", "Helvetica Neue", Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; border-radius: 4px; }
+.skip { position: fixed; z-index: 20; left: 16px; top: -64px; padding: 8px 16px; border-radius: 8px; background: var(--ink); color: var(--page); }
+.skip:focus { top: 16px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.wrap { max-width: 1184px; margin: 0 auto; padding: 0 32px; }
+
+/* The signature: every command is a keycap */
+.key { display: inline-flex; align-items: center; height: 28px; padding: 0 8px; border-radius: 8px;
+  font: 500 14px/20px var(--mono); color: var(--ink); background: var(--raised); border: 1px solid var(--line);
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, .35); cursor: pointer; white-space: nowrap;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 120ms var(--ease); }
+.key:hover { background: var(--raised-hover); border-color: var(--line-strong); }
+.key:active { transform: translateY(1px); box-shadow: inset 0 -1px 0 rgba(0, 0, 0, .35); }
+code { font: 14px/20px var(--mono); background: var(--raised); border-radius: 4px; padding: 2px 4px; }
+
+html { scroll-padding-top: 88px; }
+h1, h2 { text-wrap: balance; }
+
+/* ---------- top bar: stays on screen while you scroll ---------- */
+.topbar { position: sticky; top: 0; z-index: 10; background: rgba(36, 32, 74, .86); border-bottom: 1px solid var(--line);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+nav.top { display: flex; align-items: center; gap: 32px; height: 72px; }
+.logo { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; font-size: 18px; line-height: 28px; text-decoration: none; }
+.logo img { width: 32px; height: 32px; border-radius: 50%; }
+nav.top .links { display: flex; align-items: center; gap: 24px; margin-left: auto; }
+nav.top .links a { color: var(--soft); text-decoration: none; padding: 10px 0; transition: color 150ms var(--ease); }
+nav.top .links a:hover, nav.top .links a[aria-current] { color: var(--ink); }
+.gh { display: inline-flex; align-items: center; gap: 8px; }
+.gh svg { display: block; }
+nav.top .links a.nav-cta { height: 40px; padding: 0 16px; max-width: 200px; overflow: hidden; color: var(--on-orange);
+  transition: background-color 150ms var(--ease), opacity 200ms var(--ease), visibility 200ms; }
+/* On the landing page the bar's invite appears once the hero's own button has scrolled away. */
+/* Hidden, it takes no room, so the links stay flush right. */
+nav.top .links a.nav-cta[data-scroll]:not(.on) { opacity: 0; visibility: hidden; max-width: 0; padding: 0; margin-left: -24px; }
+.gh .stars:not([hidden]) { display: inline-flex; align-items: center; gap: 4px; font-size: 14px; line-height: 20px; font-variant-numeric: tabular-nums; }
+
+.btn { display: inline-flex; align-items: center; height: 48px; white-space: nowrap; padding: 0 20px; border-radius: 8px; font-weight: 500;
+  text-decoration: none; transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 120ms var(--ease); }
+.btn:active { transform: scale(.98); }
+.btn.main { background: var(--orange); color: var(--on-orange); }
+.btn.main:hover { background: #f08551; }
+.btn.ghost { background: var(--raised); border: 1px solid var(--line); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .06); }
+.btn.ghost:hover { border-color: var(--line-strong); }
+
+section.part > h2, .part .head > h2, .prose h2 { font: 400 44px/48px var(--serif); letter-spacing: -.01em; margin: 0 0 16px; }
+.prose { max-width: 44rem; }
+.prose p, .prose li { color: var(--soft); }
+.prose ul { padding-left: 20px; margin: 0 0 16px; }
+.prose li + li { margin-top: 8px; }
+.prose a { color: var(--ink); }
+
+/* ---------- footer ---------- */
+footer.site { margin-top: 128px; border-top: 1px solid var(--line); background: rgba(0, 0, 0, .14); }
+footer.site .cols { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 32px; padding: 64px 0 48px; }
+footer.site .about p { color: var(--soft); margin: 8px 0 24px; max-width: 24rem; }
+footer.site h2 { font-size: 14px; line-height: 20px; font-weight: 500; color: var(--muted); margin: 0 0 16px; }
+footer.site ul { list-style: none; margin: 0; padding: 0; }
+footer.site li + li { margin-top: 8px; }
+footer.site ul a { color: var(--soft); text-decoration: none; }
+footer.site ul a:hover { color: var(--ink); text-decoration: underline; }
+footer.site .fine { border-top: 1px solid var(--line); padding: 24px 0 32px; color: var(--muted); font-size: 14px; line-height: 20px; }
+footer.site .fine a { color: var(--soft); }
+
+/* Large screens use the width instead of leaving empty sides. */
+@media (min-width: 1200px) { .wrap { max-width: 1760px; } }
+
+@media (max-width: 960px) { nav.top .links a.hide { display: none; } }
+
+@media (max-width: 640px) {
+  .wrap { padding: 0 20px; }
+  nav.top { gap: 16px; }
+  nav.top .links { gap: 16px; }
+  nav.top .links a.nav-cta { height: 36px; padding: 0 12px; font-size: 14px; }
+  nav.top .links a.nav-cta[data-scroll]:not(.on) { margin-left: -16px; }
+  /* Phones: the invite takes the Commands link's place while it shows. */
+  nav.top .links:has(a.nav-cta.on, a.nav-cta:not([data-scroll])) a[href$="#commands"] { display: none; }
+  section.part > h2, .part .head > h2, .prose h2 { font-size: 32px; line-height: 36px; }
+  footer.site .cols { grid-template-columns: 1fr 1fr; padding-top: 48px; }
+  footer.site .about { grid-column: 1 / -1; }
+}
+main[tabindex="-1"]:focus { outline: none; }

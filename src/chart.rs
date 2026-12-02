@@ -2006,6 +2006,73 @@ mod tests {
         }
     }
 
+    /// The pictures on the GitHub Pages site (site/img), drawn by the bot's own renderers.
+    /// SITE_COVERS names a folder of 1.jpg..9.jpg album covers in the order of ALBUMS below.
+    #[test]
+    #[ignore = "writes site/img"]
+    fn site_pictures() {
+        use crate::graph::{Heading, bars, heatmap};
+        const ALBUMS: [(&str, &str, u32); 9] = [
+            ("Radiohead", "OK Computer", 402), ("Björk", "Homogenic", 300), ("Portishead", "Dummy", 254),
+            ("Massive Attack", "Mezzanine", 198), ("Boards of Canada", "Music Has the Right to Children", 176),
+            ("Björk", "Vespertine", 151), ("Cocteau Twins", "Heaven or Las Vegas", 133), ("Slowdive", "Souvlaki", 120),
+            ("My Bloody Valentine", "Loveless", 97),
+        ];
+        let covers = std::env::var("SITE_COVERS").expect("SITE_COVERS");
+        let out = concat!(env!("CARGO_MANIFEST_DIR"), "/site/img");
+        std::fs::create_dir_all(out).unwrap();
+        let tiles = ALBUMS
+            .iter()
+            .enumerate()
+            .map(|(i, (artist, album, plays))| {
+                let bytes = std::fs::read(format!("{covers}/{}.jpg", i + 1)).unwrap();
+                let pixels = crate::draw::decode_cover("image/jpeg", &bytes).unwrap();
+                Tile { lines: vec![(*artist).into(), (*album).into()], plays: *plays, image: Some(CoverImage::new(pixels, 300)) }
+            })
+            .collect();
+        let (c, _) = parse(Kind::Album, "3x3");
+        std::fs::write(format!("{out}/chart.png"), render(&c, tiles).unwrap()).unwrap();
+
+        let tiers: Vec<Vec<String>> = [
+            &["Radiohead", "Björk", "Portishead", "Massive Attack"][..],
+            &["Boards of Canada", "Cocteau Twins", "Slowdive"],
+            &["Broadcast", "Stereolab", "Grouper"],
+            &["Duster", "Hood", "Movietone"],
+            &["Flying Saucer Attack", "Bark Psychosis"],
+            &["Seefeel"],
+        ]
+        .iter()
+        .map(|t| t.iter().map(|s| (*s).to_owned()).collect())
+        .collect();
+        std::fs::write(format!("{out}/iceberg.png"), crate::iceberg::render("zoltrons", "all time", &tiers).unwrap()).unwrap();
+
+        let years: Vec<(String, u64)> =
+            [(2019, 4120), (2020, 9310), (2021, 11240), (2022, 8705), (2023, 12980), (2024, 15433), (2025, 17011), (2026, 18204)]
+                .iter()
+                .map(|(y, n)| (y.to_string(), *n))
+                .collect();
+        let head = Heading { kicker: "Plays per year", title: "zoltrons", label: "all time · 97,003 plays" };
+        std::fs::write(format!("{out}/growth.png"), bars(&head, &years).unwrap()).unwrap();
+        let decades: Vec<(String, u64)> =
+            [("1960s", 1830), ("1970s", 6420), ("1980s", 11902), ("1990s", 38711), ("2000s", 21307), ("2010s", 11486), ("2020s", 5347)]
+                .iter()
+                .map(|(d, n)| ((*d).to_owned(), *n))
+                .collect();
+        let head = Heading { kicker: "Plays by release decade", title: "zoltrons", label: "all time · 97,003 plays" };
+        std::fs::write(format!("{out}/decades.png"), bars(&head, &decades).unwrap()).unwrap();
+
+        let mut grid = [[0u32; 24]; 7];
+        for (d, row) in grid.iter_mut().enumerate() {
+            for (h, v) in row.iter_mut().enumerate() {
+                // Commute, work afternoons and late evenings, more on weekends.
+                let base = match h { 0..=1 => 6, 2..=7 => 0, 8..=9 => 14, 10..=16 => 9, 17..=19 => 12, _ => 18 };
+                *v = base + if d >= 5 && h >= 11 { 8 } else { 0 } + ((d * 5 + h * 3) % 5) as u32;
+            }
+        }
+        let clock = Heading { kicker: "When you listen", title: "zoltrons", label: "Europe/Istanbul" };
+        std::fs::write(format!("{out}/clock.png"), heatmap(&clock, &grid).unwrap()).unwrap();
+    }
+
     #[test]
     fn square_cover_stays_centered_and_is_scaled_once() {
         use resvg::tiny_skia::{Paint, Rect};

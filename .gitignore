@@ -5,3 +5,4 @@
 # Internal reports, not published
 docs/*
 !docs/how-it-works.md
+.playwright-mcp/

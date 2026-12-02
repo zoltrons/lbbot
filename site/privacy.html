@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lbbot privacy policy for ListenBrainz users on Discord</title>
+<meta name="description" content="Read what lbbot stores when you connect ListenBrainz to Discord, who can see your play counts, what goes into the logs and how to delete your bot account.">
+<link rel="canonical" href="https://zoltrons.github.io/lbbot/privacy.html">
+<link rel="icon" type="image/png" href="img/lbbot-64.png">
+<link rel="apple-touch-icon" href="img/lbbot-180.png">
+<meta name="theme-color" content="#24204a">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="lbbot">
+<meta property="og:title" content="Privacy and data storage in lbbot">
+<meta property="og:description" content="See where lbbot gets your listening data, which play counts it shares and what happens when you delete your account.">
+<meta property="og:url" content="https://zoltrons.github.io/lbbot/privacy.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Instrument+Serif&display=swap">
+<link rel="stylesheet" href="base.css">
+<style>
+  .policy { padding-top: 64px; margin-left: auto; margin-right: auto; }
+  .policy h1 { font: 400 56px/60px var(--serif); letter-spacing: -.02em; margin: 0 0 16px; }
+  .policy .lead { font-size: 18px; line-height: 28px; color: var(--soft); margin: 0 0 32px; }
+  .policy h2 { font-size: 32px; line-height: 36px; margin: 64px 0 16px; }
+  .policy h3 { font-size: 18px; line-height: 28px; font-weight: 500; margin: 32px 0 8px; }
+  .policy p { margin: 0 0 16px; }
+  .short { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px 24px 8px; }
+  .policy .short h2 { margin: 0 0 8px; font: 500 18px/28px "Instrument Sans", "Helvetica Neue", Arial, sans-serif; letter-spacing: 0; }
+  .policy .toc { columns: 2; column-gap: 32px; margin-top: 32px; }
+  /* Wide screens: the contents stay in view in a column to the right of the text. */
+  @media (min-width: 1200px) {
+    .policy { max-width: calc(44rem + 96px + 280px); display: grid; grid-template-columns: minmax(0, 44rem) 280px; column-gap: 96px; align-items: start; }
+    .policy > * { grid-column: 1; }
+    .policy > nav { grid-column: 2; grid-row: 1 / span 99; position: sticky; top: 104px; }
+    .policy .toc { columns: 1; margin: 0; padding: 0 0 0 20px; list-style: none; border-left: 1px solid var(--line); }
+  }
+  @media (max-width: 640px) { .policy { padding-top: 48px; } .policy h1 { font-size: 44px; line-height: 48px; } .policy .toc { columns: 1; } }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="topbar"><div class="wrap"><nav class="top" aria-label="Main">
+  <a class="logo" href="./"><img src="img/lbbot.webp" alt="" width="32" height="32">lbbot</a>
+  <div class="links">
+    <a href="./#pictures" class="hide">Charts and stats</a>
+    <a href="./#commands">Commands</a>
+    <a href="privacy.html" class="hide" aria-current="page">Privacy</a>
+    <a class="gh" href="https://github.com/zoltrons/lbbot" aria-label="lbbot on GitHub"><svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span class="stars" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 01.673.418l1.882 3.815 4.21.612a.75.75 0 01.416 1.279l-3.046 2.97.719 4.192a.75.75 0 01-1.088.791L8 12.347l-3.766 1.98a.75.75 0 01-1.088-.79l.72-4.194L.818 6.374a.75.75 0 01.416-1.28l4.21-.611L7.327.668A.75.75 0 018 .25z"/></svg><span></span></span></a>
+    <a class="btn main nav-cta" href="https://discord.com/oauth2/authorize?client_id=1575552236925493248">Add to Discord</a>
+  </div>
+</nav></div></div>
+
+<main class="wrap" id="main" tabindex="-1">
+<article class="policy prose">
+  <h1>lbbot privacy policy</h1>
+  <p class="lead">This policy covers the lbbot code published on GitHub. If someone else runs the copy you use, they control that server and its logs.</p>
+
+  <section class="short" aria-labelledby="short">
+    <h2 id="short">Privacy at a glance</h2>
+    <ul>
+      <li>lbbot copies your public ListenBrainz history so it can count plays and make charts.</li>
+      <li>The database uses a keyed hash in place of your Discord ID. The bot doesn't save your messages.</li>
+      <li>The bot deletes your ListenBrainz token once it verifies the import.</li>
+      <li><code>/privacy</code> hides you from global rankings, and running it again shows you.</li>
+      <li>Run <code>/remove confirm:True</code> or <code>,remove confirm</code> to erase your bot account and its data.</li>
+    </ul>
+  </section>
+
+  <nav aria-label="On this page"><ul class="toc">
+    <li><a href="#stores">Account and listening data</a></li>
+    <li><a href="#sources">Data from ListenBrainz and Discord</a></li>
+    <li><a href="#visible">What other people can see</a></li>
+    <li><a href="#sends">Data sent to other services</a></li>
+    <li><a href="#logs">Logs and command timings</a></li>
+    <li><a href="#kept">How long the bot keeps data</a></li>
+    <li><a href="#delete">How to delete your data</a></li>
+  </ul></nav>
+
+  <h2 id="stores">Account and listening data</h2>
+  <p>The bot stores account and listening data in a single PostgreSQL database.</p>
+
+  <h3>Data from /login</h3>
+  <ul>
+    <li>A keyed hash of your Discord user ID. The database never holds the ID itself. Without the bot's secret key, someone with a copy of the database can't use the hash to look up your Discord ID.</li>
+    <li>Your username on ListenBrainz.</li>
+    <li>Your encrypted ListenBrainz token (see <a href="https://github.com/zoltrons/lbbot/blob/main/SECURITY.md">SECURITY.md</a>) and the pending export ID. The bot deletes both once it verifies the import. If the import fails, it keeps the encrypted token so you can retry with <code>,update</code>. Deleting your account clears the token too.</li>
+  </ul>
+  <p>The bot reports the result in a reply to <code>/login</code>. After 15 minutes it uses a direct message. It keeps your Discord ID in memory just long enough to send that message.</p>
+
+  <h3>Your imported history and settings</h3>
+  <p>After login, the bot downloads your ListenBrainz history. It saves the following in your account.</p>
+  <ul>
+    <li>The time, track and album for each listen. The bot uses internal IDs for the track and album and compresses the listens in chunks.</li>
+    <li>How many times you've played each artist, album and track.</li>
+    <li>The time of your latest listen and the number of listens stored. The bot also records whether the download finished.</li>
+    <li>Your <code>/privacy</code> setting.</li>
+    <li>The time zone you chose with <code>/timezone</code>, if you set one.</li>
+    <li>Your last all-time <code>,obscurity</code> score, if you've run it. The score is from 0 to 100.</li>
+  </ul>
+  <p>Accounts use the same tables for artist, album and track names. Those tables also have music metadata such as MusicBrainz IDs, track lengths and release dates. They contain no personal data.</p>
+
+  <h3>Server membership and prefixes</h3>
+  <p>For each server where the bot sees you, it saves your display name alongside a link to your account and a keyed hash of the server ID. PostgreSQL holds entries only for members who have logged in. During a refresh, the bot keeps the incoming member list in memory until it can replace the saved list. It also saves any custom prefix under the hashed server ID.</p>
+  <p>The bot reads messages only to check for the prefix and command name. It doesn't save them.</p>
+
+  <h2 id="sources">Data from ListenBrainz and Discord</h2>
+  <p>ListenBrainz is the bot's only source for listening history. Anyone can see your listens on listenbrainz.org, including people who don't use lbbot.</p>
+  <p>Discord supplies your server membership and display names.</p>
+
+  <h2 id="visible">What other people can see</h2>
+  <p>Once you've logged in, people in your servers can run <code>,w</code>, <code>,wa</code> and <code>,wt</code> to see your play counts for an artist, album or track next to your server display name.</p>
+  <p>In global rankings, anyone using the bot can see your ListenBrainz username and play counts with <code>,gw</code>, <code>,gwa</code> and <code>,gwt</code>. Use <code>/privacy</code> to hide from those rankings. You still appear in your own servers' lists.</p>
+  <p>If you've run <code>,obscurity</code> for all time, people in your servers can use it to see your score beside your display name. <code>,servericeberg</code> adds up members' plays to show the server's top artists without naming any members.</p>
+  <p>Once an hour, the bot picks a random user and sets its avatar to a cover from that user's recent or top albums. It only picks people who have listened in the past 30 days and have left <code>/privacy</code> off. The avatar shows just the cover.</p>
+
+  <h2 id="sends">Data sent to other services</h2>
+  <ul>
+    <li>The bot sends ListenBrainz your username to read your listens and stats. It uses your token to validate your account and to request, check and download your export. For track metadata it sends track and artist names or MusicBrainz IDs with the operator's token. Popularity lookups send only MusicBrainz IDs.</li>
+    <li>For covers, artist photos and tags, the bot sends artist, album and track names to MusicBrainz, the Cover Art Archive, Apple Music (including iTunes search) and Tidal. Those requests contain no information about you.</li>
+    <li>The bot sends Discord its replies and avatar.</li>
+  </ul>
+
+  <h2 id="logs">Logs and command timings</h2>
+  <p>The bot writes logs to standard output. Whoever runs it decides how long to keep them. For a text command, a log entry has the command name and a short keyed hash of your Discord user ID. It omits the text you typed and the bot's reply. Background jobs log your internal user number. When the avatar changes, the bot logs the selected album and ListenBrainz username. Both are public on ListenBrainz.</p>
+  <p>The operator can use the optional MCP server to read recent log lines and see how long recent commands and requests took. The in-memory records include the same information as the logs, plus command names, request routes and the first words of database queries. The routes use placeholders for IDs, usernames and tokens. A restart clears these records.</p>
+
+  <h2 id="kept">How long the bot keeps data</h2>
+  <p>The bot keeps your account data until you delete it, even if you stop using it. When a server removes the bot, the bot deletes that server's member list and prefix.</p>
+  <p>The bot downloads exports to an unlinked temporary file. The operating system reclaims it when the bot closes the file or exits. Covers, photos and tags stay in memory for up to 24 hours, or until the bot restarts. Slash command suggestions show your top artists, albums and tracks with play counts. The bot keeps those suggestions in memory for up to 20 minutes and clears them right away if you run <code>/remove</code> or log in again with <code>/login</code>.</p>
+
+  <h2 id="delete">How to delete your data</h2>
+  <p>Run <code>/remove confirm:True</code> or <code>,remove confirm</code>. The bot immediately deletes your account, listening history, play counts and server memberships. It also deletes your token if it still has it. If the bot is linking your account or updating your history, it asks you to try again once that finishes.</p>
+  <p>If you log in with another ListenBrainz account, the bot clears the old account's history and <code>,obscurity</code> score.</p>
+  <p><code>/remove</code> leaves the logs in place. Ask the person running the bot to delete them.</p>
+  <p>You can revoke or regenerate your token at <a href="https://listenbrainz.org/settings/">listenbrainz.org/settings</a> to stop the old token working anywhere. Once the bot has verified the import, it deletes its copy of the token and reads only your public listens.</p>
+  <p>If you add older listens to ListenBrainz and want the bot to download your history again, run <code>/login</code>.</p>
+</article>
+</main>
+
+<footer class="site">
+  <div class="wrap">
+    <div class="cols">
+      <div class="about">
+        <a class="logo" href="./"><img src="img/lbbot.webp" alt="" width="32" height="32">lbbot</a>
+        <p>A free, open-source Discord bot for your ListenBrainz history.</p>
+        <a class="btn main" href="https://discord.com/oauth2/authorize?client_id=1575552236925493248">Add to Discord</a>
+      </div>
+      <div><h2>Using lbbot</h2><ul>
+        <li><a href="./#pictures">Charts and stats</a></li>
+        <li><a href="./#commands">Commands</a></li>
+        <li><a href="privacy.html">Privacy policy</a></li>
+      </ul></div>
+      <div><h2>Code and links</h2><ul>
+        <li><a href="https://github.com/zoltrons/lbbot">Source code</a></li>
+        <li><a href="https://github.com/zoltrons/lbbot/issues">Open an issue</a></li>
+        <li><a href="https://listenbrainz.org">ListenBrainz</a></li>
+      </ul></div>
+    </div>
+    <p class="fine">lbbot is independent of MetaBrainz and Discord. The Cover Art Archive supplies album art. The chat demo uses <a href="https://github.com/skyra-project/discord-components">discord-components</a>.</p>
+  </div>
+</footer>
+<script src="site.js" defer></script>
+</body>
+</html>
