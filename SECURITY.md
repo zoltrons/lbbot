@@ -31,7 +31,7 @@ Display names in each server are stored in plain text, because WhoKnows lists sh
 - Names from ListenBrainz are cut to 512 characters before they reach the database.
 - Requests to ListenBrainz follow its `X-RateLimit-*` headers, and requests to MusicBrainz are limited to one per second, so the bot doesn't get its IP blocked.
 - `/prefix` and `/refreshmembers` require the Manage Server permission, which Discord enforces. Deleting data requires an explicit confirmation.
-- The Docker image runs the bot as the unprivileged `nobody` user. The provided `docker-compose.yml` also gives it a read-only file system, drops all Linux capabilities and blocks privilege escalation. Its only writable directory is `/tmp`, for export downloads, which are created readable by that user only.
+- The Docker image is distroless: no shell or package manager, and the bot runs as the unprivileged `nonroot` user (65532). The provided `docker-compose.yml` also gives it a read-only file system, drops all Linux capabilities and blocks privilege escalation. Its only writable directories are `/tmp`, for export downloads, which are created readable by that user only, and `/var/lib/lbbot`, for the telemetry snapshot.
 - Logs don't contain Discord ids, command text or replies.
 - Secrets come only from environment variables. `.env` is listed in `.gitignore`. The bot checks `LB_TOKEN` with ListenBrainz at startup and refuses to start if ListenBrainz says it is invalid. If ListenBrainz can't be reached, it logs a warning and starts anyway.
 

@@ -144,9 +144,7 @@ impl Db {
                     if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
                         continue;
                     }
-                    for e in entries.iter_mut().filter(|e| e.ts < newest) {
-                        e.source = 0;
-                    }
+                    trim_sources(&mut entries, newest);
                     let trimmed = history::encode(&entries);
                     if trimmed.len() < data.len() {
                         sqlx::query("UPDATE history SET data = $3 WHERE user_id = $1 AND seq = $2")
@@ -875,7 +873,8 @@ impl Db {
         };
         history::mark_repeats(&[earlier, pending.clone()].concat(), &mut entries);
         pending.extend_from_slice(&entries);
-        trim_sources(&mut pending);
+        let newest = pending.last().map_or(i64::MIN, |e| e.ts);
+        trim_sources(&mut pending, newest);
         let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
         for (batch, chunks) in chunks.chunks(32).enumerate() {
             let start = seq + (batch * 32) as i32;
@@ -1289,8 +1288,7 @@ impl Db {
 
 /// Only the newest second's sources are read back (`reconcile_overlap`); older ones made up 41% of a stored
 /// history (prod, Dec 2026), as a random 64-bit fingerprint per listen. A zero costs next to nothing compressed.
-fn trim_sources(entries: &mut [Entry]) {
-    let newest = entries.last().map_or(i64::MIN, |e| e.ts);
+fn trim_sources(entries: &mut [Entry], newest: i64) {
     for e in entries.iter_mut().filter(|e| e.ts < newest) {
         e.source = 0;
     }
