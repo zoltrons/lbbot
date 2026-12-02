@@ -175,7 +175,8 @@ impl Db {
                     }
                 };
                 // Chunks go newest first, so the first one with listens holds the newest second.
-                let Some(newest) = *newest.get_or_insert_with(|| entries.last().map(|e| e.ts)) else { continue };
+                let Some(last) = entries.last() else { continue };
+                let newest = *newest.get_or_insert(last.ts);
                 if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
                     continue;
                 }
@@ -2010,6 +2011,14 @@ mod tests {
         sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
         db.trim_stored_sources().await?;
         assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+
+        // An empty newest chunk doesn't stop the older ones from being trimmed.
+        sqlx::query("UPDATE history SET data = $2 WHERE user_id = $1 AND seq = 0").bind(u).bind(history::encode(&full)).execute(&db.0).await?;
+        sqlx::query("INSERT INTO history (user_id, seq, data) VALUES ($1, 1, $2)").bind(u).bind(history::encode(&[])).execute(&db.0).await?;
+        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
+        db.trim_stored_sources().await?;
+        assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
+        sqlx::query("DELETE FROM history WHERE user_id = $1 AND seq = 1").bind(u).execute(&db.0).await?;
 
         // A chunk that doesn't decode is left alone instead of stopping the bot from starting.
         sqlx::query("UPDATE history SET data = '\\x02ff' WHERE user_id = $1 AND seq = 0").bind(u).execute(&db.0).await?;

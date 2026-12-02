@@ -167,19 +167,22 @@ async fn main() -> Result<()> {
     result
 }
 
-/// Log lines for stdout. twilight's REST spans (`request`, `response`) and its rate limiter's events carry the raw
-/// path, which for interaction replies holds a live token: those that have a `path` field are left out, and events
-/// inside the spans (e.g. a rate limit) print without it.
+/// Log lines for stdout. twilight's REST spans and rate limiter events carry the raw request path, which for
+/// interaction replies holds a live token: every `path` field prints as its route, with ids and tokens replaced, as
+/// telemetry stores it. Nothing is filtered out, so RUST_LOG directives on those spans keep working.
 fn stdout_layer<S, W>(filter: EnvFilter, writer: W) -> impl tracing_subscriber::Layer<S>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + 'static,
 {
-    use tracing_subscriber::filter::FilterExt as _;
-    let no_rest_spans = tracing_subscriber::filter::filter_fn(|meta| {
-        !(meta.target().starts_with("twilight_http") && meta.fields().field("path").is_some())
-    });
-    tracing_subscriber::fmt::layer().with_writer(writer).with_filter(filter.and(no_rest_spans))
+    use tracing_subscriber::field::MakeExt as _;
+    let fields = tracing_subscriber::fmt::format::debug_fn(|w, field, value| match field.name() {
+        "message" => write!(w, "{value:?}"),
+        "path" => write!(w, "path={}", telemetry::route(format!("{value:?}").trim_matches('"'))),
+        name => write!(w, "{name}={value:?}"),
+    })
+    .delimited(" ");
+    tracing_subscriber::fmt::layer().fmt_fields(fields).with_writer(writer).with_filter(filter)
 }
 
 /// Every 5 minutes: drops what is past the retention, then saves, so a crash loses at most that much (shutdown
@@ -454,14 +457,15 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
             // What twilight's rate limiter does when Discord answers 429 to an interaction follow-up.
-            let _span = tracing::info_span!(target: "twilight_http_ratelimiting::actor", "response", method = "POST", path = "webhooks/1/SENTINEL-TOKEN").entered();
+            let _span = tracing::info_span!(target: "twilight_http_ratelimiting::actor", "response", method = "POST", path = format!("webhooks/1234567890/SENTINEL{}", "x".repeat(60))).entered();
             tracing::info!(target: "twilight_http_ratelimiting::actor", "exhausted");
             // At RUST_LOG=debug the rate limiter also logs the path as a field of its own.
-            tracing::debug!(target: "twilight_http_ratelimiting::actor", path = "webhooks/1/SENTINEL-TOKEN", "permitted");
+            tracing::debug!(target: "twilight_http_ratelimiting::actor", path = format!("webhooks/1234567890/SENTINEL{}", "x".repeat(60)), "permitted");
         });
         let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("exhausted"), "{out}");
-        assert!(!out.contains("SENTINEL-TOKEN"), "{out}");
+        assert!(!out.contains("SENTINEL"), "{out}");
+        assert!(out.contains("path=webhooks/{id}/{token}") && out.contains("permitted"), "{out}");
     }
     use std::time::{Duration, Instant};
     use twilight_model::{gateway::payload::incoming::GuildDelete, id::Id};

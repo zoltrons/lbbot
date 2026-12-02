@@ -253,15 +253,21 @@ impl Recorder {
     }
 
     fn load(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        // A snapshot within the record caps decodes to well under this; a bigger one fails to load (and is
+        // replaced by the next save) instead of filling memory at every start.
+        self.load_within(path, 256 << 20)
+    }
+
+    fn load_within(&self, path: &std::path::Path, max_decoded: u64) -> anyhow::Result<()> {
         let file = match std::fs::File::open(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             file => file?,
         };
-        // A snapshot within the record caps decodes to well under this; a bigger one fails to load (and is
-        // replaced by the next save) instead of filling memory at every start.
-        const MAX_DECODED: u64 = 256 << 20;
-        let json = std::io::BufReader::new(std::io::Read::take(zstd::Decoder::new(file)?, MAX_DECODED));
-        let mut saved: Snapshot = anyhow::Context::context(serde_json::from_reader(json), "telemetry snapshot unreadable or over 256 MiB")?;
+        // One byte over the cap: a snapshot that reaches it is too big, not cut short to look complete.
+        let mut json = std::io::BufReader::new(std::io::Read::take(zstd::Decoder::new(file)?, max_decoded + 1));
+        let parsed: Result<Snapshot, _> = serde_json::from_reader(&mut json);
+        anyhow::ensure!(json.get_ref().limit() > 0, "telemetry snapshot is over {max_decoded} bytes");
+        let mut saved = anyhow::Context::context(parsed, "telemetry snapshot unreadable")?;
         let oldest = Timestamp::now() - RETENTION;
         saved.logs.retain(|l| l.at >= oldest);
         saved.spans.retain(|s| s.at >= oldest);
@@ -542,6 +548,16 @@ mod tests {
         assert_eq!(ids, [41, 1], "older than 48 h dropped, saved before this run's");
         assert_eq!(after.state.lock().unwrap().logs.len(), 1);
         assert!(after.next_id.load(std::sync::atomic::Ordering::Relaxed) > 99, "new ids don't collide with saved spans or traces");
+        // One that decodes past the cap is refused whole, even if what fits is a valid snapshot plus padding.
+        let mut padded = Vec::new();
+        let mut encoder = zstd::Encoder::new(&mut padded, 3)?;
+        std::io::Write::write_all(&mut encoder, b"{\"logs\":[],\"spans\":[]}")?;
+        std::io::Write::write_all(&mut encoder, &[b' '; 100])?;
+        std::io::Write::write_all(&mut encoder, b"junk")?;
+        encoder.finish()?;
+        std::fs::write(&path, padded)?;
+        assert!(fresh().load_within(&path, 110).is_err(), "junk past the cap must not pass as the end");
+        std::fs::remove_file(&path)?;
         // A first start has nothing to load.
         fresh().load(&path)?;
         Ok(())
