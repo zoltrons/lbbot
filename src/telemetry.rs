@@ -1,8 +1,7 @@
 //! In-memory telemetry: a `tracing` layer keeps the latest log lines and the duration of every span
 //! (commands, Discord and outside HTTP requests, database queries) for the MCP server to read.
 //!
-//! shortcut: everything lives in two ring buffers and is lost on restart; stdout logs stay the
-//! durable record. Upgrade to an OTLP exporter if history beyond the buffers is needed.
+//! The buffers keep [`RETENTION`] and survive restarts through a zstd snapshot ([`save`], [`load`]).
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -12,16 +11,19 @@ use std::{
 };
 
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{Event, Level, Subscriber, field::{Field, Visit}, span};
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
-const MAX_LOGS: usize = 5_000;
-const MAX_SPANS: usize = 20_000;
+/// How long logs and spans are kept, across restarts.
+pub const RETENTION: Duration = Duration::from_secs(48 * 3600);
+// Memory guards for a busy 48 h: a span takes ~250 bytes, so at most ~50 MB.
+const MAX_LOGS: usize = 50_000;
+const MAX_SPANS: usize = 200_000;
 /// What the recorder keeps, independent of RUST_LOG: sqlx logs every query's time at debug.
 pub const FILTER: &str = "info,sqlx::query=debug,rmcp=warn";
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Log {
     pub at: Timestamp,
     pub level: String,
@@ -33,7 +35,7 @@ pub struct Log {
     pub span: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SpanRecord {
     pub id: u64,
     pub parent: Option<u64>,
@@ -175,11 +177,79 @@ pub fn route(path: &str) -> String {
     segments.join("/")
 }
 
-fn push<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
-    if queue.len() == max {
+fn push<T>(queue: &mut VecDeque<T>, item: T, max: usize, at: impl Fn(&T) -> Timestamp) {
+    let oldest = Timestamp::now() - RETENTION;
+    while queue.len() >= max || queue.front().is_some_and(|first| at(first) < oldest) {
         queue.pop_front();
     }
     queue.push_back(item);
+}
+
+fn push_log(state: &mut State, log: Log) {
+    push(&mut state.logs, log, MAX_LOGS, |l| l.at);
+}
+
+fn push_span(state: &mut State, span: SpanRecord) {
+    push(&mut state.spans, span, MAX_SPANS, |s| s.at);
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    logs: VecDeque<Log>,
+    spans: VecDeque<SpanRecord>,
+}
+
+/// Writes the buffers to `path` (zstd JSON), through a temporary file so a crash never leaves half a snapshot.
+pub fn save(path: &std::path::Path) -> anyhow::Result<()> {
+    recorder().save(path)
+}
+
+/// Puts a saved snapshot's last [`RETENTION`] in front of what this run recorded. Call it before the subscriber
+/// starts, so ids given out in this run come after the saved ones.
+pub fn load(path: &std::path::Path) -> anyhow::Result<()> {
+    recorder().load(path)
+}
+
+impl Recorder {
+    fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let snapshot = {
+            let state = self.state.lock().unwrap();
+            Snapshot { logs: state.logs.clone(), spans: state.spans.clone() }
+        };
+        let json = serde_json::to_vec(&snapshot)?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, zstd::encode_all(&json[..], 3)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    fn load(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let bytes = match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            bytes => bytes?,
+        };
+        let mut saved: Snapshot = serde_json::from_slice(&zstd::decode_all(&bytes[..])?)?;
+        let oldest = Timestamp::now() - RETENTION;
+        saved.logs.retain(|l| l.at >= oldest);
+        saved.spans.retain(|s| s.at >= oldest);
+        let last_id = saved.spans.iter().map(|s| s.id.max(s.trace)).max().unwrap_or(0);
+        self.next_id.fetch_max(last_id + 1, std::sync::atomic::Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap();
+        for log in std::mem::take(&mut state.logs) {
+            saved.logs.push_back(log);
+        }
+        for span in std::mem::take(&mut state.spans) {
+            saved.spans.push_back(span);
+        }
+        while saved.logs.len() > MAX_LOGS {
+            saved.logs.pop_front();
+        }
+        while saved.spans.len() > MAX_SPANS {
+            saved.spans.pop_front();
+        }
+        (state.logs, state.spans) = (saved.logs, saved.spans);
+        Ok(())
+    }
 }
 
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
@@ -247,7 +317,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
                 ms,
                 error: warn,
             };
-            push(&mut state.spans, record, MAX_SPANS);
+            push_span(&mut state, record);
             if !warn {
                 return;
             }
@@ -260,7 +330,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             let _ = write!(message, " {}", fields.text);
         }
         let log = Log { at: now, level: meta.level().to_string(), target: meta.target().to_owned(), message, trace, span: current };
-        push(&mut state.logs, log, MAX_LOGS);
+        push_log(&mut state, log);
     }
 
     fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
@@ -277,7 +347,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             ms: open.start.elapsed().as_secs_f64() * 1000.0,
             error: open.error,
         };
-        push(&mut recorder().state.lock().unwrap().spans, record, MAX_SPANS);
+        push_span(&mut recorder().state.lock().unwrap(), record);
     }
 }
 
@@ -391,6 +461,34 @@ mod tests {
         assert_eq!(route("/1/user/some user/listens"), "/1/user/{user}/listens");
         assert_eq!(route("/ws/2/release-group/0383dadf-2a4e-4d10-a46a-e9e041da8eb3"), "/ws/2/release-group/{mbid}");
         assert_eq!(route("/"), "/");
+    }
+
+    #[test]
+    fn a_snapshot_keeps_48_hours_across_a_restart() -> anyhow::Result<()> {
+        let fresh = || Recorder { state: Mutex::default(), started: Instant::now(), next_id: 1.into() };
+        let span = |id, at| SpanRecord {
+            id, parent: None, trace: id, name: "command".into(), label: "np".into(), fields: String::new(), at, ms: 1.0, error: false,
+        };
+        let path = std::env::temp_dir().join(format!("lbbot-telemetry-test-{}.zst", std::process::id()));
+        let before = fresh();
+        {
+            let mut state = before.state.lock().unwrap();
+            state.spans.push_back(span(7, Timestamp::now() - RETENTION - Duration::from_secs(60)));
+            state.spans.push_back(span(41, Timestamp::now()));
+            state.logs.push_back(Log { at: Timestamp::now(), level: "WARN".into(), target: "t".into(), message: "m".into(), trace: Some(41), span: None });
+        }
+        before.save(&path)?;
+        let after = fresh();
+        after.state.lock().unwrap().spans.push_back(span(1, Timestamp::now()));
+        after.load(&path)?;
+        std::fs::remove_file(&path)?;
+        let ids: Vec<u64> = after.state.lock().unwrap().spans.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [41, 1], "older than 48 h dropped, saved before this run's");
+        assert_eq!(after.state.lock().unwrap().logs.len(), 1);
+        assert!(after.next_id.load(std::sync::atomic::Ordering::Relaxed) > 41, "new ids don't collide with saved ones");
+        // A first start has nothing to load.
+        fresh().load(&path)?;
+        Ok(())
     }
 
     #[test]

@@ -39,11 +39,21 @@ fn var(name: &str) -> Result<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Where the MCP server's logs and timings survive restarts; unset keeps them in memory only.
+    let telemetry_file = env::var_os("TELEMETRY_FILE").map(std::path::PathBuf::from);
+    // Before the subscriber starts, so this run's span ids follow the saved ones.
+    let loaded = telemetry_file.as_deref().map(telemetry::load);
     // RUST_LOG picks what goes to stdout; telemetry keeps its own fixed set for the MCP server.
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())))
         .with(telemetry::layer().with_filter(EnvFilter::new(telemetry::FILTER)))
         .init();
+    if let Some(Err(e)) = loaded {
+        tracing::warn!(error = ?e, "couldn't load saved telemetry");
+    }
+    if let Some(path) = telemetry_file.clone() {
+        tokio::spawn(save_telemetry_loop(path));
+    }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let token = var("DISCORD_TOKEN")?;
@@ -137,7 +147,7 @@ async fn main() -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(not(unix))]
     let terminate = std::future::pending::<Option<()>>();
-    tokio::select! {
+    let result = tokio::select! {
         signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
         _ = async {
             #[cfg(unix)]
@@ -145,9 +155,31 @@ async fn main() -> Result<()> {
             #[cfg(not(unix))]
             let _ = terminate.await;
         } => Ok(()),
-        task = tasks.join_next() => {
+        // A closure, so a failing shard's error still reaches the telemetry save below.
+        task = tasks.join_next() => (|| -> Result<()> {
             task.context("no Discord gateway shards")???;
-            anyhow::bail!("Discord gateway shard stopped");
+            anyhow::bail!("Discord gateway shard stopped")
+        })(),
+    };
+    if let Some(path) = telemetry_file
+        && let Err(e) = telemetry::save(&path)
+    {
+        tracing::warn!(error = ?e, "couldn't save telemetry");
+    }
+    result
+}
+
+/// Every 5 minutes, so a crash loses at most that much; shutdown saves the rest.
+async fn save_telemetry_loop(path: std::path::PathBuf) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(300));
+    every.tick().await;
+    loop {
+        every.tick().await;
+        let path = path.clone();
+        match tokio::task::spawn_blocking(move || telemetry::save(&path)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = ?e, "couldn't save telemetry"),
+            Err(e) => tracing::warn!(error = ?e, "telemetry save task failed"),
         }
     }
 }

@@ -5,12 +5,13 @@ services:
     image: ghcr.io/zoltrons/lbbot:latest
     build: .
     restart: unless-stopped
-    # The bot only needs to write export downloads to /tmp.
+    # The bot only writes export downloads to /tmp and its telemetry snapshot to /var/lib/lbbot.
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     volumes:
       - exports:/tmp
+      - telemetry:/var/lib/lbbot
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN}
       TOKEN_KEY: ${TOKEN_KEY}
@@ -21,6 +22,8 @@ services:
       MCP_TOKEN: ${MCP_TOKEN:-}
       MCP_ADDR: 0.0.0.0:8787
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      # The MCP server's logs and timings, kept 48 h across restarts.
+      TELEMETRY_FILE: /var/lib/lbbot/telemetry.zst
     # Only the VPS itself can reach it; connect through an SSH tunnel (see README).
     ports:
       - "127.0.0.1:8787:8787"
@@ -47,3 +50,4 @@ services:
 volumes:
   pgdata:
   exports:
+  telemetry:

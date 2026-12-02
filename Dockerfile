@@ -12,5 +12,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fonts-dejavu-core fonts-wqy-zenhei && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/lbbot /usr/local/bin/lbbot
+# A new named volume copies this directory's owner, so nobody can write the telemetry snapshot.
+RUN mkdir -p /var/lib/lbbot && chown nobody /var/lib/lbbot
 USER nobody
 CMD ["lbbot"]
