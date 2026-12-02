@@ -158,13 +158,20 @@ fn gateway_intents() -> Intents {
 
 const DESCRIPTION: &str = "Shows what you're listening to and who in your server listens to the same artist, album or track, from your ListenBrainz history. Start with /login.\n\nOpen source: https://github.com/zoltrons/lbbot";
 
-/// fmbot-style status: "/np · lbbot · N servers", refreshed every 10 minutes on every shard.
+/// fmbot-style status: "/np · lbbot · N servers · M users", refreshed every 10 minutes on every shard.
 async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<bot::Bot>) {
     // Let the shards connect and the GUILD_CREATE events arrive before the first count.
     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     loop {
         let servers = bot.guild_names.read().unwrap().len();
-        match UpdatePresence::new(vec![status(format!("/np · lbbot · {servers} servers"))], false, None, Status::Online) {
+        let users = match bot.db().user_count().await {
+            Ok(n) => format!(" · {}", bot::count(n, "user")),
+            Err(e) => {
+                tracing::warn!(error = ?e, "user count");
+                String::new()
+            }
+        };
+        match UpdatePresence::new(vec![status(format!("/np · lbbot · {}{users}", bot::count(servers, "server")))], false, None, Status::Online) {
             Ok(presence) => senders.iter().for_each(|s| {
                 let _ = s.command(&presence);
             }),

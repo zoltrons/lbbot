@@ -194,6 +194,10 @@ impl Db {
         Ok((users.len(), guilds.len()))
     }
 
+    pub async fn user_count(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&self.0).await?)
+    }
+
     pub async fn user_by_discord(&self, discord_id: i64) -> Result<Option<User>> {
         Ok(sqlx::query_as("SELECT * FROM users WHERE discord_hash = $1").bind(self.1.id(discord_id)).fetch_optional(&self.0).await?)
     }
