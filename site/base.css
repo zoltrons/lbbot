@@ -1,4 +1,15 @@
 /* Shared by index.html and privacy.html: tokens, type, the top bar, buttons, prose and the footer. */
+/* Self-hosted Instrument Sans (variable, cut to 400 to 600) and Instrument Serif, SIL OFL 1.1. The latin files keep only
+   Latin-1 and common punctuation (pyftsubset --unicodes=<the range below> --flavor=woff2), and Sans is then cut with
+   fonttools varLib.instancer <file> wght=400:600; the latin-ext files are Google Fonts' own. */
+@font-face { font-family: "Instrument Sans"; font-weight: 400 600; font-display: swap; src: url(fonts/instrument-sans-latin.woff2) format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2032-2033, U+2039-203A, U+20AC, U+2122, U+2190-2193, U+2212; }
+@font-face { font-family: "Instrument Sans"; font-weight: 400 600; font-display: swap; src: url(fonts/instrument-sans-latin-ext.woff2) format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: "Instrument Serif"; font-display: swap; src: url(fonts/instrument-serif-latin.woff2) format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2032-2033, U+2039-203A, U+20AC, U+2122, U+2190-2193, U+2212; }
+@font-face { font-family: "Instrument Serif"; font-display: swap; src: url(fonts/instrument-serif-latin-ext.woff2) format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF; }
 :root {
   /* ListenBrainz's own two colours: its purple (#353070), deepened for the page, and its orange (#eb743b) as the accent. */
   --page: #24204a; --card: #2c2858; --raised: #363166; --raised-hover: #403a73;

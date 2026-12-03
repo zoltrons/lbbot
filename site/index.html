@@ -32,9 +32,8 @@
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
 }
 </script>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Instrument+Serif&display=swap">
+<link rel="preload" href="fonts/instrument-serif-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/instrument-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="base.css">
 <!-- @skyra/discord-components-core 4.0.2 (MIT) with lit, bundled so the demo works without a CDN -->
 <script type="module" src="discord-components.js"></script>
@@ -308,14 +307,14 @@
       <p class="lead">Album charts, an iceberg of your artists, plays per year and the hours you listen most, from one week back to your first listen.</p>
     </div>
     <div class="prints">
-      <figure><a href="img/chart.png"><img src="img/chart.webp" width="900" height="900" alt="Nine album covers in a grid, with titles including OK Computer and Homogenic" loading="lazy"></a>
+      <figure><a href="img/chart.png"><picture><source type="image/jxl" srcset="img/chart-480.jxl 480w, img/chart-720.jxl 720w, img/chart.jxl 900w" sizes="auto, (min-width: 1200px) 40vw, (min-width: 961px) 58vw, 100vw"><source type="image/avif" srcset="img/chart-480.avif 480w, img/chart-720.avif 720w, img/chart.avif 900w" sizes="auto, (min-width: 1200px) 40vw, (min-width: 961px) 58vw, 100vw"><img src="img/chart.webp" srcset="img/chart-480.webp 480w, img/chart-720.webp 720w, img/chart.webp 900w" sizes="auto, (min-width: 1200px) 40vw, (min-width: 961px) 58vw, 100vw" width="900" height="900" alt="Nine album covers in a grid, with titles including OK Computer and Homogenic" loading="lazy" decoding="async"></picture></a>
         <figcaption><button class="key" disabled data-run=",c 3x3 week">,c 3x3 week</button>A 3x3 chart of the week's top albums.</figcaption></figure>
-      <figure><a href="img/iceberg.png"><img src="img/iceberg.webp" width="640" height="960" alt="Artist names on an iceberg, with Radiohead near the top and Seefeel deep underwater" loading="lazy"></a>
+      <figure><a href="img/iceberg.png"><picture><source type="image/avif" srcset="img/iceberg-427.avif 427w, img/iceberg.avif 640w" sizes="auto, (min-width: 1200px) 27vw, (min-width: 961px) 38vw, 100vw"><img src="img/iceberg.webp" srcset="img/iceberg-427.webp 427w, img/iceberg.webp 640w" sizes="auto, (min-width: 1200px) 27vw, (min-width: 961px) 38vw, 100vw" width="640" height="960" alt="Artist names on an iceberg, with Radiohead near the top and Seefeel deep underwater" loading="lazy" decoding="async"></picture></a>
         <figcaption><button class="key" disabled data-run=",iceberg">,iceberg</button>Artists with fewer ListenBrainz listeners are deeper in the iceberg.</figcaption></figure>
       <div class="more">
-        <figure><a href="img/growth.png"><img src="img/growth.webp" width="800" height="480" alt="A bar graph of plays per year from 2019 to 2026, rising to about 18,000 plays" loading="lazy"></a>
+        <figure><a href="img/growth.png"><picture><source type="image/avif" srcset="img/growth.avif"><img src="img/growth.webp" width="800" height="480" alt="A bar graph of plays per year from 2019 to 2026, rising to about 18,000 plays" loading="lazy" decoding="async"></picture></a>
           <figcaption><button class="key" disabled data-run=",growth">,growth</button>Plays per year.</figcaption></figure>
-        <figure><a href="img/clock.png"><img src="img/clock.webp" width="800" height="440" alt="A heatmap of plays by weekday and hour, busiest on weekend evenings" loading="lazy"></a>
+        <figure><a href="img/clock.png"><picture><source type="image/avif" srcset="img/clock.avif"><img src="img/clock.webp" width="800" height="440" alt="A heatmap of plays by weekday and hour, busiest on weekend evenings" loading="lazy" decoding="async"></picture></a>
           <figcaption><button class="key" disabled data-run=",clock">,clock</button>The hours of the week you listen most. Here it peaks on weekend evenings.</figcaption></figure>
       </div>
     </div>
@@ -335,7 +334,8 @@
     <h2>Commands</h2>
     <p class="lead">Text commands start with a comma by default. You can also run every command listed here from Discord's slash menu. Look for /wk if you use ,w, or /chart albums if you use ,c. If you're switching from fmbot to ListenBrainz, shortcuts like ,w will look familiar. <span class="js-only">Pick a command to try it in the demo above.</span></p>
     <table class="cmds" id="table">
-    <colgroup><col class="k"><col></colgroup><tbody>
+    <colgroup><col class="k"><col></colgroup>
+    <thead><tr class="sr-only"><th scope="col">Command</th><th scope="col">What it does</th></tr></thead><tbody>
       <tr class="grp"><td colspan="2">Getting started</td></tr>
       <tr><td><button class="key" disabled data-run="/login">/login</button></td><td>Opens a private form for your ListenBrainz user token. The text version points you to /login.</td></tr>
       <tr><td><button class="key" disabled data-run=",help">,help</button></td><td>Shows the command list.</td></tr>
@@ -423,10 +423,11 @@ document.documentElement.classList.remove("no-js");
 document.querySelectorAll("button[data-run]").forEach(b => b.disabled = false);
 
 // ---------- sample data ----------
+// discord-components.js bundles only the discord-* tags this demo uses; a new tag goes into its rebuild list too.
 const COVER = {
-  okc: "img/covers/ok-computer.jpg", hom: "img/covers/homogenic.jpg", dummy: "img/covers/dummy.jpg",
-  mezz: "img/covers/mezzanine.jpg", heaven: "img/covers/heaven-or-las-vegas.jpg", souv: "img/covers/souvlaki.jpg",
-  love: "img/covers/loveless.jpg",
+  okc: "img/covers/ok-computer.webp", hom: "img/covers/homogenic.webp", dummy: "img/covers/dummy.webp",
+  mezz: "img/covers/mezzanine.webp", heaven: "img/covers/heaven-or-las-vegas.webp", souv: "img/covers/souvlaki.webp",
+  love: "img/covers/loveless.webp",
 };
 // ME is the name the bot shows; its ListenBrainz links go to LB_NAME, the account behind it.
 const ME = "zoltrons", LB_NAME = "zoltirik", SERVER = "Brainz Lounge", LB = `https://listenbrainz.org/user/${LB_NAME}/`;
@@ -645,11 +646,10 @@ function post(who, body, used, label, tall) {
   el.querySelectorAll("discord-embed").forEach(e => skin(e, CARD));
   // A fresh string each time, so screen readers announce every reply.
   if (bot && !seeding) status.textContent = `lbbot replied to ${label}${status.textContent.endsWith("\u200b") ? "" : "\u200b"}`;
-  const seed = seeding;
-  requestAnimationFrame(() => {
+  if (!seeding) requestAnimationFrame(() => {
     // A picture or any reply taller than the log scrolls to its top, so its header stays in view.
     // Anything else keeps the log pinned to the newest message, as Discord does.
-    if (!seed && (tall || el.offsetHeight > log.clientHeight)) {
+    if (tall || el.offsetHeight > log.clientHeight) {
       stick = false;
       const top = Math.round(el.getBoundingClientRect().top - log.getBoundingClientRect().top + log.scrollTop - 8);
       auto = top !== log.scrollTop; // no scroll event fires when nothing moves
@@ -741,7 +741,8 @@ const SHELF = ["ok-computer", "homogenic", "dummy", "mezzanine", "souvlaki", "lo
   "heaven-or-las-vegas", "third", "in-rainbows", "treasure", "pygmalion", "endtroducing", "isnt-anything"];
 // 6 columns by 5 rows; each row starts 4 covers further on, so no cover sits next to itself.
 document.getElementById("wall").innerHTML = Array.from({ length: 48 }, (_, i) =>
-  `<img src="img/covers/${SHELF[(Math.floor(i / 6) * 4 + i % 6) % SHELF.length]}.jpg" alt="" width="200" height="200">`).join("");
+  SHELF[(Math.floor(i / 6) * 4 + i % 6) % SHELF.length]).map(c =>
+  `<picture><source type="image/avif" srcset="img/covers/${c}.avif"><img src="img/covers/${c}.webp" alt="" width="200" height="200" decoding="async"></picture>`).join("");
 
 let seeding = true;
 run(",np");
