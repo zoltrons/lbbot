@@ -29,8 +29,16 @@ jobs:
       - run: |
           npm ci --prefix .github/site-tools
           bin=.github/site-tools/node_modules/.bin
+          # base.css is small, so each page carries it inline instead of waiting on a second request before it can paint.
+          node -e '
+            const fs = require("fs"), css = fs.readFileSync("site/base.css", "utf8"), link = `<link rel="stylesheet" href="base.css">`;
+            for (const f of ["site/index.html", "site/privacy.html"]) {
+              const html = fs.readFileSync(f, "utf8");
+              if (!html.includes(link)) throw new Error(`${f} no longer links base.css`);
+              fs.writeFileSync(f, html.replace(link, () => `<style>${css}</style>`));
+            }'
+          rm site/base.css
           $bin/html-minifier-terser --collapse-whitespace --conservative-collapse --remove-comments --minify-css true --minify-js true --input-dir site --output-dir site --file-ext html
-          $bin/esbuild site/base.css --minify --outfile=site/base.css --allow-overwrite
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

@@ -1,8 +1,7 @@
 {
   "private": true,
-  "description": "Minifiers for the published copy of site/, installed with npm ci from the lockfile by .github/workflows/pages.yml.",
+  "description": "The HTML minifier for the published copy of site/, installed with npm ci from the lockfile by .github/workflows/pages.yml.",
   "devDependencies": {
-    "esbuild": "0.25.12",
     "html-minifier-terser": "7.2.0"
   }
 }
