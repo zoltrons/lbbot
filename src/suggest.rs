@@ -40,14 +40,14 @@ fn options(data: &CommandData) -> Vec<&CommandDataOption> {
         .collect()
 }
 
-/// What a `query` names: the `type` option, else the command (`wkalbum`, `gwktrack`…).
+/// What a `query` names: the `type` option, else the command (`wkalbum`, `gwktrack`, `album`, `track`…).
 fn query_kind(command: &str, kind: Option<&str>) -> Kind {
     match kind {
         Some("album") => Kind::Album,
         Some("track") => Kind::Track,
         Some(_) => Kind::Artist,
-        None if command.ends_with("album") => Kind::Album,
-        None if command.ends_with("track") => Kind::Track,
+        None if command.ends_with("album") || command == "albumplays" => Kind::Album,
+        None if command.ends_with("track") || command == "trackplays" || command == "plays" => Kind::Track,
         None => Kind::Artist,
     }
 }

@@ -6,13 +6,7 @@ use anyhow::Result;
 use twilight_model::channel::message::Embed;
 use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder};
 
-use twilight_model::{
-    channel::message::{
-        Component,
-        component::{ActionRow, Button, ButtonStyle},
-    },
-    http::attachment::Attachment,
-};
+use twilight_model::{channel::message::Component, http::attachment::Attachment};
 use twilight_util::builder::embed::ImageSource;
 
 use crate::{
@@ -156,42 +150,43 @@ pub(crate) fn mention(arg: &str) -> Option<(i64, &str)> {
     Some((id.trim_start_matches('!').parse().ok()?, rest.trim()))
 }
 
+/// Pulls a `<@id>` or `<@!id>` mention from anywhere in `arg`, returning `(discord_id, remaining_arg)`.
+pub(crate) fn extract_mention(arg: &str) -> (Option<i64>, String) {
+    let mut found = None;
+    let mut rest = Vec::new();
+    for w in arg.split_whitespace() {
+        if found.is_none() && let Some((id, "")) = mention(w) {
+            found = Some(id);
+        } else {
+            rest.push(w);
+        }
+    }
+    (found, rest.join(" "))
+}
+
 /// The overview covers this many days, `PER_PAGE` days with listens per page.
 const OVERVIEW_DAYS: i64 = 28;
 const PER_PAGE: usize = 4;
 
-/// « ‹ › ». The id carries who may press, the day the overview was made (so pages don't shift at midnight)
-/// and the target page; the last part keeps ids unique when two buttons go to the same page.
-pub(crate) fn page_buttons(owner: i64, today: i64, page: usize, pages: usize) -> Component {
-    let targets = [0, page.saturating_sub(1), (page + 1).min(pages - 1), pages - 1];
-    let components = ["«", "‹", "›", "»"]
-        .into_iter()
-        .zip(targets)
-        .enumerate()
-        .map(|(slot, (label, target))| {
-            Component::Button(Button {
-                custom_id: Some(format!("ov:{owner}:{today}:{target}:{slot}")),
-                disabled: target == page,
-                // Plain glyphs, not emoji: Discord draws emoji as coloured tiles, which would outweigh the card.
-                emoji: None,
-                id: None,
-                label: Some(label.to_owned()),
-                sku_id: None,
-                style: ButtonStyle::Secondary,
-                url: None,
-            })
-        })
-        .collect();
-    Component::ActionRow(ActionRow { components, id: None })
+/// « ‹ › ». The id carries who may press, the day the overview was made (so pages don't shift at midnight),
+/// the target page, the slot, and optionally the target user's internal id (for `@user` overviews).
+pub(crate) fn page_buttons(owner: i64, today: i64, page: usize, pages: usize, target_user_id: Option<i32>) -> Component {
+    let suffix = target_user_id.map_or_else(String::new, |uid| format!(":{uid}"));
+    crate::social::pager_row_with_suffix(&format!("ov:{owner}:{today}"), &suffix, page, pages)
 }
 
-/// (owner, day, page) from an overview button id.
-pub(crate) fn overview_button(id: &str) -> Option<(i64, i64, usize)> {
+/// (owner, day, page, optional target_user_id) from an overview button id.
+pub(crate) fn overview_button(id: &str) -> Option<(i64, i64, usize, Option<i32>)> {
     let mut parts = id.strip_prefix("ov:")?.split(':');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    let owner = parts.next()?.parse().ok()?;
+    let today = parts.next()?.parse().ok()?;
+    let page = parts.next()?.parse().ok()?;
+    let _slot = parts.next()?;
+    let target_uid = parts.next().and_then(|s| s.parse().ok());
+    Some((owner, today, page, target_uid))
 }
 
-const ROSTER_PENDING: &str = "This server's member list is being refreshed. Try again shortly.";
+pub(crate) const ROSTER_PENDING: &str = "This server's member list is being refreshed. Try again shortly.";
 
 pub(crate) fn roster_pending() -> Embed {
     reply(ROSTER_PENDING)
@@ -245,7 +240,7 @@ pub(crate) fn day_label(day: i64) -> String {
     format!("{} {d} {} {y}", WEEK[day.rem_euclid(7) as usize], MONTHS[m as usize - 1])
 }
 
-fn ordinal(n: i64) -> String {
+pub(crate) fn ordinal(n: i64) -> String {
     let suffix = match (n % 10, n % 100) {
         (_, 11..=13) => "th",
         (1, _) => "st",
@@ -291,21 +286,27 @@ impl Bot {
             if self.roster_ticket(guild).is_none() {
                 return Ok(roster_pending().into());
             }
-            let Some((id, rest)) = mention(arg) else { return Ok(reply("Mention someone to compare with: `,taste @user`").into()) };
+            let (Some(id), rest) = extract_mention(arg) else { return Ok(reply("Mention someone to compare with: `,taste @user`").into()) };
             let Some(other) = self.db().user_by_discord(id).await? else { return Ok(member_missing().into()) };
             if other.id == user.id {
                 return Ok(reply("That's you. Mention someone else.").into());
             }
-            if let Err(e) = self.ingest.refresh_for_command(user).await {
-                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during history command failed");
+            let (r1, r2) = tokio::join!(self.ingest.refresh_for_command(user), self.ingest.refresh_for_command(&other));
+            if let Err(e) = r1 {
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during taste failed");
             }
-            let (from, label) = since(&opts(rest), None, "all time");
+            if let Err(e) = r2 {
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "target update during taste failed");
+            }
+            let o = opts(&rest);
+            let taste_kind = o.kind.unwrap_or(Kind::Artist);
+            let (from, label) = since(&o, None, "all time");
             let theirs = match self.load_member(guild, &other, from).await? {
                 Ok(history) => history,
                 Err(response) => return Ok(response.into()),
             };
             let Some(mine) = self.load_window(user, from, true).await? else { return Ok(account_changed().into()) };
-            return Ok(with_note(self.taste(&mine, &theirs, &other, from, &label).await?, note).into());
+            return Ok(with_note(self.taste(&mine, &theirs, &other, taste_kind, from, &label).await?, note).into());
         }
         if cmd == Hc::Affinity {
             let Some(guild) = ctx.guild else { return Ok(reply("Affinity only works in servers.").into()) };
@@ -313,12 +314,28 @@ impl Bot {
                 return Ok(roster_pending().into());
             }
         }
+        // Optional `@user` target for personal history commands in servers.
+        let (target_id, cleaned_arg) = if cmd != Hc::Affinity { extract_mention(arg) } else { (None, arg.to_owned()) };
+        let (target_user, target_name, target_guild) = match self.resolve_target(ctx, user, target_id).await? {
+            Ok(resolved) => resolved,
+            Err(response) => return Ok(response.into()),
+        };
+        let target_ctx = Ctx {
+            received: ctx.received,
+            discord_id: target_id.unwrap_or(ctx.discord_id),
+            guild: ctx.guild,
+            name: target_name,
+        };
+        let user = &target_user;
+        let arg = cleaned_arg.as_str();
+        let note = user.indexing_note();
         if let Err(e) = self.ingest.refresh_for_command(user).await {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during history command failed");
         }
         if cmd == Hc::Overview {
             let tz = Tz::new(user.tz.as_deref());
-            return self.load_overview(ctx, user, tz.day(now()), 0, note).await;
+            let target_uid = target_guild.map(|_| user.id);
+            return self.load_overview(ctx.discord_id, &target_ctx, user, target_guild, target_uid, tz.day(now()), 0, note).await;
         }
         let o = opts(arg);
         if cmd == Hc::Milestone {
@@ -329,10 +346,10 @@ impl Bot {
                 return Ok(reply("No listens yet.").into());
             }
             let Some(entry) = entry else {
-                return Ok(reply(format!("You have {total} stored listens; pick a number from 1 to {total}.")).into());
+                return Ok(reply(format!("{} has {total} stored listens; pick a number from 1 to {total}.", escape(&target_ctx.name))).into());
             };
             let names = self.names_of(Kind::Track, [entry.track]).await?;
-            let out = embed(format!("Your {} listen", ordinal(n)), format!("**{}**\n{} ({})", names[&entry.track], date(entry.ts), ago(entry.ts)));
+            let out = embed(format!("{}'s {} listen", target_ctx.name, ordinal(n)), format!("**{}**\n{} ({})", names[&entry.track], date(entry.ts), ago(entry.ts)));
             return Ok(with_note(out.build(), note).into());
         }
         let (from, need_artists) = match cmd {
@@ -348,7 +365,17 @@ impl Bot {
             }
             _ => (i64::MIN, true),
         };
-        let Some(h) = self.load_window(user, from, need_artists).await? else { return Ok(account_changed().into()) };
+        let h = match target_guild {
+            Some(guild) => match self.load_member(guild, user, from).await? {
+                Ok(h) => h,
+                Err(response) => return Ok(response.into()),
+            },
+            None => match self.load_window(user, from, need_artists).await? {
+                Some(h) => h,
+                None => return Ok(account_changed().into()),
+            },
+        };
+        let ctx = &target_ctx;
         let out = match cmd {
             Hc::Overview | Hc::Taste | Hc::Milestone | Hc::ServerIceberg => unreachable!("handled above"),
             Hc::Streak => self.streak(&h).await?,
@@ -467,16 +494,62 @@ impl Bot {
         Ok(with_note(out.build(), note).into())
     }
 
-    /// A page turn on an overview: the same days as when it was sent, without fetching new listens.
-    pub(crate) async fn overview_turn(&self, ctx: &Ctx, today: i64, page: usize) -> Result<Out> {
-        let Some(user) = self.registered(ctx).await? else { return Ok(reply("Your account is gone.").into()) };
-        self.load_overview(ctx, &user, today, page, None).await
+    /// Resolves an optional `@user` target in a server; returns `(User, display_name, Option<guild_for_member_check>)`.
+    pub(crate) async fn resolve_target(&self, ctx: &Ctx, caller: &User, target_discord: Option<i64>) -> Result<Result<(User, String, Option<i64>), Embed>> {
+        let Some(id) = target_discord.filter(|&id| id != ctx.discord_id) else {
+            return Ok(Ok((caller.clone(), ctx.name.clone(), None)));
+        };
+        let Some(guild) = ctx.guild else {
+            return Ok(Err(reply("Viewing another user's stats only works in servers.")));
+        };
+        if self.roster_ticket(guild).is_none() {
+            return Ok(Err(roster_pending()));
+        }
+        let Some(other) = self.db().user_by_discord(id).await? else {
+            return Ok(Err(member_missing()));
+        };
+        let Some(name) = self.roster_read(Some(guild), self.db().member_name(guild, other.id)).await? else {
+            return Ok(Err(roster_pending()));
+        };
+        let Some(name) = name else {
+            return Ok(Err(member_missing()));
+        };
+        Ok(Ok((other, name, Some(guild))))
     }
 
-    async fn load_overview(&self, ctx: &Ctx, user: &User, today: i64, page: usize, note: Option<&str>) -> Result<Out> {
+    /// A page turn on an overview: the same days as when it was sent, without fetching new listens.
+    pub(crate) async fn overview_turn(&self, ctx: &Ctx, today: i64, page: usize, target_user_id: Option<i32>) -> Result<Out> {
+        if let Some(uid) = target_user_id {
+            let Some(guild) = ctx.guild else { return Ok(member_missing().into()) };
+            let Ok(user) = self.db().user(uid).await else { return Ok(reply("That account is gone.").into()) };
+            let Some(name) = self.roster_read(Some(guild), self.db().member_name(guild, uid)).await? else {
+                return Ok(roster_pending().into());
+            };
+            let Some(name) = name else { return Ok(member_missing().into()) };
+            let target_ctx = Ctx { received: ctx.received, discord_id: ctx.discord_id, guild: ctx.guild, name };
+            return self.load_overview(ctx.discord_id, &target_ctx, &user, Some(guild), Some(uid), today, page, None).await;
+        }
+        let Some(user) = self.registered(ctx).await? else { return Ok(reply("Your account is gone.").into()) };
+        self.load_overview(ctx.discord_id, ctx, &user, None, None, today, page, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_overview(
+        &self, owner_discord: i64, ctx: &Ctx, user: &User, guild: Option<i64>, target_uid: Option<i32>,
+        today: i64, page: usize, note: Option<&str>,
+    ) -> Result<Out> {
         let from = Tz::new(user.tz.as_deref()).start(today - OVERVIEW_DAYS + 1);
-        let Some(h) = self.load_since(user, from).await? else { return Ok(account_changed().into()) };
-        self.overview(ctx, &h, today, page, note).await
+        let h = match guild {
+            Some(g) => match self.load_member(g, user, from).await? {
+                Ok(h) => h,
+                Err(response) => return Ok(response.into()),
+            },
+            None => match self.load_since(user, from).await? {
+                Some(h) => h,
+                None => return Ok(account_changed().into()),
+            },
+        };
+        self.overview(owner_discord, ctx, &h, target_uid, today, page, note).await
     }
 
     /// Genres of an artist from MusicBrainz tags: the card cache first, else one search, cached for a day under its own key.
@@ -568,7 +641,8 @@ impl Bot {
     }
 
     /// fmbot's overview: days with listens from the last four weeks, four per page, newest first.
-    async fn overview(&self, ctx: &Ctx, h: &Hist, today: i64, page: usize, note: Option<&str>) -> Result<Out> {
+    #[allow(clippy::too_many_arguments)]
+    async fn overview(&self, owner_discord: i64, ctx: &Ctx, h: &Hist, target_uid: Option<i32>, today: i64, page: usize, note: Option<&str>) -> Result<Out> {
         let days: Vec<i64> = (today - OVERVIEW_DAYS + 1..=today).rev().filter(|d| !h.day(*d).is_empty()).collect();
         if days.is_empty() {
             return Ok(reply("No listens in the last four weeks.").into());
@@ -627,7 +701,7 @@ impl Bot {
             .description(sections.join("\n\n").chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new(footer))
             .build();
-        let components = if pages > 1 { vec![page_buttons(ctx.discord_id, today, page, pages)] } else { Vec::new() };
+        let components = if pages > 1 { vec![page_buttons(owner_discord, today, page, pages, target_uid)] } else { Vec::new() };
         Ok(Out { embed: with_note(embed, note), components, files: Vec::new() })
     }
 
@@ -677,10 +751,10 @@ impl Bot {
     }
 
     /// Only with members of this server: a mention is just an id, and hidden (`/privacy`) users appear only in their own servers.
-    async fn taste(&self, mine: &Hist, theirs: &Hist, other: &User, from: i64, label: &str) -> Result<Embed> {
+    async fn taste(&self, mine: &Hist, theirs: &Hist, other: &User, kind: Kind, from: i64, label: &str) -> Result<Embed> {
         let count = |h: &Hist| -> (HashMap<i32, i64>, i64) {
             let slice = stats::range(&h.entries, from, i64::MAX);
-            let plays: HashMap<i32, i64> = stats::top(slice, h.key(Kind::Artist)).into_iter().map(|(k, n)| (k, i64::from(n))).collect();
+            let plays: HashMap<i32, i64> = stats::top(slice, h.key(kind)).into_iter().map(|(k, n)| (k, i64::from(n))).collect();
             // A listen counts for each credited artist, so the shares are of all artist plays, not of the listens.
             let total = plays.values().sum();
             (plays, total)
@@ -689,17 +763,30 @@ impl Bot {
         let score = stats::affinity(&a, at, &b, bt) * 100.0;
         let mut shared: Vec<(i32, i64, i64)> = a.iter().filter_map(|(k, pa)| b.get(k).map(|pb| (*k, *pa, *pb))).collect();
         shared.sort_unstable_by_key(|(k, pa, pb)| (std::cmp::Reverse((*pa * bt).min(*pb * at)), *k));
-        let names = self.names_of(Kind::Artist, shared.iter().take(15).map(|s| s.0)).await?;
+        let mut only_theirs: Vec<(i32, i64)> = b.iter().filter(|(k, _)| !a.contains_key(k)).map(|(&k, &p)| (k, p)).collect();
+        only_theirs.sort_unstable_by_key(|&(k, p)| (std::cmp::Reverse(p), k));
+        let rec_ids: Vec<i32> = only_theirs.iter().take(3).map(|r| r.0).collect();
+        let shared_ids: Vec<i32> = shared.iter().take(15).map(|s| s.0).collect();
+        let names = self.names_of(kind, shared_ids.iter().chain(&rec_ids).copied()).await?;
         let lines = shared.iter().take(15).map(|(k, pa, pb)| format!("**{}**: {pa} · {pb}", names[k]));
-        let desc = format!("**{score:.0}%** match ({})\nYour plays · their plays\n\n{}", crate::bot::count(shared.len(), "shared artist"), numbered(lines));
+        let noun = &kind_word(kind)[..kind_word(kind).len() - 1];
+        let mut desc = format!(
+            "**{score:.0}%** match ({})\nYour plays · their plays\n\n{}",
+            crate::bot::count(shared.len(), &format!("shared {noun}")),
+            numbered(lines)
+        );
+        if !rec_ids.is_empty() {
+            let recs: Vec<String> = only_theirs.iter().take(3).map(|(k, p)| format!("{} ({p})", names[k])).collect();
+            desc.push_str(&format!("\n\n**Try from {}'s top**\n{}", escape(&other.lb_name), recs.join(", ")));
+        }
         Ok(embed(format!("Taste: you vs {} ({label})", other.lb_name), desc).build())
     }
 
-    /// Members ranked by how much of their listening overlaps with this user's top 50 artists.
+    /// Members ranked by how much of their listening overlaps with this user's top 500 artists.
     async fn affinity(&self, user: &User, h: &Hist, guild: i64) -> Result<EmbedBuilder> {
         let all = stats::top(&h.entries, h.key(Kind::Artist));
         let my_total: i64 = all.iter().map(|r| i64::from(r.1)).sum();
-        let mine: HashMap<i32, i64> = all.into_iter().take(50).map(|(k, n)| (k, i64::from(n))).collect();
+        let mine: HashMap<i32, i64> = all.into_iter().take(500).map(|(k, n)| (k, i64::from(n))).collect();
         let ids: Vec<i32> = mine.keys().copied().collect();
         let mut others: HashMap<i32, (String, i64, HashMap<i32, i64>)> = HashMap::new();
         let Some(rows) = self.roster_read(Some(guild), self.db().member_artist_plays(guild, &ids)).await? else {
@@ -715,8 +802,12 @@ impl Bot {
             .map(|(name, total, plays)| (stats::affinity(&mine, my_total, &plays, total), name))
             .collect();
         ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let lines = ranked.iter().take(15).map(|(s, name)| format!("**{}**: {:.0}%", escape(name), s * 100.0));
-        Ok(embed("Who listens like you here".into(), numbered(lines)))
+        let mut desc = numbered(ranked.iter().take(15).map(|(s, name)| format!("**{}**: {:.0}%", escape(name), s * 100.0)));
+        if ranked.len() >= 3 && let Some((low, nemesis)) = ranked.last() {
+            desc.push_str(&format!("\n\n**Musical opposite**: {} ({:.0}%)", escape(nemesis), low * 100.0));
+        }
+        Ok(embed("Who listens like you here".into(), desc)
+            .footer(EmbedFooterBuilder::new("Artist share overlap across your top 500 artists · same metric as ,taste")))
     }
 
     async fn iceberg(&self, ctx: &Ctx, h: &Hist, from: i64, label: &str, note: Option<&str>) -> Result<Out> {
@@ -884,12 +975,15 @@ mod tests {
         assert_eq!(capitalized("albums"), "Albums");
         assert_eq!(goal_and_name("1,000 Radiohead"), (Some(1000), "Radiohead"));
         // Page buttons: unique ids (Discord rejects duplicates), the current page's way disabled, ids read back.
-        let Component::ActionRow(row) = page_buttons(7, 20_000, 0, 3) else { panic!("not a row") };
-        let buttons: Vec<&Button> = row.components.iter().map(|c| match c { Component::Button(b) => b, _ => panic!() }).collect();
+        let Component::ActionRow(row) = page_buttons(7, 20_000, 0, 3, None) else { panic!("not a row") };
+        let buttons: Vec<_> = row.components.iter().map(|c| match c { Component::Button(b) => b, _ => panic!() }).collect();
         let ids: std::collections::HashSet<_> = buttons.iter().map(|b| b.custom_id.clone()).collect();
         assert_eq!(ids.len(), 4);
         assert_eq!(buttons.iter().map(|b| b.disabled).collect::<Vec<_>>(), [true, true, false, false]);
-        assert_eq!(overview_button(buttons[3].custom_id.as_deref().unwrap()), Some((7, 20_000, 2)));
+        assert_eq!(overview_button(buttons[3].custom_id.as_deref().unwrap()), Some((7, 20_000, 2, None)));
+        let Component::ActionRow(other_row) = page_buttons(7, 20_000, 0, 3, Some(42)) else { panic!("not a row") };
+        let other_btn = match &other_row.components[2] { Component::Button(b) => b, _ => panic!() };
+        assert_eq!(overview_button(other_btn.custom_id.as_deref().unwrap()), Some((7, 20_000, 1, Some(42))));
         assert_eq!(overview_button("other:1"), None);
         assert_eq!(goal_and_name("Radiohead"), (None, "Radiohead"));
         assert_eq!(goal_and_name("311"), (None, "311"), "a lone number is an artist");

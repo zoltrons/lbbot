@@ -289,7 +289,7 @@ pub(crate) mod tests {
             .description(days)
             .footer(EmbedFooterBuilder::new("Page 1/3 · 28 days\nDays are counted in Europe/Istanbul"))
             .build();
-        let pages = crate::hist::page_buttons(1, 0, 0, 3);
+        let pages = crate::hist::page_buttons(1, 0, 0, 3, None);
         let chart = base()
             .title("3x3 weekly album chart for zoltrons")
             .url("https://listenbrainz.org/user/zoltrons/")

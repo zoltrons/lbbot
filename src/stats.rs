@@ -375,6 +375,158 @@ pub fn affinity(a: &HashMap<i32, i64>, a_total: i64, b: &HashMap<i32, i64>, b_to
         .sum()
 }
 
+/// A contiguous listening session where consecutive listens are at most `max_gap` seconds apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub plays: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionSummary {
+    pub count: usize,
+    pub avg_plays: f64,
+    pub longest_by_plays: Option<Session>,
+    pub longest_by_span: Option<Session>,
+}
+
+/// Groups listens into sessions (a gap larger than `max_gap` seconds starts a new session).
+pub fn sessions(entries: &[Entry], max_gap: i64) -> SessionSummary {
+    if entries.is_empty() {
+        return SessionSummary { count: 0, avg_plays: 0.0, longest_by_plays: None, longest_by_span: None };
+    }
+    let mut count = 0usize;
+    let mut best_plays: Option<Session> = None;
+    let mut best_span: Option<Session> = None;
+    let mut start = 0usize;
+    let mut flush = |start_idx: usize, end_idx: usize| {
+        let s = Session {
+            start_idx,
+            end_idx,
+            start_ts: entries[start_idx].ts,
+            end_ts: entries[end_idx].ts,
+            plays: end_idx - start_idx + 1,
+        };
+        count += 1;
+        if best_plays.is_none_or(|b| s.plays > b.plays) {
+            best_plays = Some(s);
+        }
+        if best_span.is_none_or(|b| (s.end_ts - s.start_ts) > (b.end_ts - b.start_ts)) {
+            best_span = Some(s);
+        }
+    };
+    for i in 1..entries.len() {
+        if entries[i].ts - entries[i - 1].ts > max_gap {
+            flush(start, i - 1);
+            start = i;
+        }
+    }
+    flush(start, entries.len() - 1);
+    SessionSummary {
+        count,
+        avg_plays: entries.len() as f64 / count as f64,
+        longest_by_plays: best_plays,
+        longest_by_span: best_span,
+    }
+}
+
+/// Calendar-day streak and drought stats in the user's local timezone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DayStreakSummary {
+    pub active_days: usize,
+    pub longest_len: usize,
+    pub longest_start: i64,
+    pub longest_end: i64,
+    pub current_len: usize,
+    pub longest_drought: usize,
+    pub drought_start: i64,
+    pub drought_end: i64,
+}
+
+/// Computes longest consecutive active-day streak, current streak (counting up to `today` or `today - 1`),
+/// and longest silent drought between two active days.
+pub fn day_streaks(entries: &[Entry], day: impl Fn(i64) -> i64, today: i64) -> DayStreakSummary {
+    let mut days: Vec<i64> = entries.iter().map(|e| day(e.ts)).collect();
+    days.dedup();
+    if days.is_empty() {
+        return DayStreakSummary::default();
+    }
+    let mut out = DayStreakSummary { active_days: days.len(), ..Default::default() };
+    let (mut run_start, mut run_len) = (days[0], 1usize);
+    for w in days.windows(2) {
+        let gap = w[1] - w[0];
+        if gap == 1 {
+            run_len += 1;
+        } else {
+            if run_len > out.longest_len {
+                (out.longest_len, out.longest_start, out.longest_end) = (run_len, run_start, w[0]);
+            }
+            let silent = (gap - 1).max(0) as usize;
+            if silent > out.longest_drought {
+                (out.longest_drought, out.drought_start, out.drought_end) = (silent, w[0] + 1, w[1] - 1);
+            }
+            (run_start, run_len) = (w[1], 1);
+        }
+    }
+    let last = *days.last().unwrap();
+    if run_len > out.longest_len {
+        (out.longest_len, out.longest_start, out.longest_end) = (run_len, run_start, last);
+    }
+    if last >= today - 1 {
+        out.current_len = run_len;
+    }
+    out
+}
+
+/// Most loyal keys: played at least `min_plays` times, ranked by distinct years listened, then lifespan, then plays.
+/// Returns `(key, plays, span_secs, distinct_years, first_ts, last_ts)`.
+pub fn loyalty<K: IntoIterator<Item = i32>>(
+    entries: &[Entry], key: impl Fn(&Entry) -> K, year: impl Fn(i64) -> i64, min_plays: u32,
+) -> Vec<(i32, u32, i64, usize, i64, i64)> {
+    let mut seen: HashMap<i32, (u32, i64, i64, std::collections::HashSet<i64>)> = HashMap::new();
+    for e in entries {
+        let y = year(e.ts);
+        for k in key(e) {
+            let s = seen.entry(k).or_insert_with(|| (0, e.ts, e.ts, Default::default()));
+            s.0 += 1;
+            s.2 = e.ts;
+            s.3.insert(y);
+        }
+    }
+    let mut v: Vec<_> = seen
+        .into_iter()
+        .filter(|(_, (plays, ..))| *plays >= min_plays)
+        .map(|(k, (plays, first, last, years))| (k, plays, last - first, years.len(), first, last))
+        .collect();
+    v.sort_unstable_by_key(|&(k, plays, span, years, ..)| (Reverse(years), Reverse(span), Reverse(plays), k));
+    v
+}
+
+/// Keys you used to play at least `min_plays` times but haven't played in `silent_secs`: `(key, plays, last_ts)`.
+pub fn ghosted<K: IntoIterator<Item = i32>>(
+    entries: &[Entry], key: impl Fn(&Entry) -> K, now: i64, min_plays: u32, silent_secs: i64,
+) -> Vec<(i32, u32, i64)> {
+    let cutoff = now - silent_secs;
+    let mut seen: HashMap<i32, (u32, i64)> = HashMap::new();
+    for e in entries {
+        for k in key(e) {
+            let s = seen.entry(k).or_insert((0, e.ts));
+            s.0 += 1;
+            s.1 = e.ts;
+        }
+    }
+    let mut v: Vec<_> = seen
+        .into_iter()
+        .filter(|(_, (plays, last))| *plays >= min_plays && *last < cutoff)
+        .map(|(k, (plays, last))| (k, plays, last))
+        .collect();
+    v.sort_unstable_by_key(|&(k, plays, last)| (Reverse(plays), last, k));
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +688,28 @@ mod tests {
         // Pre-1970 negative local time: UTC 1970-01-01 00:00 (Thu) shifted -5h is Wed (day index 2) 19:00.
         let grid = clock(&[e(0, 1)], |t| t - 5 * 3600);
         assert_eq!(grid[2][19], 1);
+    }
+
+    #[test]
+    fn sessions_day_streaks_loyalty_and_ghosted() {
+        // Two sessions: 3 listens 10m apart, then a 2h gap, then 2 listens 5m apart.
+        let h = [e(0, 1), e(600, 1), e(1200, 2), e(8400, 1), e(8700, 2)];
+        let s = sessions(&h, 1800);
+        assert_eq!(s.count, 2);
+        assert_eq!(s.longest_by_plays.unwrap().plays, 3);
+        assert_eq!(s.longest_by_span.unwrap().end_ts - s.longest_by_span.unwrap().start_ts, 1200);
+
+        // Active days: 1, 2, 3 (streak 3), silent 4..=8 (drought 5), active 9, 10 (current streak 2 on day 10).
+        let h = [e(1 * DAY, 1), e(2 * DAY, 1), e(3 * DAY, 1), e(9 * DAY, 1), e(10 * DAY, 1)];
+        let ds = day_streaks(&h, |t| t.div_euclid(DAY), 10);
+        assert_eq!((ds.active_days, ds.longest_len, ds.current_len, ds.longest_drought), (5, 3, 2, 5));
+
+        // Loyalty & ghosted.
+        let h = [e(0, 1), e(400 * DAY, 1), e(800 * DAY, 1), e(10, 2), e(20, 2), e(30, 2)];
+        let l = loyalty(&h, |x| Some(x.track), |t| civil(t.div_euclid(DAY)).0, 3);
+        assert_eq!(l[0].0, 1);
+        assert_eq!(l[0].3, 3);
+        let g = ghosted(&h, |x| Some(x.track), 800 * DAY, 3, 180 * DAY);
+        assert_eq!(g, [(2, 3, 30)]);
     }
 }

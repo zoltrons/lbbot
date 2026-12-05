@@ -1,0 +1,1003 @@
+//! Core `.fmbot`-style stats, info cards, persistent server crowns, server leaderboards,
+//! server moderation (`block`/`unblock`/`selfblock`), pagination, and namesake disambiguation.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use twilight_model::channel::message::{
+    Component,
+    component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
+};
+use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder};
+
+use crate::{
+    art::with_art,
+    bot::{Bot, COLOR, Ctx, Out, bold_count, count, escape, link_text, num, reply},
+    db::{IdentityMatch, Kind, User},
+    hist::{
+        account_changed, ago, date, embed, extract_mention, kind_word, member_missing,
+        now, numbered, opts, roster_pending, since, with_note,
+    },
+    stats::{self, DAY},
+};
+
+pub(crate) const PAGE_SIZE: usize = 15;
+// shortcut: windowed server leaderboards read at most 40 active members to stay light on the 8-connection VPS Postgres pool.
+const SERVER_WINDOW_MEMBERS: i64 = 40;
+
+fn kind_code(kind: Kind) -> char {
+    match kind {
+        Kind::Artist => 'a',
+        Kind::Album => 'l',
+        Kind::Track => 't',
+    }
+}
+
+fn parse_kind_code(c: &str) -> Option<Kind> {
+    match c {
+        "a" => Some(Kind::Artist),
+        "l" => Some(Kind::Album),
+        "t" => Some(Kind::Track),
+        _ => None,
+    }
+}
+
+/// Generic `« ‹ › »` pager row. `prefix` precedes `:{target}:{slot}`, with an optional `suffix` after `:{slot}`.
+pub(crate) fn pager_row_with_suffix(prefix: &str, suffix: &str, page: usize, pages: usize) -> Component {
+    let targets = [0, page.saturating_sub(1), (page + 1).min(pages - 1), pages - 1];
+    let components = ["«", "‹", "›", "»"]
+        .into_iter()
+        .zip(targets)
+        .enumerate()
+        .map(|(slot, (label, target))| {
+            Component::Button(Button {
+                custom_id: Some(format!("{prefix}:{target}:{slot}{suffix}")),
+                disabled: target == page,
+                emoji: None,
+                id: None,
+                label: Some(label.to_owned()),
+                sku_id: None,
+                style: ButtonStyle::Secondary,
+                url: None,
+            })
+        })
+        .collect();
+    Component::ActionRow(ActionRow { components, id: None })
+}
+
+/// Generic `« ‹ › »` pager row without a trailing suffix.
+pub(crate) fn pager_row(prefix: &str, page: usize, pages: usize) -> Component {
+    pager_row_with_suffix(prefix, "", page, pages)
+}
+
+/// Quick WhoKnows button attached to `,np` in servers.
+pub(crate) fn np_wk_button(artist_id: i32) -> Component {
+    Component::ActionRow(ActionRow {
+        components: vec![Component::Button(Button {
+            custom_id: Some(format!("npwk:{artist_id}")),
+            disabled: false,
+            emoji: None,
+            id: None,
+            label: Some("WhoKnows".into()),
+            sku_id: None,
+            style: ButtonStyle::Secondary,
+            url: None,
+        })],
+        id: None,
+    })
+}
+
+/// Parses `npwk:{artist_id}`.
+pub(crate) fn parse_np_wk(id: &str) -> Option<i32> {
+    id.strip_prefix("npwk:")?.parse().ok()
+}
+
+/// Parses `wkp:{owner}:{kind}:{global}:{entity_id}:{page}:{slot}`.
+pub(crate) fn parse_wk_button(id: &str) -> Option<(i64, Kind, bool, i32, usize)> {
+    let mut p = id.strip_prefix("wkp:")?.split(':');
+    Some((
+        p.next()?.parse().ok()?,
+        parse_kind_code(p.next()?)?,
+        p.next()? == "1",
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+    ))
+}
+
+/// Parses `top:{owner}:{target_user_id}:{kind}:{days}:{page}:{slot}`.
+pub(crate) fn parse_top_button(id: &str) -> Option<(i64, i32, Kind, i64, usize)> {
+    let mut p = id.strip_prefix("top:")?.split(':');
+    Some((
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+        parse_kind_code(p.next()?)?,
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+    ))
+}
+
+/// Parses `crp:{owner}:{target_user_id}:{page}:{slot}`.
+pub(crate) fn parse_crowns_button(id: &str) -> Option<(i64, i32, usize)> {
+    let mut p = id.strip_prefix("crp:")?.split(':');
+    Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+}
+
+/// Parses `ns:{owner}:{kind}:{global}`.
+pub(crate) fn parse_namesake_select(id: &str) -> Option<(i64, Kind, bool)> {
+    let mut p = id.strip_prefix("ns:")?.split(':');
+    Some((p.next()?.parse().ok()?, parse_kind_code(p.next()?)?, p.next()? == "1"))
+}
+
+impl Bot {
+    /// Returns a select menu card when a typed name matches multiple MusicBrainz identities.
+    pub(crate) async fn namesake_prompt(
+        &self, ctx: &Ctx, kind: Kind, global: bool, base_id: i32, display: &str,
+    ) -> Result<Out> {
+        let candidates = self.db().namesake_candidates(kind, base_id).await?;
+        if candidates.is_empty() {
+            return Ok(reply("That name matches multiple MusicBrainz identities. Run the command without a name while playing the one you mean.").into());
+        }
+        let options: Vec<SelectMenuOption> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, hint, plays))| {
+                let label = format!("{} (#{})", display.chars().take(80).collect::<String>(), i + 1);
+                let desc = format!("{hint} · {}", count(plays, "play")).chars().take(100).collect();
+                SelectMenuOption {
+                    default: false,
+                    description: Some(desc),
+                    emoji: None,
+                    label,
+                    value: id.to_string(),
+                }
+            })
+            .collect();
+        let menu = Component::SelectMenu(SelectMenu {
+            channel_types: None,
+            custom_id: format!("ns:{}:{}:{}", ctx.discord_id, kind_code(kind), i32::from(global)),
+            default_values: None,
+            disabled: false,
+            id: None,
+            kind: SelectMenuType::Text,
+            max_values: Some(1),
+            min_values: Some(1),
+            options: Some(options),
+            placeholder: Some("Pick which one you mean…".into()),
+            required: None,
+        });
+        let embed = embed(
+            format!("Multiple matches for {display}"),
+            "This name matches more than one MusicBrainz identity. Pick one below:".into(),
+        )
+        .build();
+        Ok(Out {
+            embed,
+            components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
+            files: Vec::new(),
+        })
+    }
+
+    /// Renders a paginated WhoKnows page for a known entity ID (used by buttons, namesake picker, and `np` WhoKnows button).
+    pub(crate) async fn wk_by_id(
+        &self, ctx: &Ctx, user: &User, kind: Kind, global: bool, entity_id: i32, page: usize,
+    ) -> Result<Out> {
+        let guild = if global { None } else { ctx.guild };
+        if !global && guild.is_none() {
+            return Ok(reply("Server WhoKnows only works in servers. Use `gw` for global.").into());
+        }
+        let offset = (page * PAGE_SIZE) as i64;
+        let counts = async {
+            tokio::try_join!(
+                self.db().who_knows_page(kind, entity_id, guild, offset, PAGE_SIZE as i64),
+                self.db().plays(kind, entity_id, user.id, global),
+            )
+        };
+        let Some((rows, own)) = self.roster_read(guild, counts).await? else {
+            return Ok(roster_pending().into());
+        };
+        let title = self
+            .db()
+            .names(kind, &[entity_id])
+            .await?
+            .remove(&entity_id)
+            .unwrap_or_else(|| "?".into());
+        let crown = if kind == Kind::Artist && !global && page == 0 && let Some(g) = guild {
+            self.db().reconcile_crown(g, entity_id, &rows).await?
+        } else {
+            None
+        };
+        let listeners = rows.first().map_or(0, |r| r.listeners) as usize;
+        let pages = listeners.div_ceil(PAGE_SIZE).max(1);
+        let embed = self
+            .who_knows_embed_paged(
+                user, kind, own, global, ctx, &title, &rows, None, user.indexing_note(), page, pages, crown.as_ref(),
+            )
+            .build();
+        let components = if pages > 1 {
+            let prefix = format!("wkp:{}:{}:{}:{}", ctx.discord_id, kind_code(kind), i32::from(global), entity_id);
+            vec![pager_row(&prefix, page, pages)]
+        } else {
+            Vec::new()
+        };
+        Ok(Out { embed, components, files: Vec::new() })
+    }
+
+    /// `,recent` / `,r` — shows the user's most recent 10 listens (plus now playing if active).
+    pub(crate) async fn recent(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
+        let (target_id, _) = extract_mention(arg);
+        let (user, name, target_guild) = match self.resolve_target(ctx, caller, target_id).await? {
+            Ok(r) => r,
+            Err(e) => return Ok(e.into()),
+        };
+        let (now_playing, refreshed) = tokio::join!(
+            self.ingest.lb.now_or_last(&user.lb_name),
+            self.ingest.refresh_for_command(&user),
+        );
+        if let Err(e) = refreshed {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during recent failed");
+        }
+        let h = match target_guild {
+            Some(g) => match self.load_member(g, &user, now() - 90 * DAY).await? {
+                Ok(h) => h,
+                Err(e) => return Ok(e.into()),
+            },
+            None => match self.load_window(&user, now() - 90 * DAY, false).await? {
+                Some(h) => h,
+                None => return Ok(account_changed().into()),
+            },
+        };
+        // If nothing in last 90d, fall back to full history for the tail.
+        let entries = if h.entries.len() < 10 && user.listens > h.entries.len() as i32 {
+            match target_guild {
+                Some(g) => match self.load_member(g, &user, i64::MIN).await? {
+                    Ok(full) => full.entries,
+                    Err(e) => return Ok(e.into()),
+                },
+                None => self.load_window(&user, i64::MIN, false).await?.map_or(h.entries, |f| f.entries),
+            }
+        } else {
+            h.entries
+        };
+        let mut lines = Vec::new();
+        if let Ok(Some((t, None, _))) = now_playing {
+            lines.push(format!("▶ **{}** — {} *(now playing)*", escape(&t.track_name), escape(&t.artist_name)));
+        }
+        let recent_entries: Vec<_> = entries.iter().rev().take(10).copied().collect();
+        let parts = self
+            .db()
+            .name_parts(Kind::Track, &recent_entries.iter().map(|e| e.track).collect::<Vec<_>>())
+            .await?;
+        for e in &recent_entries {
+            let (artist, title) = parts.get(&e.track).map_or(("?", "?"), |(a, t)| (a.as_str(), t.as_str()));
+            lines.push(format!("**{}** — {} · {}", escape(title), escape(artist), ago(e.ts)));
+        }
+        if lines.is_empty() {
+            lines.push("No listens yet.".into());
+        }
+        let footer = format!("{} in total", count(user.listens, "play"));
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Recent tracks for {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .description(lines.join("\n"))
+            .footer(EmbedFooterBuilder::new(footer))
+            .build();
+        Ok(with_note(e, user.indexing_note()).into())
+    }
+
+    /// `,topartists` / `,topalbums` / `,toptracks` — paginated text top list with period & `@user`.
+    pub(crate) async fn top_list(&self, ctx: &Ctx, caller: &User, kind: Kind, arg: &str) -> Result<Out> {
+        let (target_id, rest) = extract_mention(arg);
+        let (user, name, target_guild) = match self.resolve_target(ctx, caller, target_id).await? {
+            Ok(r) => r,
+            Err(e) => return Ok(e.into()),
+        };
+        if let Err(e) = self.ingest.refresh_for_command(&user).await {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during top list failed");
+        }
+        let o = opts(&rest);
+        let days = o.period.as_ref().map_or(None, |p| p.0);
+        let label = o.period.as_ref().map_or("all time".to_owned(), |p| p.1.clone());
+        self.render_top_page(ctx.discord_id, &user, &name, target_guild, kind, days, &label, 0).await
+    }
+
+    pub(crate) async fn top_turn(&self, ctx: &Ctx, target_user_id: i32, kind: Kind, days: i64, page: usize) -> Result<Out> {
+        let Ok(user) = self.db().user(target_user_id).await else {
+            return Ok(reply("That account is no longer available.").into());
+        };
+        let (name, target_guild) = if self.db().1.id(ctx.discord_id) == user.discord_hash {
+            (ctx.name.clone(), None)
+        } else {
+            let Some(g) = ctx.guild else { return Ok(member_missing().into()) };
+            let Some(name) = self.roster_read(Some(g), self.db().member_name(g, user.id)).await? else {
+                return Ok(roster_pending().into());
+            };
+            let Some(name) = name else { return Ok(member_missing().into()) };
+            (name, Some(g))
+        };
+        let days_opt = (days > 0).then_some(days);
+        let label = match days_opt {
+            None => "all time".to_owned(),
+            Some(7) => "week".to_owned(),
+            Some(30) => "month".to_owned(),
+            Some(90) => "quarter".to_owned(),
+            Some(182) => "half year".to_owned(),
+            Some(365) => "year".to_owned(),
+            Some(n) => format!("{n} days"),
+        };
+        self.render_top_page(ctx.discord_id, &user, &name, target_guild, kind, days_opt, &label, page).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn render_top_page(
+        &self, owner_discord: i64, user: &User, name: &str, target_guild: Option<i64>,
+        kind: Kind, days: Option<i64>, label: &str, page: usize,
+    ) -> Result<Out> {
+        let from = days.map_or(i64::MIN, |d| now() - d * DAY);
+        let h = match target_guild {
+            Some(g) => match self.load_member(g, user, from).await? {
+                Ok(h) => h,
+                Err(e) => return Ok(e.into()),
+            },
+            None => match self.load_window(user, from, kind == Kind::Artist).await? {
+                Some(h) => h,
+                None => return Ok(account_changed().into()),
+            },
+        };
+        let slice = stats::range(&h.entries, from, i64::MAX);
+        let ranked = stats::top(slice, h.key(kind));
+        let total_items = ranked.len();
+        let pages = total_items.div_ceil(PAGE_SIZE).max(1);
+        let page = page.min(pages - 1);
+        let start = page * PAGE_SIZE;
+        let shown = &ranked[start..(start + PAGE_SIZE).min(total_items)];
+        let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
+        let lines: Vec<String> = shown
+            .iter()
+            .enumerate()
+            .map(|(i, (id, plays))| format!("{}\\. **{}** · {}", start + i + 1, names[id], count(*plays, "play")))
+            .collect();
+        let desc = if lines.is_empty() { "No listens in this period.".to_owned() } else { lines.join("\n") };
+        let footer = format!(
+            "Page {}/{pages} · {} · {}",
+            page + 1,
+            count(total_items, &format!("different {}", &kind_word(kind)[..kind_word(kind).len() - 1])),
+            count(slice.len(), "play"),
+        );
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label})", kind_word(kind))).url(crate::lb::profile_url(&user.lb_name)))
+            .description(desc)
+            .footer(EmbedFooterBuilder::new(footer))
+            .build();
+        let components = if pages > 1 {
+            let prefix = format!("top:{owner_discord}:{}:{}:{}", user.id, kind_code(kind), days.unwrap_or(0));
+            vec![pager_row(&prefix, page, pages)]
+        } else {
+            Vec::new()
+        };
+        Ok(Out { embed: with_note(e, user.indexing_note()), components, files: Vec::new() })
+    }
+
+    /// `,artist` / `,album` / `,track` — detailed entity card with cover, tags, personal stats, sub-items, and server rank.
+    pub(crate) async fn entity_info(&self, ctx: &Ctx, user: &User, kind: Kind, query: Option<String>) -> Result<Out> {
+        let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
+        if let Err(e) = refreshed {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during entity info failed");
+        }
+        let (artist, name, now_meta) = match subject? {
+            Ok(s) => s,
+            Err(e) => return Ok(e.into()),
+        };
+        let (track_for_art, album_for_art) = match kind {
+            Kind::Artist => (now_meta.0.clone(), None),
+            Kind::Album => (now_meta.0.clone(), name.as_deref()),
+            Kind::Track => (name.clone(), None),
+        };
+        let (art, found) = tokio::join!(
+            self.art(kind, &artist, track_for_art.as_deref(), album_for_art, now_meta.1.clone()),
+            self.db().find_mapped(kind, &artist, name.as_deref(), &now_meta.1),
+        );
+        let (id, title) = match found? {
+            IdentityMatch::Found(id, title) => (id, title),
+            IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved().into()),
+            IdentityMatch::Missing => {
+                return Ok(reply(format!("You haven't listened to **{}**.", escape(name.as_deref().unwrap_or(&artist)))).into());
+            }
+        };
+        let Some(h) = self.load_window(user, i64::MIN, true).await? else { return Ok(account_changed().into()) };
+        let of_id = h.counts_for(kind, id);
+        let matching: Vec<_> = h.entries.iter().filter(|e| of_id(e)).copied().collect();
+        let total_plays = matching.len();
+        let month_cut = now() - 30 * DAY;
+        let month_plays = matching.iter().filter(|e| e.ts >= month_cut).count();
+        let ranked = stats::top(&h.entries, h.key(kind));
+        let rank = ranked.iter().position(|(k, _)| *k == id).map(|i| i + 1);
+
+        let mut lines = Vec::new();
+        let mut summary_parts = vec![bold_count(total_plays, "play")];
+        if let Some(r) = rank {
+            summary_parts.push(format!("#{} in your library", num(r)));
+        }
+        if month_plays > 0 {
+            summary_parts.push(format!("{} in the last 30 days", count(month_plays, "play")));
+        }
+        lines.push(summary_parts.join(" · "));
+        if let (Some(first), Some(last)) = (matching.first(), matching.last()) {
+            lines.push(format!("First listened {} · last {}", date(first.ts), ago(last.ts)));
+        }
+
+        // Sub-items: top tracks & albums for Artist, top tracks for Album.
+        if kind == Kind::Artist && !matching.is_empty() {
+            let top_tracks = stats::top(&matching, h.key(Kind::Track));
+            let top_albums = stats::top(&matching, h.key(Kind::Album));
+            let track_ids: Vec<i32> = top_tracks.iter().take(5).map(|r| r.0).collect();
+            let album_ids: Vec<i32> = top_albums.iter().take(5).map(|r| r.0).collect();
+            let (t_parts, a_parts) = tokio::try_join!(
+                self.db().name_parts(Kind::Track, &track_ids),
+                self.db().name_parts(Kind::Album, &album_ids),
+            )?;
+            if !top_tracks.is_empty() {
+                let items = top_tracks.iter().take(5).map(|(tid, n)| {
+                    let t = t_parts.get(tid).map_or("?", |p| p.1.as_str());
+                    format!("{} · {}", escape(t), count(*n, "play"))
+                });
+                lines.push(format!("\n**Your top tracks**\n{}", numbered(items)));
+            }
+            if !top_albums.is_empty() {
+                let items = top_albums.iter().take(5).map(|(aid, n)| {
+                    let a = a_parts.get(aid).map_or("?", |p| p.1.as_str());
+                    format!("{} · {}", escape(a), count(*n, "play"))
+                });
+                lines.push(format!("\n**Your top albums**\n{}", numbered(items)));
+            }
+        } else if kind == Kind::Album && !matching.is_empty() {
+            let top_tracks = stats::top(&matching, h.key(Kind::Track));
+            let track_ids: Vec<i32> = top_tracks.iter().take(10).map(|r| r.0).collect();
+            let t_parts = self.db().name_parts(Kind::Track, &track_ids).await?;
+            let items = top_tracks.iter().take(10).map(|(tid, n)| {
+                let t = t_parts.get(tid).map_or("?", |p| p.1.as_str());
+                format!("{} · {}", escape(t), count(*n, "play"))
+            });
+            lines.push(format!("\n**Your tracks on this album**\n{}", numbered(items)));
+        }
+
+        // Server summary line when in a guild.
+        let mut footer_lines = Vec::new();
+        if let Some(tags) = art.tags.clone() {
+            footer_lines.push(tags);
+        }
+        if let Some(g) = ctx.guild
+            && let Some(wk) = self.roster_read(Some(g), self.db().who_knows_page(kind, id, Some(g), 0, 100)).await?
+            && let Some(first) = wk.first()
+        {
+            let mut srv = format!("Server: {} · {}", count(first.listeners, "listener"), count(first.total, "play"));
+            if let Some(pos) = wk.iter().position(|r| r.user_id == user.id) {
+                srv.push_str(&format!(" · you're #{}", pos + 1));
+            }
+            footer_lines.push(srv);
+        }
+        if let Some(note) = user.indexing_note() {
+            footer_lines.push(note.to_owned());
+        }
+
+        let mut art = art;
+        if kind == Kind::Artist && art.cover.is_none() {
+            art.cover = crate::lb::cover_url(&now_meta.1);
+        }
+        let accent = self.accent_color(&art).await;
+        let kind_label = match kind { Kind::Artist => "Artist", Kind::Album => "Album", Kind::Track => "Track" };
+        let mut eb = EmbedBuilder::new()
+            .color(accent)
+            .author(EmbedAuthorBuilder::new(format!("{kind_label} info · {}", ctx.name)))
+            .title(title.chars().take(256).collect::<String>())
+            .description(lines.join("\n"));
+        if !footer_lines.is_empty() {
+            eb = eb.footer(EmbedFooterBuilder::new(footer_lines.join("\n")));
+        }
+        Ok(with_art(eb, art).into())
+    }
+
+    /// `,plays` / `,ap` / `,alp` / `,tp` — quick play count check.
+    pub(crate) async fn plays_cmd(&self, ctx: &Ctx, user: &User, kind: Kind, query: Option<String>) -> Result<Out> {
+        let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
+        if let Err(e) = refreshed {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during plays failed");
+        }
+        let (artist, name, now_meta) = match subject? {
+            Ok(s) => s,
+            Err(e) => return Ok(e.into()),
+        };
+        let (id, title) = match self.db().find_mapped(kind, &artist, name.as_deref(), &now_meta.1).await? {
+            IdentityMatch::Found(id, title) => (id, title),
+            IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved().into()),
+            IdentityMatch::Missing => {
+                return Ok(reply(format!("You have **0** plays for **{}**.", escape(name.as_deref().unwrap_or(&artist)))).into());
+            }
+        };
+        let n = self.db().plays(kind, id, user.id, false).await?;
+        let text = format!("**{}** has {} for **{}**.", escape(&ctx.name), bold_count(n, "play"), escape(&title));
+        Ok(with_note(reply(text), user.indexing_note()).into())
+    }
+
+    /// `,profile` / `,user` / `,stats` — user summary card with `@user` support.
+    pub(crate) async fn profile(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
+        let (target_id, _) = extract_mention(arg);
+        let (user, name, target_guild) = match self.resolve_target(ctx, caller, target_id).await? {
+            Ok(r) => r,
+            Err(e) => return Ok(e.into()),
+        };
+        if let Err(e) = self.ingest.refresh_for_command(&user).await {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during profile failed");
+        }
+        let h = match target_guild {
+            Some(g) => match self.load_member(g, &user, i64::MIN).await? {
+                Ok(h) => h,
+                Err(e) => return Ok(e.into()),
+            },
+            None => match self.load_window(&user, i64::MIN, true).await? {
+                Some(h) => h,
+                None => return Ok(account_changed().into()),
+            },
+        };
+        let artists = stats::top(&h.entries, h.key(Kind::Artist));
+        let albums = stats::top(&h.entries, h.key(Kind::Album));
+        let tracks = stats::top(&h.entries, h.key(Kind::Track));
+        let total = h.entries.len();
+        let span_days = h.entries.first().map_or(1.0, |e| ((now() - e.ts).max(DAY) as f64) / DAY as f64);
+        let avg_day = total as f64 / span_days;
+
+        let mut lines = vec![
+            format!(
+                "{} · {} · {} · {}",
+                bold_count(total, "play"),
+                bold_count(artists.len(), "artist"),
+                bold_count(albums.len(), "album"),
+                bold_count(tracks.len(), "track"),
+            ),
+            format!("Average: **{avg_day:.1}** plays/day"),
+        ];
+        if let Some(first) = h.entries.first() {
+            lines.push(format!("Scrobbling since {} ({})", date(first.ts), ago(first.ts)));
+        }
+        let mut extras = Vec::new();
+        if let Some(obs) = self.db().user_obscurity(user.id).await? {
+            extras.push(format!("Obscurity: **{obs}**/100"));
+        }
+        if let Some(g) = ctx.guild
+            && let Some(crowns) = self.roster_read(Some(g), self.db().user_crown_count(g, user.id)).await?
+            && crowns > 0
+        {
+            extras.push(format!("Server crowns: 👑 **{}**", num(crowns)));
+        }
+        if !extras.is_empty() {
+            lines.push(extras.join(" · "));
+        }
+        if !artists.is_empty() {
+            let top3: Vec<_> = artists.iter().take(3).copied().collect();
+            let names = self.names_of(Kind::Artist, top3.iter().map(|r| r.0)).await?;
+            let list = top3
+                .iter()
+                .map(|(id, n)| format!("**{}** ({})", names[id], count(*n, "play")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("\n**Top artists**\n{list}"));
+        }
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Profile · {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .description(lines.join("\n"))
+            .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {} · {}", user.lb_name, h.tz_note())))
+            .build();
+        Ok(with_note(e, user.indexing_note()).into())
+    }
+
+    /// `,crowns` — paginated list of a user's crowns in this server.
+    pub(crate) async fn crowns(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Crowns only work in servers.").into());
+        };
+        let (target_id, _) = extract_mention(arg);
+        let (user, name, _) = match self.resolve_target(ctx, caller, target_id).await? {
+            Ok(r) => r,
+            Err(e) => return Ok(e.into()),
+        };
+        self.render_crowns_page(ctx.discord_id, guild, user.id, &name, 0).await
+    }
+
+    pub(crate) async fn crowns_turn(&self, ctx: &Ctx, target_user_id: i32, page: usize) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Crowns only work in servers.").into());
+        };
+        let Some(name) = self.roster_read(Some(guild), self.db().member_name(guild, target_user_id)).await? else {
+            return Ok(roster_pending().into());
+        };
+        let Some(name) = name else {
+            return Ok(member_missing().into());
+        };
+        self.render_crowns_page(ctx.discord_id, guild, target_user_id, &name, page).await
+    }
+
+    async fn render_crowns_page(&self, owner: i64, guild: i64, user_id: i32, name: &str, page: usize) -> Result<Out> {
+        if !self.db().guild_settings(guild).await?.crowns_enabled {
+            return Ok(reply("Crowns are disabled in this server.").into());
+        }
+        let offset = (page * PAGE_SIZE) as i64;
+        let Some((rows, total)) = self
+            .roster_read(Some(guild), self.db().user_crowns(guild, user_id, offset, PAGE_SIZE as i64))
+            .await?
+        else {
+            return Ok(roster_pending().into());
+        };
+        let pages = (total as usize).div_ceil(PAGE_SIZE).max(1);
+        let page = page.min(pages - 1);
+        let start = page * PAGE_SIZE;
+        let lines: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (_, artist, plays))| format!("{}\\. **{}** · {}", start + i + 1, escape(artist), count(*plays, "play")))
+            .collect();
+        let desc = if lines.is_empty() {
+            "No crowns in this server yet. Run `,w` on artists you lead to claim them!".to_owned()
+        } else {
+            lines.join("\n")
+        };
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .title(format!("👑 Crowns for {name}"))
+            .description(desc)
+            .footer(EmbedFooterBuilder::new(format!("Page {}/{pages} · {} in total", page + 1, count(total, "crown"))))
+            .build();
+        let components = if pages > 1 {
+            vec![pager_row(&format!("crp:{owner}:{user_id}"), page, pages)]
+        } else {
+            Vec::new()
+        };
+        Ok(Out { embed: e, components, files: Vec::new() })
+    }
+
+    /// `,crownleaderboard` / `,clb` — server members ranked by crown count.
+    pub(crate) async fn crown_leaderboard(&self, ctx: &Ctx) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Crown leaderboard only works in servers.").into());
+        };
+        if !self.db().guild_settings(guild).await?.crowns_enabled {
+            return Ok(reply("Crowns are disabled in this server.").into());
+        }
+        let Some(rows) = self.roster_read(Some(guild), self.db().crown_leaderboard(guild, 15)).await? else {
+            return Ok(roster_pending().into());
+        };
+        let lines = rows.iter().map(|(_, name, lb_name, crowns)| {
+            format!("[{}]({}) · 👑 **{}**", link_text(name), crate::lb::profile_url(lb_name), num(*crowns))
+        });
+        let server = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "this server".into());
+        let e = embed(format!("👑 Crown leaderboard in {server}"), numbered(lines))
+            .footer(EmbedFooterBuilder::new("Crowns are claimed via ,w when leading an artist"))
+            .build();
+        Ok(e.into())
+    }
+
+    /// `,serverartists` / `,serveralbums` / `,servertracks` — all-time or windowed period server leaderboards.
+    pub(crate) async fn server_top(&self, ctx: &Ctx, kind: Kind, arg: &str) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Server leaderboards only work in servers.").into());
+        };
+        if self.roster_ticket(guild).is_none() {
+            return Ok(roster_pending().into());
+        }
+        let o = opts(arg);
+        let (from, label) = since(&o, None, "all time");
+        let server = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "this server".into());
+
+        if from == i64::MIN {
+            let Some(rows) = self.roster_read(Some(guild), self.db().server_top_alltime(guild, kind, 15)).await? else {
+                return Ok(roster_pending().into());
+            };
+            let lines = rows.iter().map(|(_, name, plays, listeners)| {
+                format!("**{}** · {} ({})", escape(name), count(*plays, "play"), count(*listeners, "listener"))
+            });
+            let e = embed(format!("Top {} in {server} (all time)", kind_word(kind)), numbered(lines)).build();
+            return Ok(e.into());
+        }
+
+        // Windowed period: decode recent chunks per active member, then resolve metadata ONCE for the whole server.
+        let Some(ticket) = self.roster_ticket(guild) else {
+            return Ok(roster_pending().into());
+        };
+        let members = self.db().guild_active_members(guild, from, SERVER_WINDOW_MEMBERS).await?;
+        let mut member_entries = Vec::with_capacity(members.len());
+        let mut all_tracks = std::collections::HashSet::new();
+        let mut all_recordings = std::collections::HashSet::new();
+        let mut all_artists = std::collections::HashSet::new();
+        for (member, _) in &members {
+            let Some((entries, _)) = self.db().history_since(member, Some(guild), from).await? else { continue };
+            let slice: Vec<_> = stats::range(&entries, from, i64::MAX).to_vec();
+            if slice.is_empty() {
+                continue;
+            }
+            for e in &slice {
+                if kind == Kind::Artist {
+                    all_tracks.insert(e.track);
+                    if e.artist != 0 {
+                        all_artists.insert(e.artist);
+                    }
+                }
+                if e.recording != 0 {
+                    all_recordings.insert(e.recording);
+                }
+            }
+            member_entries.push(slice);
+        }
+        if self.roster_ticket(guild) != Some(ticket) {
+            return Ok(roster_pending().into());
+        }
+        let recordings: Vec<i32> = all_recordings.into_iter().collect();
+        let (track_artists, credits, artist_keys, recording_keys) = match kind {
+            Kind::Artist => {
+                let tracks: Vec<i32> = all_tracks.into_iter().collect();
+                let (ta, cr) = tokio::try_join!(self.db().track_artists(&tracks), self.db().track_credits(&recordings))?;
+                all_artists.extend(cr.values().flatten().map(|c| c.1));
+                let artists: Vec<i32> = all_artists.into_iter().collect();
+                let ak = self.db().history_identities(Kind::Artist, &artists).await?;
+                (ta, cr, ak, HashMap::new())
+            }
+            Kind::Track => (
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                self.db().history_identities(Kind::Track, &recordings).await?,
+            ),
+            Kind::Album => (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()),
+        };
+        let mut totals: HashMap<i32, (i64, usize)> = HashMap::new();
+        for slice in &member_entries {
+            let mut per_member: HashMap<i32, i64> = HashMap::new();
+            for e in slice {
+                match kind {
+                    Kind::Artist => {
+                        let main = if e.artist != 0 { Some(e.artist) } else { track_artists.get(&e.track).copied() };
+                        if let Some(id) = main {
+                            let k = artist_keys.get(&id).copied().unwrap_or(id);
+                            *per_member.entry(k).or_default() += 1;
+                        }
+                        if let Some(list) = credits.get(&e.recording) {
+                            for &(_, cid) in list {
+                                let k = artist_keys.get(&cid).copied().unwrap_or(cid);
+                                *per_member.entry(k).or_default() += 1;
+                            }
+                        }
+                    }
+                    Kind::Album => {
+                        if e.album != 0 {
+                            *per_member.entry(e.album).or_default() += 1;
+                        }
+                    }
+                    Kind::Track => {
+                        let rk = e.recording_key();
+                        let k = recording_keys.get(&rk).copied().unwrap_or(rk);
+                        *per_member.entry(k).or_default() += 1;
+                    }
+                }
+            }
+            for (entity_id, plays) in per_member {
+                let entry = totals.entry(entity_id).or_insert((0, 0));
+                entry.0 += plays;
+                entry.1 += 1;
+            }
+        }
+        let mut ranked: Vec<(i32, i64, usize)> = totals.into_iter().map(|(k, (p, l))| (k, p, l)).collect();
+        ranked.sort_unstable_by_key(|&(k, p, _)| (std::cmp::Reverse(p), k));
+        let shown = &ranked[..ranked.len().min(15)];
+        let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
+        let lines = shown.iter().map(|(id, plays, listeners)| {
+            format!("**{}** · {} ({})", names[id], count(*plays, "play"), count(*listeners, "listener"))
+        });
+        let e = embed(format!("Top {} in {server} ({label})", kind_word(kind)), numbered(lines))
+            .footer(EmbedFooterBuilder::new(format!("Aggregated from {} active members", members.len())))
+            .build();
+        Ok(e.into())
+    }
+
+    /// `,members` — server members ranked by total listens (or plays in a period).
+    pub(crate) async fn server_members_cmd(&self, ctx: &Ctx, arg: &str) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Server members leaderboard only works in servers.").into());
+        };
+        if self.roster_ticket(guild).is_none() {
+            return Ok(roster_pending().into());
+        }
+        let o = opts(arg);
+        let (from, label) = since(&o, None, "all time");
+        let server = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "this server".into());
+
+        if from == i64::MIN {
+            let Some(rows) = self.roster_read(Some(guild), self.db().server_members(guild, 15)).await? else {
+                return Ok(roster_pending().into());
+            };
+            let lines = rows.iter().map(|(_, name, lb_name, listens)| {
+                format!("[{}]({}) · {}", link_text(name), crate::lb::profile_url(lb_name), bold_count(*listens, "play"))
+            });
+            let e = embed(format!("Top listeners in {server} (all time)"), numbered(lines)).build();
+            return Ok(e.into());
+        }
+
+        let Some(ticket) = self.roster_ticket(guild) else {
+            return Ok(roster_pending().into());
+        };
+        let members = self.db().guild_active_members(guild, from, SERVER_WINDOW_MEMBERS).await?;
+        let mut scored: Vec<(usize, String, String)> = Vec::new();
+        for (member, name) in members {
+            let Some((entries, _)) = self.db().history_since(&member, Some(guild), from).await? else { continue };
+            let plays = stats::range(&entries, from, i64::MAX).len();
+            if plays > 0 {
+                scored.push((plays, name, member.lb_name));
+            }
+        }
+        if self.roster_ticket(guild) != Some(ticket) {
+            return Ok(roster_pending().into());
+        }
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let lines = scored.iter().take(15).map(|(plays, name, lb_name)| {
+            format!("[{}]({}) · {}", link_text(name), crate::lb::profile_url(lb_name), bold_count(*plays, "play"))
+        });
+        let e = embed(format!("Top listeners in {server} ({label})"), numbered(lines)).build();
+        Ok(e.into())
+    }
+
+    /// `/block`, `/unblock`, `/selfblock`, `/selfunblock` — exclude users from server WhoKnows, leaderboards, and crowns.
+    pub(crate) async fn block_user(&self, ctx: &Ctx, target_discord: i64, unblock: bool) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Blocking only works in servers.").into());
+        };
+        let Some(target) = self.db().user_by_discord(target_discord).await? else {
+            return Ok(member_missing().into());
+        };
+        if unblock {
+            let removed = self.db().unblock_member(guild, target.id, false).await?;
+            Ok(reply(if removed {
+                format!("**{}** is no longer blocked from this server's WhoKnows and crowns.", escape(&target.lb_name))
+            } else {
+                format!("**{}** was not blocked in this server.", escape(&target.lb_name))
+            }).into())
+        } else {
+            self.db().block_member(guild, target.id, false).await?;
+            Ok(reply(format!("**{}** is now hidden from this server's WhoKnows, leaderboards, and crowns.", escape(&target.lb_name))).into())
+        }
+    }
+
+    pub(crate) async fn self_block(&self, ctx: &Ctx, user: &User, unblock: bool) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Self-blocking only works in servers.").into());
+        };
+        if unblock {
+            let removed = self.db().unblock_member(guild, user.id, true).await?;
+            Ok(reply(if removed {
+                "You are visible in this server's WhoKnows and crowns again."
+            } else {
+                "You are not self-blocked here (if a server moderator blocked you, ask them to `/unblock`)."
+            }).into())
+        } else {
+            self.db().block_member(guild, user.id, true).await?;
+            Ok(reply("You are now hidden from this server's WhoKnows, leaderboards, and crowns. Use `/selfunblock` to undo.").into())
+        }
+    }
+
+    pub(crate) async fn crown_settings(&self, ctx: &Ctx, min_plays: Option<i32>, enabled: Option<bool>) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Crown settings only work in servers.").into());
+        };
+        let settings = if min_plays.is_some() || enabled.is_some() {
+            self.db().set_crown_settings(guild, min_plays, enabled).await?
+        } else {
+            self.db().guild_settings(guild).await?
+        };
+        let state = if settings.crowns_enabled { "enabled" } else { "disabled" };
+        let blocked = self.db().blocked_members(guild).await?;
+        let mut text = format!(
+            "Crowns are **{state}** · minimum plays to claim: **{}**.",
+            settings.crown_min_plays
+        );
+        if !blocked.is_empty() {
+            let names: Vec<String> = blocked
+                .iter()
+                .take(15)
+                .map(|(_, n, self_b)| if *self_b { format!("{} (self)", escape(n)) } else { escape(n) })
+                .collect();
+            text.push_str(&format!("\n\n**Blocked from server lists ({})**: {}", blocked.len(), names.join(", ")));
+        }
+        Ok(reply(text).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_ids_roundtrip() {
+        assert_eq!(parse_np_wk("npwk:42"), Some(42));
+        assert_eq!(parse_np_wk("other:42"), None);
+        assert_eq!(parse_wk_button("wkp:99:a:0:123:2:1"), Some((99, Kind::Artist, false, 123, 2)));
+        assert_eq!(parse_wk_button("wkp:99:t:1:55:0:0"), Some((99, Kind::Track, true, 55, 0)));
+        assert_eq!(parse_top_button("top:99:7:l:30:3:2"), Some((99, 7, Kind::Album, 30, 3)));
+        assert_eq!(parse_crowns_button("crp:99:7:1:2"), Some((99, 7, 1)));
+        assert_eq!(parse_namesake_select("ns:99:a:0"), Some((99, Kind::Artist, false)));
+    }
+
+    #[tokio::test]
+    async fn handlers_crowns_permissions_and_creative_smoke() -> Result<()> {
+        use std::sync::Arc;
+        use std::time::Instant;
+        use crate::lb::{Listen, TrackMetadata};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+        let guild = 990_000 + i64::from(tag);
+        let d1 = 990_001 + i64::from(tag);
+        let d2 = 990_002 + i64::from(tag);
+        let u1_id = db.upsert_user(d1, &format!("smoke-a-{tag}"), "tok").await?;
+        let u2_id = db.upsert_user(d2, &format!("smoke-b-{tag}"), "tok").await?;
+        db.add_members(guild, &[(d1, "Alice".into()), (d2, "Bob".into())]).await?;
+
+        let now_ts = now();
+        let make = |ts: i64, artist: &str, track: &str| Listen {
+            listened_at: ts as f64,
+            recording_msid: None,
+            track_metadata: TrackMetadata { artist_name: artist.into(), track_name: track.into(), release_name: Some("LP".into()), ..Default::default() },
+        };
+        let a_name = format!("Smoke Artist {tag}");
+        let mut l1 = Vec::new();
+        for i in 0..35 {
+            l1.push(make(now_ts - 3600 * (i + 1), &a_name, "Hit Song"));
+        }
+        let mut l2 = Vec::new();
+        for i in 0..31 {
+            l2.push(make(now_ts - 3600 * (i + 1), &a_name, "Other Song"));
+        }
+        db.store(u1_id, db.intern(&l1).await?, true).await?;
+        db.store(u2_id, db.intern(&l2).await?, true).await?;
+        let u1 = db.user(u1_id).await?;
+
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        bot.roster_gate.lock().unwrap().mark_ready(guild);
+        let ctx = Ctx { received: Instant::now(), discord_id: d1, guild: Some(guild), name: "Alice".into() };
+        let artist_id = db.find(Kind::Artist, &a_name, None).await?.unwrap().0;
+
+        // Enabled crowns: Alice claims the crown and sees 👑.
+        let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
+        assert!(wk_on.embed.description.as_deref().unwrap_or_default().contains("👑"));
+        assert_eq!(db.user_crown_count(guild, u1_id).await?, 1);
+
+        // Disabling crowns removes the stale crown, suppresses 👑, and gates ,crowns / ,clb.
+        db.set_crown_settings(guild, None, Some(false)).await?;
+        let wk_off = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
+        assert!(!wk_off.embed.description.as_deref().unwrap_or_default().contains("👑"));
+        assert_eq!(db.user_crown_count(guild, u1_id).await?, 0);
+        assert!(bot.crowns(&ctx, &u1, "").await?.embed.description.unwrap().contains("disabled"));
+        assert!(bot.crown_leaderboard(&ctx).await?.embed.description.unwrap().contains("disabled"));
+        db.set_crown_settings(guild, None, Some(true)).await?;
+
+        // Departed user on crowns_turn returns member_missing instead of caller's name (Bug #6).
+        db.remove_member(guild, d2).await?;
+        let departed = bot.crowns_turn(&ctx, u2_id, 0).await?;
+        assert!(departed.embed.description.as_deref().unwrap_or_default().contains("haven't connected"));
+        db.add_members(guild, &[(d2, "Bob".into())]).await?;
+
+        // Windowed server top, top list, profile, and creative commands all succeed.
+        assert!(bot.top_list(&ctx, &u1, Kind::Artist, "week").await?.embed.description.is_some());
+        assert!(bot.server_top(&ctx, Kind::Artist, "week").await?.embed.description.unwrap().contains(&a_name));
+        assert!(bot.profile(&ctx, &u1, "").await?.embed.description.unwrap().contains("35"));
+        assert!(bot.persona_cmd(&ctx, &u1, "").await?.embed.description.unwrap().contains("Night Owl"));
+        assert!(bot.sessions_cmd(&ctx, &u1, "").await?.embed.description.unwrap().contains("total sessions"));
+        assert!(bot.loyalty_cmd(&ctx, &u1, "").await?.embed.description.unwrap().contains("Ride-or-die"));
+        assert!(bot.roast_cmd(&ctx, &u1, "").await?.embed.description.is_some());
+        assert!(bot.roulette_cmd(&ctx, &u1, "server").await?.embed.description.unwrap().contains("Other Song"));
+        assert!(bot.server_awards(&ctx).await?.embed.description.unwrap().contains("Biggest Addict"));
+
+        db.forget_guild(guild).await?;
+        db.delete_user(u1_id).await?;
+        db.delete_user(u2_id).await?;
+        Ok(())
+    }
+}

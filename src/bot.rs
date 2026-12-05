@@ -101,8 +101,26 @@ pub struct CachedPopularity {
 enum Cmd {
     Login,
     Update,
-    Np,
+    Np { target: Option<i64> },
     Wk { kind: Kind, global: bool, query: Option<String> },
+    Recent { arg: String },
+    Top { kind: Kind, arg: String },
+    Info { kind: Kind, query: Option<String> },
+    Plays { kind: Kind, query: Option<String> },
+    Profile { arg: String },
+    Crowns { arg: String },
+    CrownLeaderboard,
+    ServerTop { kind: Kind, arg: String },
+    Members { arg: String },
+    Block { target: Option<i64>, unblock: bool },
+    SelfBlock { unblock: bool },
+    CrownSettings { min_plays: Option<i32>, enabled: Option<bool> },
+    Persona { arg: String },
+    Sessions { arg: String },
+    Loyalty { arg: String },
+    Roast { arg: String },
+    Roulette { arg: String },
+    Awards,
     Prefix(Option<String>),
     Privacy,
     Remove { confirm: bool },
@@ -265,7 +283,33 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "timezone" | "tz" | "settimezone" => Some(Cmd::Timezone(query.clone())),
         "login" | "set" | "setusername" | "connect" => Some(Cmd::Login),
         "update" | "u" => Some(Cmd::Update),
-        "np" | "nowplaying" => Some(Cmd::Np),
+        "np" | "nowplaying" => Some(Cmd::Np { target: crate::hist::extract_mention(rest).0 }),
+        "recent" | "r" | "recents" => Some(Cmd::Recent { arg: rest.to_owned() }),
+        "topartists" | "ta" => Some(Cmd::Top { kind: Kind::Artist, arg: rest.to_owned() }),
+        "topalbums" | "tab" | "talb" => Some(Cmd::Top { kind: Kind::Album, arg: rest.to_owned() }),
+        "toptracks" | "tt" => Some(Cmd::Top { kind: Kind::Track, arg: rest.to_owned() }),
+        "artist" | "a" => Some(Cmd::Info { kind: Kind::Artist, query }),
+        "album" | "al" => Some(Cmd::Info { kind: Kind::Album, query }),
+        "track" | "tr" => Some(Cmd::Info { kind: Kind::Track, query }),
+        "plays" | "p" | "trackplays" | "tp" => Some(Cmd::Plays { kind: Kind::Track, query }),
+        "artistplays" | "ap" => Some(Cmd::Plays { kind: Kind::Artist, query }),
+        "albumplays" | "alp" => Some(Cmd::Plays { kind: Kind::Album, query }),
+        "profile" | "user" | "stats" => Some(Cmd::Profile { arg: rest.to_owned() }),
+        "crowns" | "cw" => Some(Cmd::Crowns { arg: rest.to_owned() }),
+        "crownleaderboard" | "clb" | "crownlb" => Some(Cmd::CrownLeaderboard),
+        "serverartists" | "sa" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: rest.to_owned() }),
+        "serveralbums" | "sab" => Some(Cmd::ServerTop { kind: Kind::Album, arg: rest.to_owned() }),
+        "servertracks" | "st" => Some(Cmd::ServerTop { kind: Kind::Track, arg: rest.to_owned() }),
+        "members" | "servermembers" => Some(Cmd::Members { arg: rest.to_owned() }),
+        "selfblock" => Some(Cmd::SelfBlock { unblock: false }),
+        "selfunblock" => Some(Cmd::SelfBlock { unblock: true }),
+        "crownsettings" | "wksettings" => Some(Cmd::CrownSettings { min_plays: None, enabled: None }),
+        "persona" | "vibe" | "personality" => Some(Cmd::Persona { arg: rest.to_owned() }),
+        "sessions" | "marathon" | "marathons" => Some(Cmd::Sessions { arg: rest.to_owned() }),
+        "loyalty" | "loyal" | "ghosted" => Some(Cmd::Loyalty { arg: rest.to_owned() }),
+        "roast" | "judge" => Some(Cmd::Roast { arg: rest.to_owned() }),
+        "roulette" | "spin" => Some(Cmd::Roulette { arg: rest.to_owned() }),
+        "awards" | "superlatives" => Some(Cmd::Awards),
         "whoknows" | "w" | "wk" | "thosewhoknow" => wk(Kind::Artist, false),
         "whoknowsalbum" | "wa" | "wka" | "wkab" | "wab" | "wkal" | "wkalbum" => wk(Kind::Album, false),
         "whoknowstrack" | "wt" | "wkt" | "wktr" | "wtr" | "wktrack" => wk(Kind::Track, false),
@@ -283,23 +327,68 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
 }
 
 /// Slash commands that depend on a server's member list or custom prefix and are hidden in DMs.
-const SERVER_ONLY_SLASH: [&str; 8] = [
+const SERVER_ONLY_SLASH: [&str; 20] = [
     "wk", "wkalbum", "wktrack", "prefix", "refreshmembers", "taste", "affinity", "servericeberg",
+    "crowns", "crownleaderboard", "serverartists", "serveralbums", "servertracks", "members",
+    "block", "unblock", "selfblock", "selfunblock", "crownsettings", "awards",
 ];
 
 pub fn slash_commands(user_install: bool) -> Vec<Command> {
     let cmd = |name: &str, desc: &str| CommandBuilder::new(name, desc, CommandType::ChatInput);
     let query = |desc: &str| StringBuilder::new("query", desc).required(false).autocomplete(true);
+    let period = || StringBuilder::new("time-period", "Time period").required(false).choices(PERIOD_CHOICES);
+    let kind = || StringBuilder::new("type", "Artists, albums or tracks (default: artists)").required(false).choices(KIND_CHOICES);
+    let target_user = || UserBuilder::new("user", "Another server member to show (default: you)").required(false);
     let mut out = vec![
         cmd("login", "Connect your ListenBrainz account").build(),
         cmd("update", "Fetch your latest listens").build(),
-        cmd("np", "Your current or last played track").build(),
+        cmd("np", "Current or last played track").option(target_user()).build(),
+        cmd("recent", "Most recent tracks").option(target_user()).build(),
+        cmd("topartists", "Top artists as a list").option(period()).option(target_user()).build(),
+        cmd("topalbums", "Top albums as a list").option(period()).option(target_user()).build(),
+        cmd("toptracks", "Top tracks as a list").option(period()).option(target_user()).build(),
+        cmd("artist", "Detailed stats for an artist").option(query("Artist")).build(),
+        cmd("album", "Detailed stats for an album").option(query("Artist - Album")).build(),
+        cmd("track", "Detailed stats for a track").option(query("Artist - Track")).build(),
+        cmd("plays", "Your play count for a track").option(query("Artist - Track")).build(),
+        cmd("artistplays", "Your play count for an artist").option(query("Artist")).build(),
+        cmd("albumplays", "Your play count for an album").option(query("Artist - Album")).build(),
+        cmd("profile", "Overview of a listening profile").option(target_user()).build(),
         cmd("wk", "Who listens to an artist in this server").option(query("Artist")).build(),
         cmd("wkalbum", "Who listens to an album in this server").option(query("Artist - Album")).build(),
         cmd("wktrack", "Who listens to a track in this server").option(query("Artist - Track")).build(),
         cmd("gwk", "Who listens to an artist across the bot").option(query("Artist")).build(),
         cmd("gwkalbum", "Who listens to an album across the bot").option(query("Artist - Album")).build(),
         cmd("gwktrack", "Who listens to a track across the bot").option(query("Artist - Track")).build(),
+        cmd("crowns", "Artist crowns held in this server").option(target_user()).build(),
+        cmd("crownleaderboard", "Members with the most crowns in this server").build(),
+        cmd("serverartists", "Most played artists in this server").option(period()).build(),
+        cmd("serveralbums", "Most played albums in this server").option(period()).build(),
+        cmd("servertracks", "Most played tracks in this server").option(period()).build(),
+        cmd("members", "Top listeners in this server").option(period()).build(),
+        cmd("block", "Hide a member from this server's WhoKnows and crowns")
+            .option(UserBuilder::new("user", "Member to block").required(true))
+            .default_member_permissions(Permissions::MANAGE_GUILD)
+            .build(),
+        cmd("unblock", "Restore a blocked member to this server's WhoKnows and crowns")
+            .option(UserBuilder::new("user", "Member to unblock").required(true))
+            .default_member_permissions(Permissions::MANAGE_GUILD)
+            .build(),
+        cmd("selfblock", "Hide yourself from this server's WhoKnows and crowns").build(),
+        cmd("selfunblock", "Show yourself in this server's WhoKnows and crowns again").build(),
+        cmd("crownsettings", "Configure or view this server's crown rules and blocked users")
+            .option(IntegerBuilder::new("min-plays", "Minimum plays required to claim a crown").min_value(1).max_value(10_000).required(false))
+            .option(BooleanBuilder::new("enabled", "Enable or disable crowns in this server").required(false))
+            .default_member_permissions(Permissions::MANAGE_GUILD)
+            .build(),
+        cmd("persona", "Your listening personality archetype and trait bars").option(target_user()).build(),
+        cmd("sessions", "Listening sessions, longest marathons, daily streaks and droughts").option(target_user()).build(),
+        cmd("loyalty", "Your ride-or-die artists and ghosted past favorites").option(target_user()).build(),
+        cmd("roast", "A data-backed roast of a listening history").option(target_user()).build(),
+        cmd("roulette", "Spin a forgotten track from your vault or a server member's favorite")
+            .option(StringBuilder::new("mode", "Personal vault or server pick").required(false).choices([("My vault", "vault"), ("Server pick", "server")]))
+            .build(),
+        cmd("awards", "Server-wide superlative awards").build(),
         cmd("prefix", "Change the text command prefix for this server")
             .option(StringBuilder::new("prefix", "New prefix (up to 5 characters)").required(true))
             .default_member_permissions(Permissions::MANAGE_GUILD)
@@ -316,29 +405,28 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .option(StringBuilder::new("zone", "City or time zone, e.g. Istanbul").required(false).autocomplete(true))
             .build(),
     ];
-    let period = || StringBuilder::new("time-period", "Time period").required(false).choices(PERIOD_CHOICES);
-    let kind = || StringBuilder::new("type", "Artists, albums or tracks (default: artists)").required(false).choices(KIND_CHOICES);
     let this_year = crate::stats::civil(crate::hist::now().div_euclid(crate::stats::DAY)).0;
     let years = || (this_year - 24..=this_year).rev().map(|y| (y.to_string(), y));
     for (name, desc) in HIST_SLASH {
         let mut c = cmd(name, desc);
         match name {
-            "streaks" | "gaps" | "overdue" => c = c.option(kind()),
-            "discoveries" | "comebacks" | "movers" => c = c.option(period()).option(kind()),
+            "streaks" | "gaps" | "overdue" => c = c.option(kind()).option(target_user()),
+            "discoveries" | "comebacks" | "movers" => c = c.option(period()).option(kind()).option(target_user()),
             "discoverydate" | "lastlistened" => {
                 c = c.option(kind()).option(StringBuilder::new("query", "Artist, or Artist - Name (default: what you're playing)").required(false).autocomplete(true))
             }
-            "pace" => c = c.option(IntegerBuilder::new("goal", "Play count to reach (default: the next round number)").min_value(1).required(false).autocomplete(true)).option(period()),
+            "pace" => c = c.option(IntegerBuilder::new("goal", "Play count to reach (default: the next round number)").min_value(1).required(false).autocomplete(true)).option(period()).option(target_user()),
             "artistpace" => {
                 c = c
                     .option(StringBuilder::new("artist", "Artist (default: what you're playing)").required(false).autocomplete(true))
                     .option(IntegerBuilder::new("goal", "Play count to reach (default: the next round number)").min_value(1).required(false).autocomplete(true))
             }
-            "milestone" => c = c.option(IntegerBuilder::new("number", "Listen number (default: your last round milestone)").min_value(1).required(false).autocomplete(true)),
+            "milestone" => c = c.option(IntegerBuilder::new("number", "Listen number (default: your last round milestone)").min_value(1).required(false).autocomplete(true)).option(target_user()),
             // Discord allows 25 choices; older years still work with the text command.
-            "year" => c = c.option(IntegerBuilder::new("year", "Year (default: this year)").required(false).choices(years())),
-            "taste" => c = c.option(UserBuilder::new("user", "Who to compare with").required(true)).option(period()),
-            "recap" | "iceberg" | "receipt" | "hidden" | "obscurity" | "decades" | "listeningtime" | "clock" => c = c.option(period()),
+            "year" => c = c.option(IntegerBuilder::new("year", "Year (default: this year)").required(false).choices(years())).option(target_user()),
+            "taste" => c = c.option(UserBuilder::new("user", "Who to compare with").required(true)).option(period()).option(kind()),
+            "recap" | "iceberg" | "receipt" | "hidden" | "obscurity" | "decades" | "listeningtime" | "clock" => c = c.option(period()).option(target_user()),
+            "overview" | "streak" | "onthisday" | "obsessions" | "unlinked" => c = c.option(target_user()),
             "growth" => {
                 c = c
                     .option(IntegerBuilder::new("year", "Plays per month of this year (default: plays per year)").required(false).choices(years()))
@@ -416,11 +504,67 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
             _ => None,
         })
     };
+    let user_opt = |name: &str| {
+        data.options.iter().find(|o| o.name == name).and_then(|o| match o.value {
+            CommandOptionValue::User(id) => Some(id.get() as i64),
+            _ => None,
+        })
+    };
+    let int_opt = |name: &str| {
+        data.options.iter().find(|o| o.name == name).and_then(|o| match o.value {
+            CommandOptionValue::Integer(n) => Some(n),
+            _ => None,
+        })
+    };
+    let bool_opt = |name: &str| {
+        data.options.iter().find(|o| o.name == name).and_then(|o| match o.value {
+            CommandOptionValue::Boolean(b) => Some(b),
+            _ => None,
+        })
+    };
+    let period_and_user = || {
+        let mut parts = Vec::new();
+        if let Some(u) = user_opt("user") {
+            parts.push(format!("<@{u}>"));
+        }
+        if let Some(p) = string("time-period") {
+            parts.push(p);
+        }
+        parts.join(" ")
+    };
     let wk = |kind, global| Some(Cmd::Wk { kind, global, query: string("query") });
     match data.name.as_str() {
         "login" => Some(Cmd::Login),
         "update" => Some(Cmd::Update),
-        "np" => Some(Cmd::Np),
+        "np" => Some(Cmd::Np { target: user_opt("user") }),
+        "recent" => Some(Cmd::Recent { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "topartists" => Some(Cmd::Top { kind: Kind::Artist, arg: period_and_user() }),
+        "topalbums" => Some(Cmd::Top { kind: Kind::Album, arg: period_and_user() }),
+        "toptracks" => Some(Cmd::Top { kind: Kind::Track, arg: period_and_user() }),
+        "artist" => Some(Cmd::Info { kind: Kind::Artist, query: string("query") }),
+        "album" => Some(Cmd::Info { kind: Kind::Album, query: string("query") }),
+        "track" => Some(Cmd::Info { kind: Kind::Track, query: string("query") }),
+        "plays" => Some(Cmd::Plays { kind: Kind::Track, query: string("query") }),
+        "artistplays" => Some(Cmd::Plays { kind: Kind::Artist, query: string("query") }),
+        "albumplays" => Some(Cmd::Plays { kind: Kind::Album, query: string("query") }),
+        "profile" => Some(Cmd::Profile { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "crowns" => Some(Cmd::Crowns { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "crownleaderboard" => Some(Cmd::CrownLeaderboard),
+        "serverartists" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: string("time-period").unwrap_or_default() }),
+        "serveralbums" => Some(Cmd::ServerTop { kind: Kind::Album, arg: string("time-period").unwrap_or_default() }),
+        "servertracks" => Some(Cmd::ServerTop { kind: Kind::Track, arg: string("time-period").unwrap_or_default() }),
+        "members" => Some(Cmd::Members { arg: string("time-period").unwrap_or_default() }),
+        "block" => Some(Cmd::Block { target: user_opt("user"), unblock: false }),
+        "unblock" => Some(Cmd::Block { target: user_opt("user"), unblock: true }),
+        "selfblock" => Some(Cmd::SelfBlock { unblock: false }),
+        "selfunblock" => Some(Cmd::SelfBlock { unblock: true }),
+        "crownsettings" => Some(Cmd::CrownSettings { min_plays: int_opt("min-plays").map(|n| n as i32), enabled: bool_opt("enabled") }),
+        "persona" => Some(Cmd::Persona { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "sessions" => Some(Cmd::Sessions { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "loyalty" => Some(Cmd::Loyalty { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "roast" => Some(Cmd::Roast { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "roulette" => Some(Cmd::Roulette { arg: string("mode").unwrap_or_default() }),
+        "awards" => Some(Cmd::Awards),
         "wk" => wk(Kind::Artist, false),
         "wkalbum" => wk(Kind::Album, false),
         "wktrack" => wk(Kind::Track, false),
@@ -618,7 +762,12 @@ impl Bot {
         let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let cmd = parse_text(&word.to_lowercase(), rest.trim()).with_context(|| format!("unknown command {word:?}"))?;
         anyhow::ensure!(
-            !matches!(cmd, Cmd::Login | Cmd::Remove { .. } | Cmd::Privacy | Cmd::FeaturedBlock | Cmd::Timezone(Some(_))),
+            !matches!(
+                cmd,
+                Cmd::Login | Cmd::Remove { .. } | Cmd::Privacy | Cmd::FeaturedBlock | Cmd::Timezone(Some(_))
+                    | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
+            | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
+            ),
             "{word:?} changes the owner's account or settings; run it in Discord"
         );
         let guild = self.http.channel(channel).await?.model().await?.guild_id.map(|g| g.get() as i64);
@@ -672,6 +821,8 @@ impl Bot {
             Cmd::Prefix(_) => reply(format!("Prefix: `{prefix}`. Use `/prefix` to change it (needs Manage Server).")).into(),
             Cmd::RefreshMembers if ctx.guild.is_none() => reply("This command only works in servers.").into(),
             Cmd::RefreshMembers => reply("Use `/refreshmembers` to reload the member list (needs Manage Server).").into(),
+            Cmd::CrownSettings { .. } if ctx.guild.is_none() => reply("This command only works in servers.").into(),
+            Cmd::CrownSettings { .. } => reply("Use `/crownsettings` to view or change crown settings (needs Manage Server).").into(),
             Cmd::FeaturedBlock => self.featured_block(ctx).await.unwrap_or_else(error_reply).into(),
             cmd => self.run(ctx, cmd).await.unwrap_or_else(failed),
         }
@@ -712,7 +863,12 @@ impl Bot {
                     client.create_response(i.id, &i.token, &login_modal()).await?;
                     return Ok(());
                 }
-                let ephemeral = matches!(cmd, Cmd::Privacy | Cmd::Remove { .. } | Cmd::Prefix(_) | Cmd::Chart { private: true, .. });
+                let ephemeral = matches!(
+                    cmd,
+                    Cmd::Privacy | Cmd::Remove { .. } | Cmd::Prefix(_) | Cmd::Chart { private: true, .. }
+                        | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
+            | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
+                );
                 self.defer(i, ephemeral).await?;
                 let out = self.run(&ctx, cmd).await.unwrap_or_else(failed);
                 let sending = Instant::now();
@@ -731,13 +887,72 @@ impl Bot {
                     client.create_response(i.id, &i.token, &login_modal()).await?;
                     return Ok(());
                 }
-                let Some((owner, today, page)) = crate::hist::overview_button(&data.custom_id) else { return Ok(()) };
+                if let Some(artist_id) = crate::social::parse_np_wk(&data.custom_id) {
+                    self.defer(i, false).await?;
+                    let out = match self.registered(&ctx).await {
+                        Ok(Some(user)) => self.wk_by_id(&ctx, &user, Kind::Artist, false, artist_id, 0).await.unwrap_or_else(failed),
+                        Ok(None) => login_first(),
+                        Err(e) => failed(e),
+                    };
+                    client.update_response(&i.token).flags(V2).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
+                if let Some((owner, kind, global, entity_id, page)) = crate::social::parse_wk_button(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
+                    }
+                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+                    client.create_response(i.id, &i.token, &resp).await?;
+                    let out = match self.registered(&ctx).await {
+                        Ok(Some(user)) => self.wk_by_id(&ctx, &user, kind, global, entity_id, page).await.unwrap_or_else(failed),
+                        Ok(None) => login_first(),
+                        Err(e) => failed(e),
+                    };
+                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
+                if let Some((owner, target_user_id, kind, days, page)) = crate::social::parse_top_button(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
+                    }
+                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+                    client.create_response(i.id, &i.token, &resp).await?;
+                    let out = self.top_turn(&ctx, target_user_id, kind, days, page).await.unwrap_or_else(failed);
+                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
+                if let Some((owner, target_user_id, page)) = crate::social::parse_crowns_button(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
+                    }
+                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+                    client.create_response(i.id, &i.token, &resp).await?;
+                    let out = self.crowns_turn(&ctx, target_user_id, page).await.unwrap_or_else(failed);
+                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
+                if let Some((owner, kind, global)) = crate::social::parse_namesake_select(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        return self.ephemeral(i, "Only the person who ran the command can pick a match.").await;
+                    }
+                    let Some(entity_id) = data.values.first().and_then(|v| v.parse::<i32>().ok()) else { return Ok(()) };
+                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+                    client.create_response(i.id, &i.token, &resp).await?;
+                    let out = match self.registered(&ctx).await {
+                        Ok(Some(user)) => self.wk_by_id(&ctx, &user, kind, global, entity_id, 0).await.unwrap_or_else(failed),
+                        Ok(None) => login_first(),
+                        Err(e) => failed(e),
+                    };
+                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
+                let Some((owner, today, page, target_uid)) = crate::hist::overview_button(&data.custom_id) else { return Ok(()) };
                 if owner != ctx.discord_id {
                     return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
                 }
                 let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
                 client.create_response(i.id, &i.token, &resp).await?;
-                let out = self.overview_turn(&ctx, today, page).await.unwrap_or_else(failed);
+                let out = self.overview_turn(&ctx, today, page, target_uid).await.unwrap_or_else(failed);
                 // `embeds: []` clears the embed of a page sent before the cards.
                 client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
             }
@@ -891,10 +1106,71 @@ impl Bot {
                 }
                 self.chart(ctx, &chart).await
             }
-            Cmd::Np => match self.registered(ctx).await? {
-                Some(user) => self.np(ctx, &user).await,
+            Cmd::Np { target } => match self.registered(ctx).await? {
+                Some(user) => self.np(ctx, &user, target).await,
                 None => Ok(login_first()),
             },
+            Cmd::Wk { kind, global, query } => match self.registered(ctx).await? {
+                Some(user) => self.wk_cmd(ctx, &user, kind, global, query).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Recent { arg } => match self.registered(ctx).await? {
+                Some(user) => self.recent(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Top { kind, arg } => match self.registered(ctx).await? {
+                Some(user) => self.top_list(ctx, &user, kind, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Info { kind, query } => match self.registered(ctx).await? {
+                Some(user) => self.entity_info(ctx, &user, kind, query).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Plays { kind, query } => match self.registered(ctx).await? {
+                Some(user) => self.plays_cmd(ctx, &user, kind, query).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Profile { arg } => match self.registered(ctx).await? {
+                Some(user) => self.profile(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Crowns { arg } => match self.registered(ctx).await? {
+                Some(user) => self.crowns(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::CrownLeaderboard => self.crown_leaderboard(ctx).await,
+            Cmd::ServerTop { kind, arg } => self.server_top(ctx, kind, &arg).await,
+            Cmd::Members { arg } => self.server_members_cmd(ctx, &arg).await,
+            Cmd::Block { target, unblock } => match target {
+                Some(id) => self.block_user(ctx, id, unblock).await,
+                None => Ok(reply("Mention a user to block or unblock, or use `/block` / `/unblock`.").into()),
+            },
+            Cmd::SelfBlock { unblock } => match self.registered(ctx).await? {
+                Some(user) => self.self_block(ctx, &user, unblock).await,
+                None => Ok(login_first()),
+            },
+            Cmd::CrownSettings { min_plays, enabled } => self.crown_settings(ctx, min_plays, enabled).await,
+            Cmd::Persona { arg } => match self.registered(ctx).await? {
+                Some(user) => self.persona_cmd(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Sessions { arg } => match self.registered(ctx).await? {
+                Some(user) => self.sessions_cmd(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Loyalty { arg } => match self.registered(ctx).await? {
+                Some(user) => self.loyalty_cmd(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Roast { arg } => match self.registered(ctx).await? {
+                Some(user) => self.roast_cmd(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Roulette { arg } => match self.registered(ctx).await? {
+                Some(user) => self.roulette_cmd(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Awards => self.server_awards(ctx).await,
             Cmd::Help => Ok(reply(HELP).into()),
             Cmd::Prefix(p) => Ok(self.set_prefix(ctx, p.as_deref().unwrap_or_default()).await?.into()),
             Cmd::Remove { confirm: true } => match self.db().user_by_discord(ctx.discord_id).await? {
@@ -918,8 +1194,12 @@ impl Bot {
     }
 
     /// fmbot's `fm`: the track beside its cover in the cover's colour, and the artist, album and track plays.
-    async fn np(&self, ctx: &Ctx, user: &crate::db::User) -> Result<Out> {
-        let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(user));
+    async fn np(&self, ctx: &Ctx, caller: &crate::db::User, target: Option<i64>) -> Result<Out> {
+        let (user, name, _) = match self.resolve_target(ctx, caller, target).await? {
+            Ok(r) => r,
+            Err(e) => return Ok(e.into()),
+        };
+        let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(&user));
         if let Err(e) = updated {
             tracing::warn!(error = %redacted(e.as_ref()), "update during np failed");
         }
@@ -931,6 +1211,15 @@ impl Bot {
             let (a, b, c) = tokio::try_join!(plays(Kind::Artist, None), plays(Kind::Album, album), plays(Kind::Track, Some(&t.track_name)))?;
             Ok::<_, anyhow::Error>([a, b, c])
         };
+        let artist_id_fut = async {
+            if ctx.guild.is_none() {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            Ok(match self.db().find_mapped(Kind::Artist, &t.artist_name, None, &mapping).await? {
+                IdentityMatch::Found(id, _) => Some(id),
+                _ => None,
+            })
+        };
         let art = async {
             let started = Instant::now();
             let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()).await;
@@ -939,15 +1228,21 @@ impl Bot {
             let accent = self.accent(&art, ACCENT_WAIT.saturating_sub(started.elapsed())).await;
             (art, accent)
         };
-        let (plays, (art, accent)) = tokio::join!(plays, art);
+        let (plays, artist_id, (art, accent)) = tokio::join!(plays, artist_id_fut, art);
         let desc = np_text(&t.track_name, &t.artist_name, album, art.url.as_deref(), played_at);
-        let author = format!("{} · {}", if played_at.is_none() { "Now playing" } else { "Last played" }, ctx.name);
+        let author = format!("{} · {name}", if played_at.is_none() { "Now playing" } else { "Last played" });
         let embed = EmbedBuilder::new()
             .color(accent)
             .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(&user.lb_name)))
             .description(desc)
             .footer(EmbedFooterBuilder::new(np_footer(plays?)));
-        Ok(with_art(embed, art).into())
+        let components = artist_id.ok().flatten().map(|id| vec![crate::social::np_wk_button(id)]).unwrap_or_default();
+        Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
+    }
+
+    /// The card's accent using `ACCENT_WAIT` (for `social.rs`).
+    pub(crate) async fn accent_color(&self, art: &Art) -> u32 {
+        self.accent(art, ACCENT_WAIT).await
     }
 
     /// The user's plays of the artist, album or track; `None` without a name or an unambiguous identity.
@@ -978,8 +1273,6 @@ impl Bot {
     }
 
     async fn run_embed(&self, ctx: &Ctx, user: crate::db::User, cmd: Cmd) -> Result<Embed> {
-        let indexing_note = user.indexing_note();
-
         match cmd {
             Cmd::Timezone(None) => {
                 let current = crate::tz::Tz::new(user.tz.as_deref());
@@ -1037,65 +1330,6 @@ impl Bot {
                 let stored = self.db().user(user.id).await?;
                 Ok(reply(format!("Updated: {n} new listens, **{}** in total. {status}{}", stored.listens, stored.uncounted_note())))
             }
-            Cmd::Wk { kind, global, query } => {
-                let guild = if global { None } else { ctx.guild };
-                if !global && guild.is_none() {
-                    return Ok(reply("Server WhoKnows only works in servers. Use `gw` for global."));
-                }
-                if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
-                    return Ok(crate::hist::roster_pending());
-                }
-                // The refresh only adds listens, so it runs beside the LB call that names the subject.
-                let (subject, refreshed) = tokio::join!(self.subject(&user, kind, query), self.ingest.refresh_for_command(&user));
-                if let Err(e) = refreshed {
-                    tracing::warn!(error = %redacted(e.as_ref()), "update during wk failed");
-                }
-                let (artist, name, now) = match subject? {
-                    Ok(s) => s,
-                    Err(e) => return Ok(e),
-                };
-                let (track, album) = match kind {
-                    Kind::Artist => (now.0.clone(), None),
-                    Kind::Album => (now.0.clone(), name.as_deref()),
-                    Kind::Track => (name.clone(), None),
-                };
-                // The card image needs only the names; it loads while the identity is read.
-                let (art, found) = tokio::join!(
-                    self.art(kind, &artist, track.as_deref(), album, now.1.clone()),
-                    self.db().find_mapped(kind, &artist, name.as_deref(), &now.1),
-                );
-                let (id, title) = match found? {
-                    IdentityMatch::Found(id, title) => (id, title),
-                    IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved()),
-                    IdentityMatch::Missing => {
-                        let mut text = format!("No one on the bot has listened to **{}**.", escape(name.as_deref().unwrap_or(&artist)));
-                        if let Some(note) = indexing_note {
-                            text = format!("{text} {note}");
-                        }
-                        return Ok(reply(text));
-                    }
-                };
-                if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
-                    return Ok(crate::hist::roster_pending());
-                }
-                let mut art = art;
-                // An artist photo (MusicBrainz, then Apple Music) often takes longer than the card waits on a cold
-                // cache; the playing album's cover stands in meanwhile. A typed name has no mapping, so no cover.
-                if kind == Kind::Artist && art.cover.is_none() {
-                    art.cover = crate::lb::cover_url(&now.1);
-                }
-                let counts = async {
-                    tokio::try_join!(self.db().who_knows(kind, id, guild), self.db().plays(kind, id, user.id, global))
-                };
-                // The cover's colour loads while the counts are read.
-                let (read, accent) = tokio::join!(self.roster_read(guild, counts), self.accent(&art, ACCENT_WAIT));
-                let Some((rows, own)) = read? else {
-                    return Ok(crate::hist::roster_pending());
-                };
-                let tags = art.tags.take();
-                let embed = self.who_knows_embed(&user, kind, own, global, ctx, &title, &rows, tags, indexing_note).color(accent);
-                Ok(with_art(embed, art))
-            }
             Cmd::Privacy => {
                 let hidden = self.db().toggle_private(user.id).await?;
                 Ok(reply(if hidden {
@@ -1116,10 +1350,105 @@ impl Bot {
                 self.forget_member_cache(ctx.discord_id).await;
                 Ok(reply("Your account and all your data were deleted."))
             }
-            Cmd::Np | Cmd::Login | Cmd::Help | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
+            Cmd::Wk { kind, global, query } => Ok(self.wk_cmd(ctx, &user, kind, global, query).await?.embed),
+            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. }
+            | Cmd::Profile { .. } | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
+            | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
+            | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
+            | Cmd::Login | Cmd::Help | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
                 unreachable!("handled above")
             }
         }
+    }
+
+    async fn wk_cmd(&self, ctx: &Ctx, user: &crate::db::User, kind: Kind, global: bool, query: Option<String>) -> Result<Out> {
+        let indexing_note = user.indexing_note();
+        let guild = if global { None } else { ctx.guild };
+        if !global && guild.is_none() {
+            return Ok(reply("Server WhoKnows only works in servers. Use `gw` for global.").into());
+        }
+        if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
+            return Ok(crate::hist::roster_pending().into());
+        }
+        // If the user typed an ambiguous namesake, show an interactive select menu instead of failing.
+        if let Some(q) = query.as_deref() {
+            let parsed = match kind {
+                Kind::Artist => Some((q.to_owned(), None)),
+                _ => q.split_once(" - ").map(|(a, n)| (a.trim().to_owned(), Some(n.trim().to_owned()))),
+            };
+            if let Some((a, n)) = parsed
+                && let Some((base_id, display)) = self.db().find(kind, &a, n.as_deref()).await?
+                && self.db().ambiguous_name(kind, base_id).await?
+            {
+                return self.namesake_prompt(ctx, kind, global, base_id, &display).await;
+            }
+        }
+        // The refresh only adds listens, so it runs beside the LB call that names the subject.
+        let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
+        if let Err(e) = refreshed {
+            tracing::warn!(error = %redacted(e.as_ref()), "update during wk failed");
+        }
+        let (artist, name, now) = match subject? {
+            Ok(s) => s,
+            Err(e) => return Ok(e.into()),
+        };
+        let (track, album) = match kind {
+            Kind::Artist => (now.0.clone(), None),
+            Kind::Album => (now.0.clone(), name.as_deref()),
+            Kind::Track => (name.clone(), None),
+        };
+        // The card image needs only the names; it loads while the identity is read.
+        let (art, found) = tokio::join!(
+            self.art(kind, &artist, track.as_deref(), album, now.1.clone()),
+            self.db().find_mapped(kind, &artist, name.as_deref(), &now.1),
+        );
+        let (id, title) = match found? {
+            IdentityMatch::Found(id, title) => (id, title),
+            IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved().into()),
+            IdentityMatch::Missing => {
+                let mut text = format!("No one on the bot has listened to **{}**.", escape(name.as_deref().unwrap_or(&artist)));
+                if let Some(note) = indexing_note {
+                    text = format!("{text} {note}");
+                }
+                return Ok(reply(text).into());
+            }
+        };
+        if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
+            return Ok(crate::hist::roster_pending().into());
+        }
+        let mut art = art;
+        if kind == Kind::Artist && art.cover.is_none() {
+            art.cover = crate::lb::cover_url(&now.1);
+        }
+        let counts = async {
+            tokio::try_join!(
+                self.db().who_knows_page(kind, id, guild, 0, crate::social::PAGE_SIZE as i64),
+                self.db().plays(kind, id, user.id, global),
+            )
+        };
+        // The cover's colour loads while the counts are read.
+        let (read, accent) = tokio::join!(self.roster_read(guild, counts), self.accent(&art, ACCENT_WAIT));
+        let Some((rows, own)) = read? else {
+            return Ok(crate::hist::roster_pending().into());
+        };
+        let crown = if kind == Kind::Artist && !global && let Some(g) = guild {
+            self.db().reconcile_crown(g, id, &rows).await?
+        } else {
+            None
+        };
+        let tags = art.tags.take();
+        let listeners = rows.first().map_or(0, |r| r.listeners) as usize;
+        let pages = listeners.div_ceil(crate::social::PAGE_SIZE).max(1);
+        let embed = self
+            .who_knows_embed_paged(user, kind, own, global, ctx, &title, &rows, tags, indexing_note, 0, pages, crown.as_ref())
+            .color(accent);
+        let components = if pages > 1 {
+            let kind_char = match kind { Kind::Artist => 'a', Kind::Album => 'l', Kind::Track => 't' };
+            vec![crate::social::pager_row(&format!("wkp:{}:{kind_char}:{}:{id}", ctx.discord_id, i32::from(global)), 0, pages)]
+        } else {
+            Vec::new()
+        };
+        Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
     }
 
     /// What a command is about: the typed `Artist` or `Artist - Name`, else the playing track's artist, album or track.
@@ -1163,7 +1492,7 @@ impl Bot {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn who_knows_embed(
+    pub(crate) fn who_knows_embed_paged(
         &self,
         user: &crate::db::User,
         kind: Kind,
@@ -1174,23 +1503,27 @@ impl Bot {
         rows: &[crate::db::WkRow],
         tags: Option<String>,
         note: Option<&str>,
+        page: usize,
+        pages: usize,
+        crown: Option<&crate::db::CrownStatus>,
     ) -> EmbedBuilder {
         let row = |rank: String, name: &str, lb_name: &str, plays: i32, me: bool| {
             let link = format!("[{}]({})", link_text(name), crate::lb::profile_url(lb_name));
             let plays = bold_count(plays, "play");
             if me { format!("**{rank} {link}** · {plays}") } else { format!("{rank} {link} · {plays}") }
         };
-        let crown = has_crown(kind, global, &rows.iter().map(|r| r.plays).collect::<Vec<_>>());
+        let start = page * crate::social::PAGE_SIZE;
         let mut lines: Vec<String> = rows
             .iter()
             .enumerate()
             .map(|(n, r)| {
+                let is_holder = crown.is_some_and(|c| c.holder_id == r.user_id);
                 // `1.` at the start of a line is a Markdown list item, which Discord draws as its own block.
-                let rank = if n == 0 && crown { "👑".to_owned() } else { format!("{}\\.", n + 1) };
+                let rank = if is_holder { "👑".to_owned() } else { format!("{}\\.", start + n + 1) };
                 row(rank, &r.name, &r.lb_name, r.plays, r.discord_hash == user.discord_hash)
             })
             .collect();
-        if own > 0 && !rows.iter().any(|r| r.discord_hash == user.discord_hash) {
+        if page == 0 && own > 0 && !rows.iter().any(|r| r.discord_hash == user.discord_hash) {
             // Rows use the server nickname in a server and the LB name globally.
             let name = if global { &user.lb_name } else { &ctx.name };
             lines.push(row("…".into(), name, &user.lb_name, own, true));
@@ -1198,12 +1531,18 @@ impl Bot {
         if lines.is_empty() {
             lines.push("No one has listened yet.".into());
         }
+        if let Some(msg) = crown.and_then(|c| c.note.as_deref()) {
+            lines.push(format!("\n-# {}", escape(msg)));
+        }
         let (listeners, total) = rows.first().map_or((0, 0), |r| (r.listeners, r.total));
         let kind_name = match kind { Kind::Artist => "Artist", Kind::Album => "Album", Kind::Track => "Track" };
         let mut footer = format!("{kind_name} · {} · {}", count(listeners, "listener"), count(total, "play"));
         // An average of one listener is just their plays again.
         if listeners > 1 {
             footer.push_str(&format!(" · {} per listener on average", count(total / listeners, "play")));
+        }
+        if pages > 1 {
+            footer.push_str(&format!(" · Page {}/{pages}", page + 1));
         }
         if let Some(t) = tags {
             footer = format!("{t}\n{footer}");
@@ -1228,15 +1567,6 @@ impl Bot {
             .footer(EmbedFooterBuilder::new(footer))
     }
 }
-
-/// fmbot's crown rule: server artist WhoKnows only, the leader needs at least 30 plays (fmbot's default
-/// `DefaultPlaysForCrown`). fmbot also gives it to a single listener; with no one to compete a crown means nothing, so at least 2 listeners.
-const CROWN_MIN_PLAYS: i32 = 30;
-
-fn has_crown(kind: Kind, global: bool, plays: &[i32]) -> bool {
-    kind == Kind::Artist && !global && plays.len() >= 2 && plays[0] >= CROWN_MIN_PLAYS
-}
-
 
 async fn dm_card(http: &Client, discord_id: i64, components: &[Component]) -> Result<()> {
     let channel = http.create_private_channel(Id::new(discord_id as u64)).await?.model().await?;
@@ -1356,11 +1686,14 @@ pub(crate) fn bold_count(n: impl TryInto<i64>, noun: &str) -> String {
     format!("**{}** {noun}{}", num(n), if n == 1 { "" } else { "s" })
 }
 
-const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a slash command)
+const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a slash command; most personal commands accept `@user` in servers)
 `/login`: connect your ListenBrainz account (slash only, so the token stays private)
-`,np`: your current track
+`,np` `,r`: now playing & recent tracks · `,profile`: listening profile
+`,ta` `,tab` `,tt`: top artists / albums / tracks (paginated) · `,a` `,al` `,tr`: artist / album / track info · `,p` `,ap` `,alp`: play counts
 `,w` `,wa` `,wt`: who listens to an artist / album / track in this server (`Artist - Name`)
 `,gw` `,gwa` `,gwt`: the same across the bot
+`,crowns` `,clb`: server artist crowns & crown leaderboard · `,sa` `,sab` `,st` `,members` `,awards`: server leaderboards & awards
+`,persona` `,sessions` `,loyalty` `,roast` `,roulette`: fun stats, marathons, ghosted favorites, roasts & vault/server spin
 `,o`: last days · `,streak` `,streaks` · `,gaps` · `,discoveries` · `,dd` `,ll`: first / last listen
 `,pace` `,apc`: when you'll hit a play count · `,ms`: your nth listen
 `,year` `,recap` `,receipt` `,iceberg` · `,taste @user` · `,aff`: who listens like you here
@@ -1368,11 +1701,9 @@ const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a 
 `,growth` `,decades` `,clock`: charts · `,lt`: listening time · `,hidden`: tracks few others play · `,ug`: how underground · `,sice`: the server's iceberg · `,unlinked`: tracks without a MusicBrainz ID
 `,timezone`: the time zone your days are counted in
 `,c` `,ac` `,tc`: album / artist / track chart, e.g. `,c 4x4 month` (add `nt` no titles, `pc` play counts, `s` skip missing covers), with an Edit button
-`,update`: fetch your latest listens
-`,privacy`: show or hide yourself in global lists
-`,remove`: delete your account and data
-`/prefix`: change the server prefix
-`/refreshmembers`: reload the server member list";
+`,update`: fetch your latest listens · `,privacy`: global visibility · `,selfblock`/`selfunblock`: server visibility
+`/block` `/unblock` `/crownsettings` `/prefix` `/refreshmembers`: server settings (Manage Server)
+`,remove`: delete your account and data";
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1892,7 +2223,29 @@ pub(crate) mod tests {
         assert_eq!(parse_text("featured", "block"), Some(Cmd::FeaturedBlock));
         assert_eq!(parse_text("featured", ""), None);
         assert_eq!(parse_text("fm", ""), None, "renamed to np");
-        assert_eq!(parse_text("np", ""), Some(Cmd::Np));
+        assert_eq!(parse_text("np", ""), Some(Cmd::Np { target: None }));
+        assert_eq!(parse_text("np", "<@42>"), Some(Cmd::Np { target: Some(42) }));
+        assert_eq!(parse_text("r", ""), Some(Cmd::Recent { arg: String::new() }));
+        assert_eq!(parse_text("ta", "month"), Some(Cmd::Top { kind: Kind::Artist, arg: "month".into() }));
+        assert_eq!(parse_text("tab", ""), Some(Cmd::Top { kind: Kind::Album, arg: String::new() }));
+        assert_eq!(parse_text("tt", ""), Some(Cmd::Top { kind: Kind::Track, arg: String::new() }));
+        assert_eq!(parse_text("a", "Björk"), Some(Cmd::Info { kind: Kind::Artist, query: Some("Björk".into()) }));
+        assert_eq!(parse_text("al", ""), Some(Cmd::Info { kind: Kind::Album, query: None }));
+        assert_eq!(parse_text("tr", ""), Some(Cmd::Info { kind: Kind::Track, query: None }));
+        assert_eq!(parse_text("ap", "Radiohead"), Some(Cmd::Plays { kind: Kind::Artist, query: Some("Radiohead".into()) }));
+        assert_eq!(parse_text("profile", "<@7>"), Some(Cmd::Profile { arg: "<@7>".into() }));
+        assert_eq!(parse_text("crowns", ""), Some(Cmd::Crowns { arg: String::new() }));
+        assert_eq!(parse_text("clb", ""), Some(Cmd::CrownLeaderboard));
+        assert_eq!(parse_text("sa", "week"), Some(Cmd::ServerTop { kind: Kind::Artist, arg: "week".into() }));
+        assert_eq!(parse_text("members", ""), Some(Cmd::Members { arg: String::new() }));
+        assert_eq!(parse_text("selfblock", ""), Some(Cmd::SelfBlock { unblock: false }));
+        assert_eq!(parse_text("selfunblock", ""), Some(Cmd::SelfBlock { unblock: true }));
+        assert_eq!(parse_text("persona", ""), Some(Cmd::Persona { arg: String::new() }));
+        assert_eq!(parse_text("marathon", "<@9>"), Some(Cmd::Sessions { arg: "<@9>".into() }));
+        assert_eq!(parse_text("ghosted", ""), Some(Cmd::Loyalty { arg: String::new() }));
+        assert_eq!(parse_text("roast", "<@9>"), Some(Cmd::Roast { arg: "<@9>".into() }));
+        assert_eq!(parse_text("spin", "server"), Some(Cmd::Roulette { arg: "server".into() }));
+        assert_eq!(parse_text("awards", ""), Some(Cmd::Awards));
         assert_eq!(parse_text("dda", "a - b"), Some(Cmd::Hist { cmd: Hc::DiscoveryDate, kind: Kind::Album, arg: "a - b".into() }));
         assert!(matches!(parse_text("o", "3"), Some(Cmd::Hist { cmd: Hc::Overview, .. })));
         assert_eq!(parse_text("tz", "New York"), Some(Cmd::Timezone(Some("New York".into()))));
@@ -1948,18 +2301,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn crown_rules() {
-        assert!(has_crown(Kind::Artist, false, &[30, 5]));
-        assert!(!has_crown(Kind::Artist, false, &[425]), "single listener");
-        assert!(!has_crown(Kind::Artist, false, &[29, 5]), "under 30 plays");
-        assert!(!has_crown(Kind::Artist, true, &[425, 5]), "global");
-        assert!(!has_crown(Kind::Album, false, &[425, 5]), "album");
-        assert!(!has_crown(Kind::Artist, false, &[]));
-    }
-
-    #[test]
     fn slash_list_and_escape() {
-        assert_eq!(slash_commands(false).len(), 45);
+        assert_eq!(slash_commands(false).len(), 73);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
         assert_eq!(link_text("Song [Remix]"), "Song (Remix)");
@@ -1969,7 +2312,7 @@ pub(crate) mod tests {
     fn slash_command_contexts_and_integrations() {
         for user_install in [false, true] {
             let commands = slash_commands(user_install);
-            assert_eq!(commands.len(), 45);
+            assert_eq!(commands.len(), 73);
             let expected_dm_contexts = if user_install {
                 vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
             } else {
