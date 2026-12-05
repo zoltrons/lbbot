@@ -241,8 +241,23 @@ impl<K: std::hash::Hash + Eq + Send + Sync + 'static, V: Clone + Send + Sync + '
 impl<K: std::hash::Hash + Eq + Send + Sync + 'static> TtlCache<K, Value> {
     /// Capped by the answers' JSON size rather than their count, so memory stays bounded whatever LB returns.
     pub(crate) fn json(max_bytes: u64) -> Self {
-        let weight = |_: &K, v: &Value| u32::try_from(v.to_string().len()).unwrap_or(u32::MAX);
+        let weight = |_: &K, v: &Value| u32::try_from(json_bytes(v)).unwrap_or(u32::MAX);
         Self(moka::sync::Cache::builder().weigher(weight).max_capacity(max_bytes).time_to_live(ART_TTL).build())
+    }
+}
+
+/// Estimates serialized JSON byte length without allocating a String.
+fn json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() { 10 } else { 16 }
+        }
+        Value::String(s) => s.len() + 2,
+        Value::Array(a) => 2 + a.iter().map(|x| json_bytes(x) + 1).sum::<usize>(),
+        Value::Object(m) => 2 + m.iter().map(|(k, x)| k.len() + 4 + json_bytes(x)).sum::<usize>(),
     }
 }
 

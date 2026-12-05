@@ -32,9 +32,15 @@ zstd = "0.14.5"
 zune-jpeg = "0.5.15"
 jpeg-encoder = "0.7.1"
 uuid = { version = "1.29.3", default-features = false, features = ["std"] }
-moka = { version = "0.12.16", features = ["sync"] }
+moka = { version = "0.12.16", features = ["sync", "future"] }
+aho-corasick = "1.1.5"
+fast_image_resize = { version = "6.2", default-features = false }
+foldhash = "0.2.0"
+thiserror = "2.0.21"
+zeroize = "1.9.2"
 
 [dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 twilight-validate = "0.18.0"
 
 # Measured Dec 2026 (clean, stripped, M1): 39.3 MB without LTO, 39.8 MB with thin LTO, 28.0 MB with fat LTO

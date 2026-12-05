@@ -41,31 +41,17 @@ pub enum SyncStatus {
     Unverified,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum PagingLimit {
+    #[error("ListenBrainz filled a page at second {0}; run /login to reconcile from an export")]
     SaturatedSecond(i64),
+    #[error("incremental page limit reached; run ,update again to continue")]
     TooManyPages,
 }
 
-impl std::fmt::Display for PagingLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SaturatedSecond(ts) => write!(f, "ListenBrainz filled a page at second {ts}; run /login to reconcile from an export"),
-            Self::TooManyPages => write!(f, "incremental page limit reached; run ,update again to continue"),
-        }
-    }
-}
-
-impl std::error::Error for PagingLimit {}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("invalid ListenBrainz export archive")]
 struct InvalidExport;
-
-impl std::fmt::Display for InvalidExport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid ListenBrainz export archive")
-    }
-}
 
 #[derive(Debug)]
 enum Refresh {
@@ -785,16 +771,21 @@ fn secs_until_refresh(now: u64) -> u64 {
 }
 
 fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<()> {
+    const MAX_EXPORT_ENTRIES: usize = 10_000;
     let mut zip = zip::ZipArchive::new(file)?;
+    anyhow::ensure!(zip.len() <= MAX_EXPORT_ENTRIES, "export archive has too many entries");
     let mut batch = Vec::with_capacity(5000);
     let mut months = Vec::new();
+    let mut seen_months = foldhash::HashSet::default();
     for i in 0..zip.len() {
         let file = zip.by_index(i)?;
         let name = file.name()?;
         if let Some((year, month)) = name.strip_prefix("listens/").and_then(|name| name.strip_suffix(".jsonl"))
             .and_then(|name| name.split_once('/'))
         {
-            months.push(((year.parse::<u32>()?, month.parse::<u32>()?), i));
+            let key = (year.parse::<u32>()?, month.parse::<u32>()?);
+            anyhow::ensure!(seen_months.insert(key), "duplicate month in export archive");
+            months.push((key, i));
         }
     }
     months.sort_unstable();
@@ -802,7 +793,7 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
     for (_, i) in months {
         let file = zip.by_index(i)?;
         let name = file.name()?.into_owned();
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut line = Vec::new();
         let mut month = Vec::new();
         loop {

@@ -403,24 +403,28 @@ impl Db {
              ORDER BY lower(x), x ON CONFLICT DO NOTHING",
         )
         .bind(&artist_names).execute(&self.0).await?;
-        let artists: HashMap<String, i32> = sqlx::query_as(
+        let artists: foldhash::HashMap<String, i32> = sqlx::query_as(
             "SELECT x, a.id FROM unnest($1::text[]) x JOIN artists a ON a.base_id IS NULL AND lower(a.name) = lower(x)",
         )
         .bind(&artist_names).fetch_all(&self.0).await?.into_iter().collect();
 
         let artist_of = |l: &Listen| artists[&l.track_metadata.artist_name];
-        let albums = self
-            .intern_child("albums", listens.iter().filter_map(|l| {
+        let (albums, tracks) = tokio::try_join!(
+            self.intern_child("albums", listens.iter().filter_map(|l| {
                 l.track_metadata.release_name.as_deref().filter(|n| !n.trim().is_empty()).map(|n| (artist_of(l), n))
-            }))
-            .await?;
-        let tracks = self.intern_child("tracks", listens.iter().map(|l| (artist_of(l), l.track_metadata.track_name.as_str()))).await?;
+            })),
+            self.intern_child("tracks", listens.iter().map(|l| (artist_of(l), l.track_metadata.track_name.as_str()))),
+        )?;
         // The ids are extras that a lookup fills in later; a failure here (a deadlock with another user's index
         // writing the same rows) must not fail the download.
-        if let Err(e) = self.save_mapping(listens, &artists, &tracks).await {
+        let (mapping_res, hints_res) = tokio::join!(
+            self.save_mapping(listens, &artists, &tracks),
+            self.save_album_hints(listens, &artists, &albums),
+        );
+        if let Err(e) = mapping_res {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "storing mapping ids failed");
         }
-        if let Err(e) = self.save_album_hints(listens, &artists, &albums).await {
+        if let Err(e) = hints_res {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "storing album hints failed");
         }
 
@@ -431,16 +435,19 @@ impl Db {
             artist_mbids.extend(m.credits.iter().filter_map(|(name, mbid)| Some((artists[name], mbid.as_deref()?))));
         }
         let artist_ids = self.intern_identities("artists", artist_mbids.into_iter()).await?;
-        self.save_credits(listens, &artists, &artist_ids).await?;
-        let track_ids = self.intern_identities("tracks", listens.iter().filter_map(|l| {
-            let m = &l.track_metadata;
-            m.recording_mbid.as_deref().map(|mbid| (tracks[&(artist_of(l), m.track_name.clone())], mbid))
-        })).await?;
+        let (_, track_ids) = tokio::try_join!(
+            self.save_credits(listens, &artists, &artist_ids),
+            self.intern_identities("tracks", listens.iter().filter_map(|l| {
+                let m = &l.track_metadata;
+                let base = nested_get(&tracks, artist_of(l), &m.track_name)?;
+                m.recording_mbid.as_deref().map(|mbid| (base, mbid))
+            })),
+        )?;
 
         let lengths: std::collections::BTreeMap<i32, i32> = listens.iter().filter_map(|l| {
             let m = &l.track_metadata;
-            let base = tracks[&(artist_of(l), m.track_name.clone())];
-            Some((*track_ids.get(&(base, m.recording_mbid.clone()?))?, m.length_ms?))
+            let base = nested_get(&tracks, artist_of(l), &m.track_name)?;
+            Some((nested_get(&track_ids, base, m.recording_mbid.as_deref()?)?, m.length_ms?))
         }).collect();
         if !lengths.is_empty() {
             let (ids, lengths): (Vec<_>, Vec<_>) = lengths.into_iter().unzip();
@@ -453,10 +460,10 @@ impl Db {
             .map(|l| {
                 let a = artist_of(l);
                 let m = &l.track_metadata;
-                let identity = |ids: &HashMap<(i32, String), i32>, base, mbid: &Option<String>| {
-                    mbid.as_ref().and_then(|m| ids.get(&(base, m.clone()))).copied().unwrap_or(0)
+                let identity = |ids: &NestedIdMap, base, mbid: &Option<String>| {
+                    mbid.as_deref().and_then(|mbid| nested_get(ids, base, mbid)).unwrap_or(0)
                 };
-                let track = tracks[&(a, m.track_name.clone())];
+                let track = nested_get(&tracks, a, &m.track_name).expect("interned track");
                 Entry {
                     ts: l.listened_at as i64,
                     uncounted: m.skipped().then_some(history::Uncounted::Skip),
@@ -465,7 +472,7 @@ impl Db {
                     half_length: m.length_ms.map_or(0, |ms| (ms / 2000).clamp(0, 240) as u8),
                     heard: m.heard,
                     track,
-                    album: m.release_name.as_ref().and_then(|n| albums.get(&(a, n.clone()))).copied().unwrap_or(0),
+                    album: m.release_name.as_deref().and_then(|n| nested_get(&albums, a, n)).unwrap_or(0),
                     recording: identity(&track_ids, track, &m.recording_mbid),
                     artist: identity(&artist_ids, a, &m.artist_mbid),
                     source: l.recording_msid.as_deref().filter(|s| !s.is_empty()).map_or(0, |msid| {
@@ -478,7 +485,7 @@ impl Db {
 
     /// The other artists credited on each recording (see migration 0016). A credit's exact identity is filled in by
     /// the first listen that names one. A listen without a recording id has no place to keep its credits.
-    async fn save_credits(&self, listens: &[Listen], artists: &HashMap<String, i32>, identities: &HashMap<(i32, String), i32>) -> Result<()> {
+    async fn save_credits(&self, listens: &[Listen], artists: &foldhash::HashMap<String, i32>, identities: &NestedIdMap) -> Result<()> {
         // Sorted, so concurrent writers lock rows in the same order.
         let mut rows: std::collections::BTreeMap<(&str, i32), Option<i32>> = Default::default();
         for l in listens {
@@ -488,7 +495,7 @@ impl Db {
             for (name, mbid) in &m.credits {
                 let artist = artists[name];
                 if artist == main { continue; }
-                let identity = mbid.as_ref().and_then(|mbid| identities.get(&(artist, mbid.clone()))).copied();
+                let identity = mbid.as_deref().and_then(|mbid| nested_get(identities, artist, mbid));
                 let row = rows.entry((recording, artist)).or_default();
                 *row = row.or(identity);
             }
@@ -525,10 +532,10 @@ impl Db {
 
     async fn intern_identities<'a>(
         &self, table: &str, pairs: impl Iterator<Item = (i32, &'a str)>,
-    ) -> Result<HashMap<(i32, String), i32>> {
-        let set: HashSet<_> = pairs.collect();
+    ) -> Result<NestedIdMap> {
+        let set: foldhash::HashSet<_> = pairs.collect();
         if set.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(NestedIdMap::default());
         }
         let (ids, mbids): (Vec<_>, Vec<_>) = set.into_iter().unzip();
         let extra = if table == "tracks" { ", artist_id" } else { "" };
@@ -544,12 +551,12 @@ impl Db {
             "SELECT t.base_id, t.mbid::text, t.id FROM unnest($1::int[], $2::text[]) x(id, mbid)
              JOIN {table} t ON t.base_id = x.id AND t.mbid = x.mbid::uuid"
         ))).bind(&ids).bind(&mbids).fetch_all(&self.0).await?;
-        Ok(rows.into_iter().map(|(base, mbid, id)| ((base, mbid), id)).collect())
+        Ok(to_nested(rows))
     }
 
     /// MusicBrainz ids and lengths that came with the listens, for entities that don't have them yet. A track that
     /// gets its id here is looked up again for its facts (`released` back to NULL).
-    async fn save_mapping(&self, listens: &[Listen], artists: &HashMap<String, i32>, tracks: &HashMap<(i32, String), i32>) -> Result<()> {
+    async fn save_mapping(&self, listens: &[Listen], artists: &foldhash::HashMap<String, i32>, tracks: &NestedIdMap) -> Result<()> {
         // Sorted, so concurrent writers lock rows in the same order.
         let mut artist_ids: std::collections::BTreeMap<i32, &str> = Default::default();
         let mut track_rows: std::collections::BTreeMap<i32, (Option<&str>, Option<i32>)> = Default::default();
@@ -563,7 +570,7 @@ impl Db {
                 if let Some(mbid) = mbid { artist_ids.entry(artists[name]).or_insert(mbid); }
             }
             if m.recording_mbid.is_some() || m.length_ms.is_some() {
-                let row = track_rows.entry(tracks[&(a, m.track_name.clone())]).or_default();
+                let row = track_rows.entry(nested_get(tracks, a, &m.track_name).expect("interned track")).or_default();
                 row.0 = row.0.or(m.recording_mbid.as_deref());
                 row.1 = row.1.or(m.length_ms);
             }
@@ -591,15 +598,15 @@ impl Db {
 
     /// What players said about each album (see migration 0014), kept from the first listen that said it.
     async fn save_album_hints(
-        &self, listens: &[Listen], artists: &HashMap<String, i32>, albums: &HashMap<(i32, String), i32>,
+        &self, listens: &[Listen], artists: &foldhash::HashMap<String, i32>, albums: &NestedIdMap,
     ) -> Result<()> {
         // Sorted, so concurrent writers lock rows in the same order.
         type Hints<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
         let mut hints: std::collections::BTreeMap<i32, Hints> = Default::default();
         for l in listens {
             let m = &l.track_metadata;
-            let Some(name) = &m.release_name else { continue };
-            let Some(&album) = albums.get(&(artists[&m.artist_name], name.clone())) else { continue };
+            let Some(name) = m.release_name.as_deref() else { continue };
+            let Some(album) = nested_get(albums, artists[&m.artist_name], name) else { continue };
             if m.release_group_mbid.is_none() && m.release_mbid.is_none() && m.spotify_album.is_none() {
                 continue;
             }
@@ -817,8 +824,11 @@ impl Db {
         &self,
         table: &str,
         pairs: impl Iterator<Item = (i32, &'a str)>,
-    ) -> Result<HashMap<(i32, String), i32>> {
-        let set: HashSet<(i32, &str)> = pairs.collect();
+    ) -> Result<NestedIdMap> {
+        let set: foldhash::HashSet<(i32, &str)> = pairs.collect();
+        if set.is_empty() {
+            return Ok(NestedIdMap::default());
+        }
         let (ids, names): (Vec<i32>, Vec<&str>) = set.into_iter().unzip();
         let base_only = if table == "tracks" { " AND t.base_id IS NULL" } else { "" };
         sqlx::query(AssertSqlSafe(format!(
@@ -833,7 +843,7 @@ impl Db {
              JOIN {table} t ON t.artist_id = x.a AND lower(t.name) = lower(x.n){base_only}"
         )))
         .bind(&ids).bind(&names).fetch_all(&self.0).await?;
-        Ok(rows.into_iter().map(|(a, n, id)| ((a, n), id)).collect())
+        Ok(to_nested(rows))
     }
 
     pub async fn begin_export_request(&self, user_id: i32) -> Result<()> {
@@ -928,23 +938,26 @@ impl Db {
             }
             _ => Vec::new(),
         };
-        history::mark_repeats(&[earlier, pending.clone()].concat(), &mut entries);
+        history::mark_repeats_against(&[&earlier, &pending], &mut entries);
         pending.extend_from_slice(&entries);
         let newest = pending.last().map_or(i64::MIN, |e| e.ts);
         trim_sources(&mut pending, newest);
-        let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
-        for (batch, chunks) in chunks.chunks(32).enumerate() {
+        let encoded: Vec<(Vec<u8>, Option<i64>)> = tokio::task::spawn_blocking(move || {
+            pending.chunks(CHUNK).map(|c| (history::encode(c), c.last().map(|e| e.ts))).collect()
+        }).await?;
+        for (batch, chunks) in encoded.chunks(32).enumerate() {
             let start = seq + (batch * 32) as i32;
-            sqlx::query("INSERT INTO history (user_id, seq, data)
-                         SELECT $1, $2 + ord::int - 1, data FROM unnest($3::bytea[]) WITH ORDINALITY AS x(data, ord)
-                         ON CONFLICT (user_id, seq) DO UPDATE SET data = EXCLUDED.data")
-                .bind(user_id).bind(start).bind(chunks).execute(&mut **tx).await?;
+            let (data, max_ts): (Vec<&[u8]>, Vec<Option<i64>>) = chunks.iter().map(|(d, m)| (d.as_slice(), *m)).unzip();
+            sqlx::query("INSERT INTO history (user_id, seq, data, max_ts)
+                         SELECT $1, $2 + ord::int - 1, data, max_ts FROM unnest($3::bytea[], $4::bigint[]) WITH ORDINALITY AS x(data, max_ts, ord)
+                         ON CONFLICT (user_id, seq) DO UPDATE SET data = EXCLUDED.data, max_ts = EXCLUDED.max_ts")
+                .bind(user_id).bind(start).bind(&data).bind(&max_ts).execute(&mut **tx).await?;
         }
 
-        let mut tracks: HashMap<i32, i32> = HashMap::new();
-        let mut albums: HashMap<i32, i32> = HashMap::new();
-        let mut identities: HashMap<i32, i32> = HashMap::new();
-        let mut recordings = HashMap::new();
+        let mut tracks: foldhash::HashMap<i32, i32> = foldhash::HashMap::default();
+        let mut albums: foldhash::HashMap<i32, i32> = foldhash::HashMap::default();
+        let mut identities: foldhash::HashMap<i32, i32> = foldhash::HashMap::default();
+        let mut recordings: foldhash::HashMap<i32, i32> = foldhash::HashMap::default();
         let (mut skipped, mut duplicates) = (0, 0);
         for e in &entries {
             match e.uncounted {
@@ -1125,6 +1138,7 @@ impl Db {
     }
 
     /// Server WhoKnows when `guild` is given, otherwise bot-wide (private users excluded).
+    #[cfg(test)]
     pub async fn who_knows(&self, kind: Kind, id: i32, guild: Option<i64>) -> Result<Vec<WkRow>> {
         self.who_knows_page(kind, id, guild, 0, 15).await
     }
@@ -1220,7 +1234,7 @@ impl Db {
     pub async fn history_since(&self, user: &User, guild: Option<i64>, from: i64) -> Result<Option<(Vec<Entry>, i32)>> {
         let guild = guild.map(|id| self.1.id(id));
         if from == i64::MIN {
-            let rows = Self::history_chunks(&self.0, user, guild, None, None).await?;
+            let rows = Self::history_chunks(&self.0, user, guild, None, None, None).await?;
             let Some(&(total, _, _)) = rows.first() else { return Ok(None) };
             let entries = tokio::task::spawn_blocking(move || -> Result<Vec<Entry>> {
                 let mut entries = Vec::with_capacity(rows.len() * CHUNK);
@@ -1234,28 +1248,39 @@ impl Db {
             return Ok(Some((entries, total)));
         }
 
-        const BATCH: i64 = 4;
+        const BATCH: i64 = 16;
         let mut tx = self.0.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
         let (mut total, mut before) = (None, None);
         let mut entries = Vec::new();
-        'read: loop {
-            let rows = Self::history_chunks(&mut *tx, user, guild, before, Some(BATCH)).await?;
+        loop {
+            let rows = Self::history_chunks(&mut *tx, user, guild, before, Some(BATCH), Some(from)).await?;
             let count = rows.len();
-            for (listens, seq, data) in rows {
-                total = Some(listens);
-                let (Some(seq), Some(data)) = (seq, data) else { break 'read };
-                let chunk = history::decode(&data)?;
-                let first = chunk.partition_point(|entry| entry.ts < from);
-                entries.extend(chunk[first..].iter().rev().filter(|e| e.counted()).copied());
-                if first > 0 || seq == 0 {
-                    break 'read;
+            let (batch_total, batch_entries, next_before, done) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let (mut t, mut b, mut done) = (None, None, false);
+                let mut out = Vec::new();
+                for (listens, seq, data) in rows {
+                    t = Some(listens);
+                    let (Some(seq), Some(data)) = (seq, data) else { done = true; break };
+                    let chunk = history::decode(&data)?;
+                    let first = chunk.partition_point(|entry| entry.ts < from);
+                    out.extend(chunk[first..].iter().rev().filter(|e| e.counted()).copied());
+                    if first > 0 || seq == 0 {
+                        done = true;
+                        break;
+                    }
+                    b = Some(seq);
                 }
-                before = Some(seq);
+                Ok((t, out, b, done))
+            }).await??;
+            if let Some(t) = batch_total {
+                total = Some(t);
             }
-            if count < BATCH as usize {
+            entries.extend(batch_entries);
+            if done || count < BATCH as usize {
                 break;
             }
+            before = next_before;
         }
         tx.commit().await?;
         entries.reverse();
@@ -1263,17 +1288,18 @@ impl Db {
     }
 
     async fn history_chunks<'e>(
-        executor: impl sqlx::PgExecutor<'e>, user: &User, guild: Option<i64>, before: Option<i32>, limit: Option<i64>,
+        executor: impl sqlx::PgExecutor<'e>, user: &User, guild: Option<i64>, before: Option<i32>, limit: Option<i64>, from: Option<i64>,
     ) -> Result<Vec<(i32, Option<i32>, Option<Vec<u8>>)>> {
         Ok(sqlx::query_as(
             "SELECT u.listens, h.seq, h.data FROM users u LEFT JOIN LATERAL (
                  SELECT seq, data FROM history
-                 WHERE user_id = u.id AND ($4::int IS NULL OR seq < $4) ORDER BY seq DESC LIMIT $5
+                 WHERE user_id = u.id AND ($4::int IS NULL OR seq < $4) AND ($6::bigint IS NULL OR max_ts IS NULL OR max_ts >= $6)
+                 ORDER BY seq DESC LIMIT $5
              ) h ON true
              WHERE u.id = $1 AND u.lb_name = $2 AND ($3::bigint IS NULL OR EXISTS (
                  SELECT 1 FROM guild_members m WHERE m.guild_hash = $3 AND m.user_id = u.id
              )) ORDER BY h.seq DESC",
-        ).bind(user.id).bind(&user.lb_name).bind(guild).bind(before).bind(limit).fetch_all(executor).await?)
+        ).bind(user.id).bind(&user.lb_name).bind(guild).bind(before).bind(limit).bind(from).fetch_all(executor).await?)
     }
 
     /// Only the requested history block is decoded. The count and block share one snapshot.
@@ -1790,7 +1816,23 @@ fn counter_table(kind: Kind) -> (&'static str, &'static str) {
     }
 }
 
-async fn bump(tx: &mut Tx<'_>, table: &str, col: &str, user_id: i32, counts: &HashMap<i32, i32>) -> Result<()> {
+type NestedIdMap = foldhash::HashMap<i32, foldhash::HashMap<String, i32>>;
+
+fn nested_get(map: &NestedIdMap, parent: i32, key: &str) -> Option<i32> {
+    map.get(&parent).and_then(|inner| inner.get(key)).copied()
+}
+
+fn to_nested(rows: Vec<(i32, String, i32)>) -> NestedIdMap {
+    let mut out = NestedIdMap::default();
+    for (parent, key, id) in rows {
+        out.entry(parent).or_default().insert(key, id);
+    }
+    out
+}
+
+async fn bump<S: std::hash::BuildHasher>(
+    tx: &mut Tx<'_>, table: &str, col: &str, user_id: i32, counts: &HashMap<i32, i32, S>,
+) -> Result<()> {
     let (ids, plays): (Vec<i32>, Vec<i32>) = counts.iter().map(|(k, v)| (*k, *v)).unzip();
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {table} ({col}, user_id, plays) SELECT x.i, $1, x.p FROM unnest($2::int[], $3::int[]) x(i, p)
@@ -2624,6 +2666,47 @@ mod tests {
         db.forget_guild(guild).await?;
         db.delete_user(u1).await?;
         db.delete_user(u2).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_max_ts_skips_older_chunks_and_keeps_legacy_nulls() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+        let discord = 9_990_018_000 + i64::from(tag);
+        let uid = db.upsert_user(discord, &format!("maxts-{tag}"), "tok").await?;
+        let user = db.user_by_discord(discord).await?.unwrap();
+        let entries = db.intern(&[listen(1000, "MaxTs Artist", "Track", None)]).await?;
+        let base = entries[0];
+
+        // Write two full chunks + 1 entry so we have seq 0 (ts 1..=CHUNK), seq 1 (CHUNK+1..=2*CHUNK), seq 2 (2*CHUNK+1).
+        let total = CHUNK * 2 + 1;
+        let all: Vec<Entry> = (1..=total as i64).map(|i| Entry { ts: i * 100, ..base }).collect();
+        db.store(uid, all, true).await?;
+
+        let bounds: Vec<(i32, Option<i64>)> =
+            sqlx::query_as("SELECT seq, max_ts FROM history WHERE user_id = $1 ORDER BY seq").bind(uid).fetch_all(&db.0).await?;
+        assert_eq!(bounds.len(), 3);
+        assert_eq!(bounds[0].1, Some(CHUNK as i64 * 100));
+        assert_eq!(bounds[1].1, Some((CHUNK * 2) as i64 * 100));
+        assert_eq!(bounds[2].1, Some(total as i64 * 100));
+
+        // Window starting inside seq 2 returns only seq 2's entry.
+        let (recent, count) = db.history_since(&user, None, total as i64 * 100).await?.unwrap();
+        assert_eq!(count, total as i32);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].ts, total as i64 * 100);
+
+        // Simulate a pre-migration NULL max_ts on seq 1 and verify windowed read across seq 1 + seq 2 still matches.
+        sqlx::query("UPDATE history SET max_ts = NULL WHERE user_id = $1 AND seq = 1").bind(uid).execute(&db.0).await?;
+        let cutoff = (CHUNK * 2 - 4) as i64 * 100;
+        let (window, _) = db.history_since(&user, None, cutoff).await?.unwrap();
+        assert_eq!(window.len(), 6);
+        assert_eq!(window.first().unwrap().ts, cutoff);
+        assert_eq!(window.last().unwrap().ts, total as i64 * 100);
+
+        db.delete_user(uid).await?;
         Ok(())
     }
 }

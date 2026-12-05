@@ -160,13 +160,14 @@ impl Fields {
 
 /// A URL path with ids, tokens and usernames replaced, e.g. `/1/user/{user}/listens`. One digit is an API version, not an id.
 pub fn route(path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or("");
     let mut after_user = false;
     let segments: Vec<&str> = path.split('/').map(|segment| {
         let template = if after_user && !segment.is_empty() {
             "{user}"
         } else if segment.len() > 1 && segment.bytes().all(|b| b.is_ascii_digit()) {
             "{id}"
-        } else if segment.len() == 36 && segment.bytes().filter(|&b| b == b'-').count() == 4 {
+        } else if uuid::Uuid::try_parse(segment).is_ok() {
             "{mbid}"
         } else if segment.len() >= 40 {
             "{token}"
@@ -461,25 +462,36 @@ impl Recorder {
     /// The first `limit` matching spans, slowest or newest first. Only those are copied: the buffer can hold 200,000.
     pub fn top_spans(&self, keep: impl Fn(&SpanRecord) -> bool, slowest: bool, limit: usize) -> Vec<SpanRecord> {
         let state = self.state.lock().unwrap();
+        if limit == 0 {
+            return Vec::new();
+        }
         if !slowest {
             return state.spans.iter().rev().filter(|s| keep(s)).take(limit).cloned().collect();
         }
-        // Oldest first into a stable sort: equal times keep the order they always had.
-        let mut found: Vec<&SpanRecord> = state.spans.iter().filter(|s| keep(s)).collect();
-        found.sort_by(|x, y| y.ms.total_cmp(&x.ms));
-        found.into_iter().take(limit).cloned().collect()
+        // Keep original index to break equal-ms ties oldest-first while using O(N) partial selection.
+        let mut found: Vec<(usize, &SpanRecord)> = state.spans.iter().enumerate().filter(|(_, s)| keep(s)).collect();
+        let cmp = |x: &(usize, &SpanRecord), y: &(usize, &SpanRecord)| y.1.ms.total_cmp(&x.1.ms).then(x.0.cmp(&y.0));
+        if found.len() > limit {
+            found.select_nth_unstable_by(limit, cmp);
+            found.truncate(limit);
+        }
+        found.sort_unstable_by(cmp);
+        found.into_iter().map(|(_, s)| s.clone()).collect()
     }
 
     /// Percentiles per (span name, label), the most total time first.
     pub fn timings(&self, keep: impl Fn(&SpanRecord) -> bool) -> Vec<Timing> {
-        let mut groups: HashMap<(String, String), (Vec<f64>, usize)> = HashMap::new();
-        for span in self.state.lock().unwrap().spans.iter().filter(|s| keep(s)) {
-            let group = groups.entry((span.name.clone(), span.label.clone())).or_default();
-            group.0.push(span.ms);
-            group.1 += usize::from(span.error);
+        let mut groups: foldhash::HashMap<(String, String), (Vec<f64>, usize)> = foldhash::HashMap::default();
+        {
+            let state = self.state.lock().unwrap();
+            for span in state.spans.iter().filter(|s| keep(s)) {
+                let group = groups.entry((span.name.clone(), span.label.clone())).or_default();
+                group.0.push(span.ms);
+                group.1 += usize::from(span.error);
+            }
         }
         let mut out: Vec<Timing> = groups.into_iter().map(|((name, label), (mut ms, errors))| {
-            ms.sort_by(f64::total_cmp);
+            ms.sort_unstable_by(f64::total_cmp);
             Timing {
                 name,
                 label,
@@ -492,7 +504,7 @@ impl Recorder {
                 total_ms: ms.iter().sum::<f64>().round(),
             }
         }).collect();
-        out.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
+        out.sort_unstable_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
         out
     }
 
@@ -637,5 +649,23 @@ mod tests {
         assert_eq!(logs[0].span.as_deref(), Some("request /channels/{id}/messages"));
         let timing = recorder().timings(|s| s.trace == command.id);
         assert!(timing.iter().any(|t| t.name == "db" && t.count == 1 && t.p99_ms == 250.0));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_route_masks_ids_uuids_tokens_and_strips_query(
+            id in 10u64..u64::MAX,
+            token in "[a-zA-Z0-9_-]{40,80}",
+            query in "[a-zA-Z0-9=&_-]{1,40}",
+            user in "[a-zA-Z0-9_-]{1,20}",
+            raw_uuid in proptest::prelude::any::<[u8; 16]>(),
+        ) {
+            let mbid = uuid::Uuid::from_bytes(raw_uuid).hyphenated().to_string();
+            let path = format!("/1/user/{user}/channels/{id}/{mbid}/{token}?secret={query}#frag");
+            let r = route(&path);
+            proptest::prop_assert_eq!(r, "/1/user/{user}/channels/{id}/{mbid}/{token}");
+            let stripped = route(&format!("/channels/{id}?q={query}"));
+            proptest::prop_assert!(!stripped.contains('?'));
+        }
     }
 }

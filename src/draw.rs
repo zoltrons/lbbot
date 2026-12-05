@@ -1,8 +1,9 @@
 //! Shared by the pictures (`.iceberg`, charts): bundled fonts and SVG → PNG with resvg.
 
-use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock}};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
+use moka::sync::Cache;
 use resvg::{tiny_skia, usvg};
 
 /// Bundled fonts (assets/fonts, OFL) first; system fonts cover what they lack, such as CJK.
@@ -32,9 +33,9 @@ pub(crate) fn fonts() -> &'static Arc<usvg::fontdb::Database> {
 
 fn svg_tree(svg: &str) -> Result<usvg::Tree> {
     type FontId = usvg::fontdb::ID;
-    type Fallbacks = HashMap<(char, Vec<FontId>), Option<FontId>>;
-    static FALLBACKS: OnceLock<Mutex<Fallbacks>> = OnceLock::new();
-    let cache = FALLBACKS.get_or_init(Mutex::default);
+    type FallbackCache = Cache<(char, Vec<FontId>), Option<FontId>>;
+    static FALLBACKS: OnceLock<FallbackCache> = OnceLock::new();
+    let cache = FALLBACKS.get_or_init(|| Cache::new(4096));
     let fallback = usvg::FontResolver::default_fallback_selector();
     let opt = usvg::Options {
         font_family: SANS.into(),
@@ -43,18 +44,7 @@ fn svg_tree(svg: &str) -> Result<usvg::Tree> {
             select_font: usvg::FontResolver::default_font_selector(),
             select_fallback: Box::new(move |ch, used, db| {
                 let key = (ch, used.to_vec());
-                let cached = cache.lock().unwrap().get(&key).copied();
-                if let Some(cached) = cached {
-                    return cached;
-                }
-                let selected = fallback(ch, used, db);
-                let mut cache = cache.lock().unwrap();
-                if cache.len() >= 4096 {
-                    // shortcut: clear the bounded cache when full; use eviction if multilingual charts churn it.
-                    cache.clear();
-                }
-                cache.insert(key, selected);
-                selected
+                cache.get_with(key, || fallback(ch, used, db))
             }),
         },
         ..Default::default()
@@ -83,10 +73,15 @@ pub fn encode_opaque_png(canvas: tiny_skia::Pixmap) -> Result<Vec<u8>> {
     let (width, height) = (canvas.width(), canvas.height());
     // Charts, graphs, and icebergs have opaque backgrounds; emit RGB without copying or unpremultiplying.
     let mut pixels = canvas.take();
-    for i in 1..pixels.len() / 4 {
-        pixels.copy_within(i * 4..i * 4 + 3, i * 3);
+    let count = width as usize * height as usize;
+    let mut dst = 3;
+    for src in (4..count * 4).step_by(4) {
+        pixels[dst] = pixels[src];
+        pixels[dst + 1] = pixels[src + 1];
+        pixels[dst + 2] = pixels[src + 2];
+        dst += 3;
     }
-    pixels.truncate(width as usize * height as usize * 3);
+    pixels.truncate(count * 3);
 
     let mut output = Vec::new();
     let mut encoder = png::Encoder::new(&mut output, width, height);
@@ -165,8 +160,21 @@ pub fn clip(s: &str, max: usize) -> String {
 
 /// Escapes text for the SVG and drops control characters and XML non-characters.
 pub fn xml(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}')).collect::<String>()
-        .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() || matches!(c, '\u{FFFE}' | '\u{FFFF}') {
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A downloaded cover or photo, JPEG or PNG, at most 1200px on its longer side.
@@ -275,4 +283,15 @@ mod tests {
         Ok(())
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_xml_and_clip_invariants(s in "\\PC*", max in 0usize..200) {
+            let escaped = super::xml(&s);
+            let has_bad = escaped.chars().any(|c| c.is_control() || matches!(c, '\u{FFFE}' | '\u{FFFF}'));
+            proptest::prop_assert!(!has_bad);
+            proptest::prop_assert!(!escaped.contains(['<', '>', '"', '\'']));
+            let clipped = super::clip(&s, max);
+            proptest::prop_assert!(clipped.chars().count() <= max);
+        }
+    }
 }

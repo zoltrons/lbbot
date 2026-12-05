@@ -17,10 +17,13 @@ use crate::names::{lookup_artist_matches, uuid};
 const API: &str = "https://api.listenbrainz.org";
 pub const PAGE: usize = 1000;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum ImageFetchError {
+    #[error("{0}")]
     Missing(reqwest::Error),
+    #[error("{0}")]
     Unavailable(anyhow::Error),
+    #[error("{0}")]
     Invalid(anyhow::Error),
 }
 
@@ -34,27 +37,9 @@ impl From<reqwest::Error> for ImageFetchError {
     }
 }
 
-impl std::fmt::Display for ImageFetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Missing(error) => error.fmt(f),
-            Self::Unavailable(error) | Self::Invalid(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for ImageFetchError {}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("temporary export download failure")]
 pub(crate) struct RetryableDownload;
-
-impl std::fmt::Display for RetryableDownload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("temporary export download failure")
-    }
-}
-
-impl std::error::Error for RetryableDownload {}
 
 pub struct Lb {
     http: reqwest::Client,
@@ -255,11 +240,13 @@ impl Drop for ProbeGuard<'_> {
     }
 }
 
-/// Counts waiting command requests; decremented when the request ends.
-struct Waiting<'a>(&'a AtomicUsize);
+/// Counts waiting command requests; wakes background callers as soon as the last command takes its slot.
+struct Waiting<'a>(&'a AtomicUsize, &'a Notify);
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.1.notify_waiters();
+        }
     }
 }
 
@@ -274,15 +261,57 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_documentation()
                 || v4.is_unspecified()
                 || v4.is_multicast()
+                || oct[0] == 0 // "this network": 0.x.x.x reaches the host itself on Linux
+                || oct[0] >= 240 // reserved
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // benchmarking
                 || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64))
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public_ip(std::net::IpAddr::V4(v4));
             }
-            let s0 = v6.segments()[0];
-            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80)
+            let s = v6.segments();
+            // NAT64 well-known (64:ff9b::/96) and 6to4 (2002::/16) carry an IPv4 address a gateway may forward to.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public_ip(std::net::Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])).into());
+            }
+            if s[0] == 0x2002 {
+                return is_public_ip(std::net::Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])).into());
+            }
+            let s0 = s[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00 // ULA (fc00::/7)
+                || (s0 & 0xffc0) == 0xfe80 // link-local (fe80::/10)
+                || (s0 & 0xffc0) == 0xfec0 // deprecated site-local (fec0::/10)
+                || s[..6] == [0; 6] // deprecated IPv4-compatible (::/96)
+                || s[..4] == [0x0100, 0, 0, 0] // discard-only (100::/64)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // NAT64 local-use (64:ff9b:1::/48)
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo (2001::/32)
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation (2001:db8::/32)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // benchmarking (2001:2::/48)
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // ORCHID (2001:10::/28)
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)) // ORCHIDv2 (2001:20::/28)
         }
+    }
+}
+
+/// The system resolver without private addresses. `is_public_url` sees only the name, so without this a public
+/// name pointing inside (a cover URL anyone can add to MusicBrainz, DNS rebinding) would reach local services.
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<_> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.filter(|a| cfg!(test) || is_public_ip(a.ip())).collect();
+            if addrs.is_empty() {
+                return Err("no public address".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -351,6 +380,7 @@ impl Lb {
             .user_agent(concat!("lbbot/", env!("CARGO_PKG_VERSION"), " ( https://github.com/zoltrons/lbbot )"))
             // Keep default request timeout under the 15s scheduled refresh budget so hung calls record a transport failure.
             .timeout(Duration::from_secs(12))
+            .dns_resolver(PublicDns)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
@@ -398,17 +428,17 @@ impl Lb {
     ) -> Result<Response> {
         for attempt in 0..attempts {
             let waiting = (prio == Prio::Command).then(|| {
-                self.commands_waiting.fetch_add(1, Ordering::Relaxed);
-                Waiting(&self.commands_waiting)
+                self.commands_waiting.fetch_add(1, Ordering::AcqRel);
+                Waiting(&self.commands_waiting, &self.quota_changed)
             });
             let (window, is_probe) = loop {
-                if prio == Prio::Background && self.commands_waiting.load(Ordering::Relaxed) > 0 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
                 let changed = self.quota_changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
+                if prio == Prio::Background && self.commands_waiting.load(Ordering::Acquire) > 0 {
+                    changed.await;
+                    continue;
+                }
                 let step = {
                     let mut gate = self.gate.lock().unwrap();
                     gate.reserve(Instant::now(), prio).ok_or(gate.reset)
@@ -738,29 +768,34 @@ impl Lb {
         Ok(self.recording_releases(&[recording_mbid]).await?.remove(recording_mbid).unwrap_or_default())
     }
 
-    /// `recording_release` for up to 50 recordings in one request, by recording id. The release also carries
-    /// `release_group_mbid` and `year`.
-    pub async fn recording_releases(&self, mbids: &[&str]) -> Result<HashMap<String, Value>> {
+    async fn metadata_batch(
+        &self, endpoint: &str, param: &str, extra: Option<(&str, &str)>, field: &str, mbids: &[&str],
+    ) -> Result<HashMap<String, Value>> {
         if mbids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut url = self.url(&["1", "metadata", "recording", ""], &[]);
-        url.query_pairs_mut().append_pair("recording_mbids", &mbids.join(",")).append_pair("inc", "release");
+        let mut url = self.url(&["1", "metadata", endpoint, ""], &[]);
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair(param, &mbids.join(","));
+            if let Some((k, v)) = extra {
+                q.append_pair(k, v);
+            }
+        }
         let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
         let body = self.json(req, Prio::Command).await?;
-        Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.clone(), v["release"].clone())).collect())
+        Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.clone(), v[field].clone())).collect())
+    }
+
+    /// `recording_release` for up to 50 recordings in one request, by recording id. The release also carries
+    /// `release_group_mbid` and `year`.
+    pub async fn recording_releases(&self, mbids: &[&str]) -> Result<HashMap<String, Value>> {
+        self.metadata_batch("recording", "recording_mbids", Some(("inc", "release")), "release", mbids).await
     }
 
     /// Release groups (`type` such as Album or Single, first release `date`, cover) for up to 50 ids, by id.
     pub async fn release_groups(&self, mbids: &[&str]) -> Result<HashMap<String, Value>> {
-        if mbids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut url = self.url(&["1", "metadata", "release_group", ""], &[]);
-        url.query_pairs_mut().append_pair("release_group_mbids", &mbids.join(","));
-        let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
-        let body = self.json(req, Prio::Command).await?;
-        Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.clone(), v["release_group"].clone())).collect())
+        self.metadata_batch("release_group", "release_group_mbids", None, "release_group", mbids).await
     }
 
     /// MusicBrainz mappings of up to 50 `(artist, track, album)` names in one request, in the same order. `Null` when
@@ -1190,7 +1225,12 @@ pub(crate) mod tests {
         let tidal = "https://resources.tidal.com/images/7b/93/750x750.jpg";
         assert_eq!(super::artist_photo(tidal).unwrap(), tidal);
         assert!(super::is_public_url(&super::Url::parse("https://coverartarchive.org/release/x").unwrap()));
-        for blocked in ["http://coverartarchive.org/x", "https://127.0.0.1/x", "https://169.254.169.254/latest", "https://[::1]/x", "https://localhost/x", "https://db.local/x"] {
+        for open in ["https://1.1.1.1/x", "https://[2606:4700::1111]/x", "https://[64:ff9b::101:101]/x"] {
+            assert!(super::is_public_url(&super::Url::parse(open).unwrap()), "{open}");
+        }
+        for blocked in ["http://coverartarchive.org/x", "https://127.0.0.1/x", "https://169.254.169.254/latest", "https://[::1]/x", "https://localhost/x", "https://db.local/x",
+            "https://0.0.0.0/x", "https://0.1.2.3/x", "https://240.0.0.1/x", "https://198.18.0.1/x", "https://[::ffff:10.0.0.1]/x",
+            "https://[64:ff9b::7f00:1]/x", "https://[2002:a00:1::]/x", "https://[fe80::1]/x", "https://[fd00::1]/x"] {
             assert!(!super::is_public_url(&super::Url::parse(blocked).unwrap()), "{blocked}");
         }
         let mb = serde_json::json!({"relations": [
@@ -1718,4 +1758,64 @@ pub(crate) mod tests {
         assert!(super::featured_candidates(&serde_json::Value::Null).is_empty());
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_is_public_ip_blocks_rfc6890_private_ipv4_and_ipv6(
+            a in proptest::prelude::any::<u8>(),
+            b in proptest::prelude::any::<u8>(),
+            c in proptest::prelude::any::<u8>(),
+            d in proptest::prelude::any::<u8>(),
+        ) {
+            use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+            let private_v4 = [
+                Ipv4Addr::new(0, b, c, d),
+                Ipv4Addr::new(10, b, c, d),
+                Ipv4Addr::new(100, 64 | (b & 0x3f), c, d),
+                Ipv4Addr::new(127, b, c, d),
+                Ipv4Addr::new(169, 254, c, d),
+                Ipv4Addr::new(172, 16 | (b & 0x0f), c, d),
+                Ipv4Addr::new(192, 168, c, d),
+                Ipv4Addr::new(198, 18 | (b & 1), c, d),
+                Ipv4Addr::new(224 | (a & 0x1f), b, c, d),
+            ];
+            for v4 in private_v4 {
+                proptest::prop_assert!(!super::is_public_ip(IpAddr::V4(v4)));
+                proptest::prop_assert!(!super::is_public_ip(IpAddr::V6(v4.to_ipv6_mapped())));
+                let [o0, o1, o2, o3] = v4.octets();
+                let hi = u16::from_be_bytes([o0, o1]);
+                let lo = u16::from_be_bytes([o2, o3]);
+                // NAT64 well-known, NAT64 local-use, 6to4, deprecated IPv4-compatible
+                proptest::prop_assert!(!super::is_public_ip(IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, hi, lo))));
+                proptest::prop_assert!(!super::is_public_ip(IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, hi, lo))));
+                proptest::prop_assert!(!super::is_public_ip(IpAddr::V6(Ipv6Addr::new(0x2002, hi, lo, 0, 0, 0, 0, 1))));
+                proptest::prop_assert!(!super::is_public_ip(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, hi, lo))));
+            }
+            // RFC 6890 non-global IPv6 prefixes: Teredo, documentation, discard, benchmarking, ULA, link-local, site-local
+            let hi = u16::from_be_bytes([a, b]);
+            let lo = u16::from_be_bytes([c, d]);
+            for v6 in [
+                Ipv6Addr::new(0x2001, 0x0000, hi, lo, 0, 0, 0, 1),
+                Ipv6Addr::new(0x2001, 0x0db8, hi, lo, 0, 0, 0, 1),
+                Ipv6Addr::new(0x2001, 0x0002, 0, hi, lo, 0, 0, 1),
+                Ipv6Addr::new(0x0100, 0, 0, 0, hi, lo, 0, 1),
+                Ipv6Addr::new(0xfc00 | (hi & 0x01ff), lo, 0, 0, 0, 0, 0, 1),
+                Ipv6Addr::new(0xfe80 | (hi & 0x003f), lo, 0, 0, 0, 0, 0, 1),
+                Ipv6Addr::new(0xfec0 | (hi & 0x003f), lo, 0, 0, 0, 0, 0, 1),
+            ] {
+                proptest::prop_assert!(!super::is_public_ip(IpAddr::V6(v6)));
+            }
+        }
+
+        #[test]
+        fn prop_lookup_release_enforces_max_chars(
+            artist in ".{0,300}",
+            track in ".{0,300}",
+            release in proptest::option::of(".{0,300}"),
+        ) {
+            if let Some(kept) = super::lookup_release(&artist, &track, release.as_deref()) {
+                let total = artist.chars().count() + track.chars().count() + kept.map_or(0, |r| r.chars().count());
+                proptest::prop_assert!(total <= 250);
+            }
+        }
+    }
 }

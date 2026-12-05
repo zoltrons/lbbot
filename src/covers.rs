@@ -2,12 +2,14 @@
 //! candidates in parallel within a deadline, keeping each tile's rank.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use resvg::tiny_skia::{FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
+use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer, FilterType, images::{Image, ImageRef}};
+use resvg::tiny_skia::{FilterQuality, IntRect, IntSize, Pixmap, PixmapPaint};
 use futures_util::{Stream, StreamExt as _, stream};
 use anyhow::Result;
 use tokio::sync::OnceCell;
@@ -36,7 +38,6 @@ pub(crate) const COVER_PAINT: PixmapPaint = PixmapPaint {
 
 impl CoverImage {
     pub(crate) fn new(image: Pixmap, max_edge: u32) -> Arc<Self> {
-        let color = average(&image);
         let edge = image.width().min(image.height());
         let x = (image.width() - edge) / 2;
         let y = (image.height() - edge) / 2;
@@ -47,12 +48,34 @@ impl CoverImage {
             let rect = IntRect::from_xywh(x as i32, y as i32, size, size).unwrap();
             image.clone_rect(rect).unwrap()
         } else {
-            let mut pixels = Pixmap::new(size, size).expect("valid decoded cover dimensions");
-            let scale = size as f32 / edge as f32;
-            let transform = Transform::from_row(scale, 0., 0., scale, -(x as f32) * scale, -(y as f32) * scale);
-            pixels.draw_pixmap(0, 0, image.as_ref(), &COVER_PAINT, transform, None);
-            pixels
+            // Pixmap stores premultiplied RGBA; resizing directly with `use_alpha(false)` is exact and avoids alpha premul/unpremul passes.
+            let src = ImageRef::new(image.width(), image.height(), image.data(), PixelType::U8x4)
+                .expect("valid decoded cover dimensions");
+            let mut dst = Image::new(size, size, PixelType::U8x4);
+            let options = ResizeOptions::new()
+                .crop(f64::from(x), f64::from(y), f64::from(edge), f64::from(edge))
+                .resize_alg(ResizeAlg::Convolution(FilterType::Mitchell))
+                .use_alpha(false);
+            thread_local! {
+                static RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+            }
+            RESIZER.with(|r| r.borrow_mut().resize(&src, &mut dst, &options))
+                .expect("valid cover crop and resize");
+            // Mitchell has negative lobes; clamp color channels to alpha on semi-transparent pixels so tiny_skia's
+            // premultiplied RGBA invariant (r, g, b <= a) always holds.
+            let mut raw = dst.into_vec();
+            for px in raw.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a < 255 {
+                    px[0] = px[0].min(a);
+                    px[1] = px[1].min(a);
+                    px[2] = px[2].min(a);
+                }
+            }
+            Pixmap::from_vec(raw, IntSize::from_wh(size, size).expect("non-zero cover size"))
+                .expect("valid resized cover buffer")
         };
+        let color = average(&pixels);
         let opaque = pixels.pixels().iter().all(|pixel| pixel.alpha() == 255);
         Arc::new(Self { pixels, opaque, color })
     }
@@ -235,13 +258,20 @@ impl CoverCache {
             bytes -= source.tile_bytes();
             *source.tile.lock().unwrap() = None;
         }
-        while bytes > COVER_CACHE_BYTES || cache.len() > COVER_ENTRIES {
-            let Some(oldest) = cache.iter().filter_map(|(url, cell)| Some((cell.result.get()?.0, url)))
-                .min_by_key(|(at, _)| *at).map(|(_, url)| url.clone()) else { break };
-            if let Some(old) = cache.remove(&oldest)
-                && let Some((_, CoverResult::Image(source))) = old.result.get()
+        if bytes > COVER_CACHE_BYTES || cache.len() > COVER_ENTRIES {
+            let mut entries: Vec<_> = cache
+                .iter()
+                .filter_map(|(url, cell)| Some((cell.result.get()?.0, url.clone())))
+                .collect();
+            entries.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
+            while (bytes > COVER_CACHE_BYTES || cache.len() > COVER_ENTRIES)
+                && let Some((_, oldest)) = entries.pop()
             {
-                bytes = bytes.saturating_sub(source.stored_bytes());
+                if let Some(old) = cache.remove(&oldest)
+                    && let Some((_, CoverResult::Image(source))) = old.result.get()
+                {
+                    bytes = bytes.saturating_sub(source.stored_bytes());
+                }
             }
         }
     }
@@ -361,4 +391,31 @@ pub(crate) async fn finish_covers<F: Future<Output = Option<String>>>(
         (!plan.skip_missing || candidate.tile.image.is_some()).then_some(candidate.tile)
     }).take(plan.needed).collect();
     (tiles, unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscaling_semi_transparent_cover_keeps_premultiplied_rgba_valid() {
+        let mut src = Pixmap::new(64, 64).unwrap();
+        let data = src.data_mut();
+        // Alternating opaque black and semi-transparent bright white stripes trigger Mitchell negative lobes.
+        for y in 0..64 {
+            for x in 0..64 {
+                let i = (y * 64 + x) * 4;
+                if (x / 2) % 2 == 0 {
+                    data[i..i + 4].copy_from_slice(&[100, 100, 100, 100]);
+                } else {
+                    data[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let tile = CoverImage::new(src, 16);
+        assert!(!tile.opaque);
+        for px in tile.pixels.data().as_chunks::<4>().0 {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "invalid premultiplied pixel {px:?}");
+        }
+    }
 }

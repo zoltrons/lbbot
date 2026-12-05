@@ -507,11 +507,11 @@ impl Bot {
                 let Some(history) = self.load_since(&user, from).await? else { return Ok(with_edit(crate::hist::account_changed())) };
                 history
             };
-            let slice: Vec<Entry> = stats::range(&h.entries, from, i64::MAX)
-                .iter()
-                .filter(|e| c.artist.is_none_or(|a| h.credits_artist(e, a)))
-                .copied()
-                .collect();
+            let in_range = stats::range(&h.entries, from, i64::MAX);
+            let slice: std::borrow::Cow<'_, [Entry]> = match c.artist {
+                Some(a) => std::borrow::Cow::Owned(in_range.iter().filter(|e| h.credits_artist(e, a)).copied().collect()),
+                None => std::borrow::Cow::Borrowed(in_range),
+            };
             let mut ranked = stats::top(&slice, h.key(c.kind));
             ranked.truncate(if c.filtered() || c.skip || c.rainbow { SCAN.max(needed) } else { needed });
 
@@ -2031,7 +2031,7 @@ mod tests {
             })
             .collect();
         let (c, _) = parse(Kind::Album, "3x3");
-        std::fs::write(format!("{out}/chart.png"), render(&c, tiles).unwrap()).unwrap();
+        std::fs::write(format!("{out}/chart.png"), crate::draw::encode_opaque_png(render(&c, tiles).unwrap()).unwrap()).unwrap();
 
         let tiers: Vec<Vec<String>> = [
             &["Radiohead", "Björk", "Portishead", "Massive Attack"][..],

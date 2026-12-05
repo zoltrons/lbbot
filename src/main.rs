@@ -229,7 +229,7 @@ async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<b
             }),
             Err(e) => tracing::warn!(error = %crate::bot::redacted(&e), "bad presence"),
         }
-        bot.prune_suggestions();
+        bot.prune_suggestions().await;
         bot.prune_member_refreshes();
         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
     }

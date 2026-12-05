@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use twilight_model::channel::message::{
     Component,
     component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
@@ -295,7 +296,7 @@ impl Bot {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during top list failed");
         }
         let o = opts(&rest);
-        let days = o.period.as_ref().map_or(None, |p| p.0);
+        let days = o.period.as_ref().and_then(|p| p.0);
         let label = o.period.as_ref().map_or("all time".to_owned(), |p| p.1.clone());
         self.render_top_page(ctx.discord_id, &user, &name, target_guild, kind, days, &label, 0).await
     }
@@ -704,17 +705,22 @@ impl Bot {
             return Ok(roster_pending().into());
         };
         let members = self.db().guild_active_members(guild, from, SERVER_WINDOW_MEMBERS).await?;
-        let mut member_entries = Vec::with_capacity(members.len());
-        let mut all_tracks = std::collections::HashSet::new();
-        let mut all_recordings = std::collections::HashSet::new();
-        let mut all_artists = std::collections::HashSet::new();
-        for (member, _) in &members {
-            let Some((entries, _)) = self.db().history_since(member, Some(guild), from).await? else { continue };
-            let slice: Vec<_> = stats::range(&entries, from, i64::MAX).to_vec();
-            if slice.is_empty() {
-                continue;
-            }
-            for e in &slice {
+        let db = self.db().clone();
+        let futs: Vec<_> = members.iter().map(|(member, _)| {
+            let db = db.clone();
+            let member = member.clone();
+            async move { Ok::<_, anyhow::Error>(db.history_since(&member, Some(guild), from).await?.map(|(e, _)| e)) }
+        }).collect();
+        let loaded: Vec<Vec<crate::history::Entry>> = futures_util::stream::iter(futs)
+            .buffer_unordered(3)
+            .try_filter_map(|opt| async move { Ok(opt.filter(|e| !e.is_empty())) })
+            .try_collect()
+            .await?;
+        let mut all_tracks = foldhash::HashSet::default();
+        let mut all_recordings = foldhash::HashSet::default();
+        let mut all_artists = foldhash::HashSet::default();
+        for slice in &loaded {
+            for e in slice {
                 if kind == Kind::Artist {
                     all_tracks.insert(e.track);
                     if e.artist != 0 {
@@ -725,8 +731,8 @@ impl Bot {
                     all_recordings.insert(e.recording);
                 }
             }
-            member_entries.push(slice);
         }
+        let member_entries = loaded;
         if self.roster_ticket(guild) != Some(ticket) {
             return Ok(roster_pending().into());
         }
@@ -748,9 +754,10 @@ impl Bot {
             ),
             Kind::Album => (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()),
         };
-        let mut totals: HashMap<i32, (i64, usize)> = HashMap::new();
+        let mut totals: foldhash::HashMap<i32, (i64, usize)> = foldhash::HashMap::default();
+        let mut per_member: foldhash::HashMap<i32, i64> = foldhash::HashMap::default();
         for slice in &member_entries {
-            let mut per_member: HashMap<i32, i64> = HashMap::new();
+            per_member.clear();
             for e in slice {
                 match kind {
                     Kind::Artist => {
@@ -778,7 +785,7 @@ impl Bot {
                     }
                 }
             }
-            for (entity_id, plays) in per_member {
+            for (&entity_id, &plays) in &per_member {
                 let entry = totals.entry(entity_id).or_insert((0, 0));
                 entry.0 += plays;
                 entry.1 += 1;

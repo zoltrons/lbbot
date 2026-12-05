@@ -595,19 +595,31 @@ impl Bot {
     }
 
     async fn history_stats(&self, user: &User, entries: Vec<Entry>, listens: i32, need_artists: bool) -> Result<Hist> {
-        let recordings: Vec<_> = entries.iter().filter_map(|e| (e.recording != 0).then_some(e.recording)).collect::<std::collections::HashSet<_>>().into_iter().collect();
+        let mut recording_set = foldhash::HashSet::default();
+        let mut track_set = foldhash::HashSet::default();
+        let mut artist_set = foldhash::HashSet::default();
+        for e in &entries {
+            if e.recording != 0 {
+                recording_set.insert(e.recording);
+            }
+            if need_artists {
+                track_set.insert(e.track);
+                if e.artist != 0 {
+                    artist_set.insert(e.artist);
+                }
+            }
+        }
+        let recordings: Vec<i32> = recording_set.into_iter().collect();
         let (artist, credits, artist_keys, recording_keys) = if need_artists {
-            let mut tracks: Vec<i32> = entries.iter().map(|e| e.track).collect();
-            tracks.sort_unstable();
-            tracks.dedup();
-            let mut artists: std::collections::HashSet<i32> = entries.iter().filter_map(|e| (e.artist != 0).then_some(e.artist)).collect();
-            let (artist, credits) = tokio::try_join!(self.db().track_artists(&tracks), self.db().track_credits(&recordings))?;
-            artists.extend(credits.values().flatten().map(|c| c.1));
-            let artists: Vec<i32> = artists.into_iter().collect();
-            let (artist_keys, recording_keys) = tokio::try_join!(
-                self.db().history_identities(Kind::Artist, &artists),
+            let tracks: Vec<i32> = track_set.into_iter().collect();
+            let (artist, credits, recording_keys) = tokio::try_join!(
+                self.db().track_artists(&tracks),
+                self.db().track_credits(&recordings),
                 self.db().history_identities(Kind::Track, &recordings),
             )?;
+            artist_set.extend(credits.values().flatten().map(|c| c.1));
+            let artists: Vec<i32> = artist_set.into_iter().collect();
+            let artist_keys = self.db().history_identities(Kind::Artist, &artists).await?;
             (artist, credits, artist_keys, recording_keys)
         } else {
             (HashMap::new(), HashMap::new(), HashMap::new(), self.db().history_identities(Kind::Track, &recordings).await?)
