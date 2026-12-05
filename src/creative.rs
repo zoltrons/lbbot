@@ -59,8 +59,11 @@ fn pseudo_rand(seed: u64, bound: usize) -> usize {
         return 0;
     }
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos() as u64;
-    let mixed = (nanos ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(17);
-    (mixed as usize) % bound
+    // SplitMix64 finalizer spreads timestamp variation evenly into the low bits for power-of-two bounds.
+    let mut x = nanos.wrapping_add(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) as usize) % bound
 }
 
 impl Bot {
@@ -83,6 +86,8 @@ impl Bot {
                 None => return Ok(Err(account_changed().into())),
             },
         };
+        // Reload user counters after refresh so `user.skipped` and `user.listens` match the freshly loaded history.
+        let user = self.db().user(user.id).await.unwrap_or(user);
         Ok(Ok((user, name, h)))
     }
 
@@ -132,7 +137,7 @@ impl Bot {
         } else {
             "?".into()
         };
-        let top1_pct = artists.first().map_or(0.0, |a| f64::from(a.1) * 100.0 / artist_total);
+        let top1_pct = artists.first().map_or(0.0, |a| f64::from(a.1) * 100.0 / total);
 
         let mut desc = format!(
             "**{archetype}**\n*{tagline}*\n\n\
@@ -156,7 +161,7 @@ impl Bot {
         let e = EmbedBuilder::new()
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Listening persona · {name}")).url(crate::lb::profile_url(&user.lb_name)))
-            .description(desc)
+            .description(desc.chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new(format!("{} analyzed · {}", count(h.entries.len(), "play"), h.tz_note())))
             .build();
         Ok(with_note(e, user.indexing_note()).into())
@@ -265,7 +270,7 @@ impl Bot {
         let e = EmbedBuilder::new()
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Artist loyalty · {name}")).url(crate::lb::profile_url(&user.lb_name)))
-            .description(desc)
+            .description(desc.chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new("Loyalty: 10+ plays ranked by distinct years & span · Ghosted: 20+ plays, unplayed for 180+ days"))
             .build();
         Ok(with_note(e, user.indexing_note()).into())
@@ -291,10 +296,9 @@ impl Bot {
         let late_night: u32 = grid.iter().map(|d| d[0] + d[1] + d[2] + d[3] + d[4]).sum();
         let late_pct = f64::from(late_night) * 100.0 / total;
 
-        let artist_total: f64 = artists.iter().map(|r| f64::from(r.1)).sum::<f64>().max(1.0);
         let mut burn_lines = Vec::new();
         if let Some(&(aid, plays)) = artists.first() {
-            let pct = f64::from(plays) * 100.0 / artist_total;
+            let pct = f64::from(plays) * 100.0 / total;
             let aname = self.names_of(Kind::Artist, [aid]).await?.remove(&aid).unwrap_or_else(|| "?".into());
             if pct >= 12.0 {
                 burn_lines.push(format!(
@@ -336,7 +340,7 @@ impl Bot {
         }
         if user.skipped >= 20 {
             burn_lines.push(format!(
-                "• **{}** skipped before 30 seconds—TikTok attention span confirmed.",
+                "• **{}** skipped before reaching the scrobble threshold—attention span confirmed.",
                 count(user.skipped, "track")
             ));
         }
@@ -400,7 +404,7 @@ impl Bot {
             window_note = "30+ days";
         }
         if vault.is_empty() {
-            return Ok(reply("No forgotten tracks in your vault yet! Try `,roulette server` in a server.").into());
+            return Ok(reply(format!("No forgotten tracks in your vault yet! Try {} with `mode: Server pick` in a server.", self.cmd_mention("roulette"))).into());
         }
         let idx = pseudo_rand(user.id as u64 ^ (h.entries.len() as u64), vault.len());
         let (tid, plays, last) = vault[idx];
@@ -431,18 +435,19 @@ impl Bot {
             tokio::try_join!(
                 self.db().server_members(guild, 1),
                 self.db().crown_leaderboard(guild, 1),
+                self.db().guild_settings(guild),
                 self.db().server_eclectic_leader(guild),
                 self.db().member_obscurity(guild),
             )
         };
-        let Some((members, crowns, eclectic, obscurity)) = self.roster_read(Some(guild), data).await? else {
+        let Some((members, crowns, settings, eclectic, obscurity)) = self.roster_read(Some(guild), data).await? else {
             return Ok(roster_pending().into());
         };
         let mut lines = Vec::new();
         if let Some((_, name, _, listens)) = members.first() {
             lines.push(format!("🏆 **Biggest Addict**\n{} · {}", escape(name), bold_count(*listens, "play")));
         }
-        if let Some((_, name, _, c)) = crowns.first() {
+        if settings.crowns_enabled && let Some((_, name, _, c)) = crowns.first() {
             lines.push(format!("👑 **Crown Monarch**\n{} · {}", escape(name), bold_count(*c, "crown")));
         }
         if let Some((_, name, unique)) = eclectic {
@@ -456,7 +461,7 @@ impl Bot {
         }
         let server = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "this server".into());
         let e = embed(format!("🏅 Server Awards · {server}"), lines.join("\n\n"))
-            .footer(EmbedFooterBuilder::new("Run ,w to claim crowns and ,obscurity to join the underground ranking"))
+            .footer(EmbedFooterBuilder::new("Run /wk to claim crowns and /obscurity to join the underground ranking"))
             .build();
         Ok(e.into())
     }

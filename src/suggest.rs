@@ -1,6 +1,9 @@
 //! Slash-command autocomplete: the user's own artists, albums and tracks by plays, and round play counts.
 
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use twilight_model::{
@@ -27,41 +30,74 @@ const MAX: usize = 25;
 type Suggestions = Vec<(String, String, u32)>;
 
 /// One list per account and kind, shared across overlapping keystrokes (bounded, TTL + singleflight via moka).
-pub(crate) struct Cache(moka::future::Cache<(i32, String, Kind), Arc<Suggestions>>);
+/// `generation` prevents an in-flight load started before `forget_suggestions` from keeping stale data cached.
+pub(crate) struct Cache {
+    inner: moka::future::Cache<(i32, String, Kind), Arc<Suggestions>>,
+    generation: AtomicU64,
+}
 
 impl Default for Cache {
     fn default() -> Self {
-        Self(
-            moka::future::Cache::builder()
+        Self {
+            inner: moka::future::Cache::builder()
                 .max_capacity(512)
                 .time_to_live(TTL)
                 .support_invalidation_closures()
                 .build(),
-        )
+            generation: AtomicU64::new(0),
+        }
     }
 }
 
-/// The focused option and the others, from the command or its subcommand.
+/// The focused option and the others, from the command or its subcommand / subcommand group.
 fn options(data: &CommandData) -> Vec<&CommandDataOption> {
-    data.options
-        .iter()
-        .flat_map(|o| match &o.value {
-            CommandOptionValue::SubCommand(sub) => sub.iter().collect(),
-            _ => vec![o],
-        })
-        .collect()
+    fn collect<'a>(opts: &'a [CommandDataOption], out: &mut Vec<&'a CommandDataOption>) {
+        for o in opts {
+            match &o.value {
+                CommandOptionValue::SubCommand(sub) | CommandOptionValue::SubCommandGroup(sub) => collect(sub, out),
+                _ => out.push(o),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(&data.options, &mut out);
+    out
 }
 
-/// What a `query` names: the `type` option, else the command (`wkalbum`, `gwktrack`, `album`, `track`…).
-fn query_kind(command: &str, kind: Option<&str>) -> Kind {
-    match kind {
-        Some("album") => Kind::Album,
-        Some("track") => Kind::Track,
+/// First subcommand name if this interaction invoked a subcommand (e.g. `plays artist`).
+fn subcommand_name(data: &CommandData) -> Option<&str> {
+    data.options.iter().find_map(|o| match &o.value {
+        CommandOptionValue::SubCommand(_) => Some(o.name.as_str()),
+        CommandOptionValue::SubCommandGroup(sub) => sub.iter().find_map(|s| match &s.value {
+            CommandOptionValue::SubCommand(_) => Some(s.name.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
+/// What a `query` names: the `type` option, else the subcommand, else the command (`wkalbum`, `gwktrack`, `album`, `track`…).
+fn query_kind(command: &str, sub: Option<&str>, kind: Option<&str>) -> Kind {
+    match kind.or(sub) {
+        Some("album" | "albums") => Kind::Album,
+        Some("track" | "tracks") => Kind::Track,
+        Some("artist" | "artists") => Kind::Artist,
         Some(_) => Kind::Artist,
         None if command.ends_with("album") || command == "albumplays" => Kind::Album,
         None if command.ends_with("track") || command == "trackplays" || command == "plays" => Kind::Track,
         None => Kind::Artist,
     }
+}
+
+/// Years from `this_year` down to 1970, filtered by what was typed.
+fn years(this_year: i64, typed: &str) -> Vec<CommandOptionChoice> {
+    let typed = typed.trim();
+    (1970..=this_year)
+        .rev()
+        .filter(|y| typed.is_empty() || y.to_string().contains(typed))
+        .take(MAX)
+        .map(|y| choice(y.to_string(), CommandOptionChoiceValue::Integer(y)))
+        .collect()
 }
 
 /// Names containing `typed`, case ignored, most played first.
@@ -148,9 +184,17 @@ impl Bot {
                 .map(|zone| choice(crate::tz::label(&zone), CommandOptionChoiceValue::String(zone)))
                 .collect());
         }
+        if field == "year" {
+            let this_year = stats::civil(crate::hist::now().div_euclid(stats::DAY)).0;
+            return Ok(years(this_year, typed));
+        }
         let Some(discord) = i.author().map(|u| u.id.get() as i64) else { return Ok(Vec::new()) };
+        if !self.db().is_registered(discord) {
+            return Ok(Vec::new());
+        }
         let Some(user) = self.db().user_by_discord(discord).await? else { return Ok(Vec::new()) };
         let command = data.name.as_str();
+        let sub = subcommand_name(data);
         let stored = i64::from(user.listens);
         if field == "number" {
             return Ok(numbers(milestones(stored), typed));
@@ -159,7 +203,7 @@ impl Bot {
             return Ok(numbers(goals(stored, false), typed));
         }
         let kind = match field {
-            "query" => query_kind(command, string("type")),
+            "query" => query_kind(command, sub, string("type")),
             "artist" | "goal" => Kind::Artist,
             _ => return Ok(Vec::new()),
         };
@@ -177,13 +221,14 @@ impl Bot {
 
     /// Runs pending TTL evictions so expired lists leave memory without new autocompletes.
     pub(crate) async fn prune_suggestions(&self) {
-        self.suggest_cache.0.run_pending_tasks().await;
+        self.suggest_cache.inner.run_pending_tasks().await;
     }
 
     /// Drops a user's lists, for `/remove` and a new `/login`.
     pub(crate) fn forget_suggestions(&self, user_id: i32) {
+        self.suggest_cache.generation.fetch_add(1, Ordering::AcqRel);
         self.suggest_cache
-            .0
+            .inner
             .invalidate_entries_if(move |(id, _, _), _| *id == user_id)
             .expect("invalidation closures enabled");
     }
@@ -191,9 +236,11 @@ impl Bot {
     /// The registered user's suggestions, built at most once per `TTL` even while keystrokes overlap.
     async fn suggestions(&self, user: &crate::db::User, kind: Kind) -> Result<Arc<Suggestions>> {
         let key = (user.id, user.lb_name.to_lowercase(), kind);
-        self.suggest_cache
-            .0
-            .try_get_with(key, async {
+        let gen_before = self.suggest_cache.generation.load(Ordering::Acquire);
+        let out = self
+            .suggest_cache
+            .inner
+            .try_get_with(key.clone(), async {
                 let rows = self.db().top_names(user, kind, KEEP as i64).await?;
                 let list = rows.into_iter().map(|(n, p)| {
                     let lower = n.to_lowercase();
@@ -202,7 +249,11 @@ impl Bot {
                 anyhow::Ok(Arc::new(list))
             })
             .await
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if self.suggest_cache.generation.load(Ordering::Acquire) != gen_before {
+            self.suggest_cache.inner.invalidate(&key).await;
+        }
+        Ok(out)
     }
 }
 
@@ -252,25 +303,32 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "Röyksopp · 9 plays");
         assert_eq!(names(&list, "").len(), 2, "names over 100 characters can't be values");
-        assert_eq!(query_kind("lastlistened", Some("album")), Kind::Album);
-        assert_eq!(query_kind("discoverydate", None), Kind::Artist);
-        assert_eq!(query_kind("gwktrack", None), Kind::Track);
-        assert_eq!(query_kind("wkalbum", None), Kind::Album);
+        assert_eq!(query_kind("lastlistened", None, Some("album")), Kind::Album);
+        assert_eq!(query_kind("discoverydate", None, None), Kind::Artist);
+        assert_eq!(query_kind("gwktrack", None, None), Kind::Track);
+        assert_eq!(query_kind("wkalbum", None, None), Kind::Album);
+        assert_eq!(query_kind("plays", Some("artist"), None), Kind::Artist);
+        assert_eq!(query_kind("plays", Some("album"), None), Kind::Album);
+        assert_eq!(query_kind("plays", Some("track"), None), Kind::Track);
+        let y = years(2026, "199");
+        assert_eq!(y.len(), 10);
+        assert_eq!(y[0].value, CommandOptionChoiceValue::Integer(1999));
+        assert_eq!(years(2026, "").len(), MAX);
     }
 
     #[tokio::test]
     async fn forget_suggestions_evicts_only_that_users_entries() {
         let cache = Cache::default();
         let kept = Arc::new(vec![("Radiohead".to_owned(), "radiohead".to_owned(), 10)]);
-        cache.0.insert((1, "alice".into(), Kind::Artist), kept.clone()).await;
-        cache.0.insert((1, "alice".into(), Kind::Album), kept.clone()).await;
-        cache.0.insert((2, "bob".into(), Kind::Artist), kept.clone()).await;
+        cache.inner.insert((1, "alice".into(), Kind::Artist), kept.clone()).await;
+        cache.inner.insert((1, "alice".into(), Kind::Album), kept.clone()).await;
+        cache.inner.insert((2, "bob".into(), Kind::Artist), kept.clone()).await;
 
-        cache.0.invalidate_entries_if(|(id, _, _), _| *id == 1).expect("invalidation closures enabled");
-        cache.0.run_pending_tasks().await;
+        cache.inner.invalidate_entries_if(|(id, _, _), _| *id == 1).expect("invalidation closures enabled");
+        cache.inner.run_pending_tasks().await;
 
-        assert!(cache.0.get(&(1, "alice".into(), Kind::Artist)).await.is_none());
-        assert!(cache.0.get(&(1, "alice".into(), Kind::Album)).await.is_none());
-        assert!(cache.0.get(&(2, "bob".into(), Kind::Artist)).await.is_some());
+        assert!(cache.inner.get(&(1, "alice".into(), Kind::Artist)).await.is_none());
+        assert!(cache.inner.get(&(1, "alice".into(), Kind::Album)).await.is_none());
+        assert!(cache.inner.get(&(2, "bob".into(), Kind::Artist)).await.is_some());
     }
 }

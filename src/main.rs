@@ -82,7 +82,11 @@ async fn main() -> Result<()> {
     // For a team app, `owner` is a placeholder user; the team owner is the real one.
     let owner = app.team.map(|t| t.owner_user_id).or(app.owner.map(|u| u.id)).map(|id| id.get() as i64);
     let user_install = app.integration_types_config.as_ref().is_some_and(|c| c.user.is_some());
-    http.interaction(app_id).set_global_commands(&bot::slash_commands(user_install)).await?;
+    let registered_commands = http.interaction(app_id).set_global_commands(&bot::slash_commands(user_install)).await?.model().await?;
+    let slash_ids: std::collections::HashMap<String, u64> = registered_commands
+        .into_iter()
+        .filter_map(|c| c.id.map(|id| (c.name, id.get())))
+        .collect();
     // Kept in the code so every deployment shows the same profile text; edits in the Developer Portal are overwritten.
     if let Err(e) = http.update_current_user_application().description(DESCRIPTION).await {
         tracing::warn!(error = %crate::bot::redacted(&e), "couldn't set the app description");
@@ -112,6 +116,7 @@ async fn main() -> Result<()> {
         chart_slots: tokio::sync::Semaphore::new(2),
         roster_gate: Default::default(),
         index_notifications: Default::default(),
+        slash_ids: std::sync::RwLock::new(slash_ids),
     });
 
     // Empty counts as unset: docker-compose always passes the variable.

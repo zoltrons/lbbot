@@ -243,8 +243,12 @@ mod tests {
             let tz = Tz::new(Some(zone));
             let s0 = tz.start(day);
             let s1 = tz.start(day + 1);
-            proptest::prop_assert!(s1 > s0, "{zone} day {day}: {s0} -> {s1}");
-            proptest::prop_assert_eq!(tz.day(s0), day);
+            proptest::prop_assert!(s1 >= s0, "{zone} day {day}: {s0} -> {s1}");
+            // Some zones skip an entire civil day (e.g. Pacific/Apia 2011-12-30), so s0 == s1;
+            // every non-skipped day must round-trip cleanly.
+            if s1 > s0 {
+                proptest::prop_assert_eq!(tz.day(s0), day);
+            }
         }
     }
 }

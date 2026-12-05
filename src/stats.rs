@@ -456,6 +456,7 @@ pub struct DayStreakSummary {
 /// and longest silent drought between two active days.
 pub fn day_streaks(entries: &[Entry], day: impl Fn(i64) -> i64, today: i64) -> DayStreakSummary {
     let mut days: Vec<i64> = entries.iter().map(|e| day(e.ts)).collect();
+    days.sort_unstable();
     days.dedup();
     if days.is_empty() {
         return DayStreakSummary::default();
@@ -481,8 +482,18 @@ pub fn day_streaks(entries: &[Entry], day: impl Fn(i64) -> i64, today: i64) -> D
     if run_len > out.longest_len {
         (out.longest_len, out.longest_start, out.longest_end) = (run_len, run_start, last);
     }
-    if last >= today - 1 {
-        out.current_len = run_len;
+    // Current streak only counts days up to `today`, ignoring any future-dated imported listens.
+    let upto_today = days.partition_point(|&d| d <= today);
+    if upto_today > 0 && days[upto_today - 1] >= today - 1 {
+        let mut cur = 1usize;
+        for i in (1..upto_today).rev() {
+            if days[i] - days[i - 1] == 1 {
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+        out.current_len = cur;
     }
     out
 }

@@ -76,7 +76,7 @@ impl Bot {
         let kind = o.kind.unwrap_or(Kind::Artist);
         let (from, label) = since(o, Some(30), "month");
         if from == i64::MIN {
-            return Ok(embed(String::new(), "Pick a period to compare, e.g. `,comebacks month` or `,comebacks 90d`.".into()));
+            return Ok(embed(String::new(), format!("Pick a period to compare, e.g. {} with `Monthly` or `,comebacks 90d`.", self.cmd_mention("comebacks"))));
         }
         let rows = stats::comebacks(&h.entries, h.key(kind), from, now());
         let shown = &rows[..rows.len().min(15)];
@@ -154,7 +154,7 @@ impl Bot {
         let kind = o.kind.unwrap_or(Kind::Artist);
         let (from, label) = since(o, Some(30), "month");
         if from == i64::MIN {
-            return Ok(embed(String::new(), "Pick a period to compare, e.g. `,movers month` or `,movers year`.".into()));
+            return Ok(embed(String::new(), format!("Pick a period to compare, e.g. {} with `Monthly` or `,movers year`.", self.cmd_mention("movers"))));
         }
         let rows = stats::movers(&h.entries, h.key(kind), from, 50);
         let shown = &rows[..rows.len().min(15)];

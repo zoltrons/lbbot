@@ -23,8 +23,6 @@ use crate::{
 };
 
 pub(crate) const PAGE_SIZE: usize = 15;
-// shortcut: windowed server leaderboards read at most 40 active members to stay light on the 8-connection VPS Postgres pool.
-const SERVER_WINDOW_MEMBERS: i64 = 40;
 
 fn kind_code(kind: Kind) -> char {
     match kind {
@@ -134,7 +132,8 @@ impl Bot {
     pub(crate) async fn namesake_prompt(
         &self, ctx: &Ctx, kind: Kind, global: bool, base_id: i32, display: &str,
     ) -> Result<Out> {
-        let candidates = self.db().namesake_candidates(kind, base_id).await?;
+        let guild = if global { None } else { ctx.guild };
+        let candidates = self.db().namesake_candidates(kind, base_id, guild).await?;
         if candidates.is_empty() {
             return Ok(reply("That name matches multiple MusicBrainz identities. Run the command without a name while playing the one you mean.").into());
         }
@@ -184,16 +183,25 @@ impl Bot {
     ) -> Result<Out> {
         let guild = if global { None } else { ctx.guild };
         if !global && guild.is_none() {
-            return Ok(reply("Server WhoKnows only works in servers. Use `gw` for global.").into());
+            return Ok(reply(format!("Server WhoKnows only works in servers. Use {} for global.", self.cmd_mention("gwk"))).into());
         }
         let offset = (page * PAGE_SIZE) as i64;
         let counts = async {
-            tokio::try_join!(
-                self.db().who_knows_page(kind, entity_id, guild, offset, PAGE_SIZE as i64),
-                self.db().plays(kind, entity_id, user.id, global),
-            )
+            if kind == Kind::Artist && !global && page == 0 && let Some(g) = guild {
+                let ((rows, crown), own) = tokio::try_join!(
+                    self.db().who_knows_and_reconcile_crown(g, entity_id, PAGE_SIZE as i64),
+                    self.db().plays_in_scope(kind, entity_id, user.id, guild, global),
+                )?;
+                Ok::<_, anyhow::Error>((rows, own, crown))
+            } else {
+                let (rows, own) = tokio::try_join!(
+                    self.db().who_knows_page(kind, entity_id, guild, offset, PAGE_SIZE as i64),
+                    self.db().plays_in_scope(kind, entity_id, user.id, guild, global),
+                )?;
+                Ok((rows, own, None))
+            }
         };
-        let Some((rows, own)) = self.roster_read(guild, counts).await? else {
+        let Some((rows, own, crown)) = self.roster_read(guild, counts).await? else {
             return Ok(roster_pending().into());
         };
         let title = self
@@ -202,25 +210,32 @@ impl Bot {
             .await?
             .remove(&entity_id)
             .unwrap_or_else(|| "?".into());
-        let crown = if kind == Kind::Artist && !global && page == 0 && let Some(g) = guild {
-            self.db().reconcile_crown(g, entity_id, &rows).await?
-        } else {
-            None
+        let mut art = match kind {
+            Kind::Artist => self.art(Kind::Artist, &title, None, None, serde_json::Value::Null).await,
+            Kind::Album | Kind::Track => match self.db().name_parts(kind, &[entity_id]).await?.remove(&entity_id) {
+                Some((artist, name)) => {
+                    let (track, album) = if kind == Kind::Track { (Some(name.as_str()), None) } else { (None, Some(name.as_str())) };
+                    self.art(kind, &artist, track, album, serde_json::Value::Null).await
+                }
+                None => Default::default(),
+            },
         };
+        let accent = self.accent_color(&art).await;
+        let tags = art.tags.take();
         let listeners = rows.first().map_or(0, |r| r.listeners) as usize;
         let pages = listeners.div_ceil(PAGE_SIZE).max(1);
         let embed = self
             .who_knows_embed_paged(
-                user, kind, own, global, ctx, &title, &rows, None, user.indexing_note(), page, pages, crown.as_ref(),
+                user, kind, own, global, ctx, &title, &rows, tags, user.indexing_note(), page, pages, crown.as_ref(),
             )
-            .build();
+            .color(accent);
         let components = if pages > 1 {
             let prefix = format!("wkp:{}:{}:{}:{}", ctx.discord_id, kind_code(kind), i32::from(global), entity_id);
             vec![pager_row(&prefix, page, pages)]
         } else {
             Vec::new()
         };
-        Ok(Out { embed, components, files: Vec::new() })
+        Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
     }
 
     /// `,recent` / `,r` — shows the user's most recent 10 listens (plus now playing if active).
@@ -406,13 +421,35 @@ impl Bot {
             }
         };
         let Some(h) = self.load_window(user, i64::MIN, true).await? else { return Ok(account_changed().into()) };
-        let of_id = h.counts_for(kind, id);
-        let matching: Vec<_> = h.entries.iter().filter(|e| of_id(e)).copied().collect();
+        let alias_ids: Vec<i32> = if kind == Kind::Artist {
+            self.db().artist_alias_ids(id).await?
+        } else {
+            vec![id]
+        };
+        let matching: Vec<_> = if kind == Kind::Artist && alias_ids.len() > 1 {
+            h.entries.iter().filter(|e| alias_ids.iter().any(|&aid| h.counts_for(kind, aid)(e))).copied().collect()
+        } else {
+            let of_id = h.counts_for(kind, id);
+            h.entries.iter().filter(|e| of_id(e)).copied().collect()
+        };
         let total_plays = matching.len();
         let month_cut = now() - 30 * DAY;
         let month_plays = matching.iter().filter(|e| e.ts >= month_cut).count();
-        let ranked = stats::top(&h.entries, h.key(kind));
-        let rank = ranked.iter().position(|(k, _)| *k == id).map(|i| i + 1);
+        let ranked = if kind == Kind::Artist {
+            let all_keys: Vec<i32> = h.entries.iter().flat_map(h.key(kind)).collect::<foldhash::HashSet<_>>().into_iter().collect();
+            let canonical = self.db().artist_canonical_ids(&all_keys).await?;
+            let target_key = canonical.get(&id).copied().unwrap_or(id);
+            let ranked = stats::top(&h.entries, |e| {
+                let mut seen: Vec<i32> = h.key(kind)(e).map(|k| canonical.get(&k).copied().unwrap_or(k)).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                seen
+            });
+            (ranked, target_key)
+        } else {
+            (stats::top(&h.entries, h.key(kind)), id)
+        };
+        let rank = ranked.0.iter().position(|(k, _)| *k == ranked.1).map(|i| i + 1);
 
         let mut lines = Vec::new();
         let mut summary_parts = vec![bold_count(total_plays, "play")];
@@ -638,7 +675,7 @@ impl Bot {
             .map(|(i, (_, artist, plays))| format!("{}\\. **{}** · {}", start + i + 1, escape(artist), count(*plays, "play")))
             .collect();
         let desc = if lines.is_empty() {
-            "No crowns in this server yet. Run `,w` on artists you lead to claim them!".to_owned()
+            format!("No crowns in this server yet. Run {} on artists you lead to claim them!", self.cmd_mention("wk"))
         } else {
             lines.join("\n")
         };
@@ -672,7 +709,7 @@ impl Bot {
         });
         let server = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "this server".into());
         let e = embed(format!("👑 Crown leaderboard in {server}"), numbered(lines))
-            .footer(EmbedFooterBuilder::new("Crowns are claimed via ,w when leading an artist"))
+            .footer(EmbedFooterBuilder::new("Crowns are claimed via /wk when leading an artist"))
             .build();
         Ok(e.into())
     }
@@ -704,7 +741,7 @@ impl Bot {
         let Some(ticket) = self.roster_ticket(guild) else {
             return Ok(roster_pending().into());
         };
-        let members = self.db().guild_active_members(guild, from, SERVER_WINDOW_MEMBERS).await?;
+        let members = self.db().guild_active_members(guild, from).await?;
         let db = self.db().clone();
         let futs: Vec<_> = members.iter().map(|(member, _)| {
             let db = db.clone();
@@ -743,7 +780,20 @@ impl Bot {
                 let (ta, cr) = tokio::try_join!(self.db().track_artists(&tracks), self.db().track_credits(&recordings))?;
                 all_artists.extend(cr.values().flatten().map(|c| c.1));
                 let artists: Vec<i32> = all_artists.into_iter().collect();
-                let ak = self.db().history_identities(Kind::Artist, &artists).await?;
+                let mut ak = self.db().history_identities(Kind::Artist, &artists).await?;
+                let mut resolve_ids: foldhash::HashSet<i32> = ta.values().copied().collect();
+                resolve_ids.extend(ak.values().copied());
+                resolve_ids.extend(artists.iter().copied());
+                let resolve_vec: Vec<i32> = resolve_ids.into_iter().collect();
+                let canonical = self.db().artist_canonical_ids(&resolve_vec).await?;
+                for v in ak.values_mut() {
+                    if let Some(&c) = canonical.get(v) {
+                        *v = c;
+                    }
+                }
+                for (id, c) in canonical {
+                    ak.entry(id).or_insert(c);
+                }
                 (ta, cr, ak, HashMap::new())
             }
             Kind::Track => (
@@ -830,15 +880,23 @@ impl Bot {
         let Some(ticket) = self.roster_ticket(guild) else {
             return Ok(roster_pending().into());
         };
-        let members = self.db().guild_active_members(guild, from, SERVER_WINDOW_MEMBERS).await?;
-        let mut scored: Vec<(usize, String, String)> = Vec::new();
-        for (member, name) in members {
-            let Some((entries, _)) = self.db().history_since(&member, Some(guild), from).await? else { continue };
-            let plays = stats::range(&entries, from, i64::MAX).len();
-            if plays > 0 {
-                scored.push((plays, name, member.lb_name));
+        let members = self.db().guild_active_members(guild, from).await?;
+        let db = self.db().clone();
+        let futs: Vec<_> = members.into_iter().map(|(member, name)| {
+            let db = db.clone();
+            async move {
+                let Some((entries, _)) = db.history_since(&member, Some(guild), from).await? else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let plays = stats::range(&entries, from, i64::MAX).len();
+                Ok((plays > 0).then_some((plays, name, member.lb_name)))
             }
-        }
+        }).collect();
+        let mut scored: Vec<(usize, String, String)> = futures_util::stream::iter(futs)
+            .buffer_unordered(3)
+            .try_filter_map(|opt| async move { Ok(opt) })
+            .try_collect()
+            .await?;
         if self.roster_ticket(guild) != Some(ticket) {
             return Ok(roster_pending().into());
         }

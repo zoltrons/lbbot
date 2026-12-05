@@ -148,9 +148,13 @@ pub fn artist_key(credit: &str) -> String {
             .expect("valid patterns")
     });
     let credit = apostrophes(credit);
-    match ac.find_iter(credit.as_ref()).map(|m| m.start()).min() {
-        Some(0) | None => credit.trim().to_owned(),
-        Some(i) => credit[..i].trim().to_owned(),
+    let trimmed = credit.trim();
+    match ac.find_iter(trimmed).map(|m| m.start()).min() {
+        Some(0) | None => trimmed.to_owned(),
+        Some(i) => {
+            let head = trimmed[..i].trim();
+            if head.is_empty() { trimmed.to_owned() } else { head.to_owned() }
+        }
     }
 }
 
@@ -166,9 +170,9 @@ pub fn title_key(title: &str) -> String {
 
 /// Strips edition suffixes from an album title: "Album (Deluxe Edition)" → "Album".
 pub fn album_key(album: &str) -> String {
-    let mut name = strip_tags(album, &[], &["remaster", "deluxe", "edition", "expanded", "anniversary", "bonus track"]);
-    // Apple and Spotify add " - Single" / " - EP" to the title; other players send the bare one.
-    // Loop so repeated suffixes ("Foo - Single - EP") normalize idempotently.
+    const WORDS: &[&str] = &["remaster", "deluxe", "edition", "expanded", "anniversary", "bonus track"];
+    let mut name = strip_tags(album, &[], WORDS);
+    // Apple and Spotify add " - Single" / " - EP" to the title; stripping one can expose an earlier tag ("A - Deluxe - EP").
     loop {
         let suffix_len = [" - single", " - ep"].iter().find_map(|s| {
             let start = name.len().checked_sub(s.len())?;
@@ -179,7 +183,11 @@ pub fn album_key(album: &str) -> String {
         if trimmed.is_empty() {
             break;
         }
-        name.truncate(trimmed.len());
+        let next = strip_tags(trimmed, &[], WORDS);
+        if next == name {
+            break;
+        }
+        name = next;
     }
     name
 }
@@ -415,6 +423,10 @@ mod tests {
         assert_eq!(meta("Song [Explicit]", "Song").track_name, "Song");
         // A blank title from the player takes the mapping's.
         assert_eq!(meta("  ", "Real Title").track_name, "Real Title");
+        // Regression cases for idempotence and leading-whitespace credits.
+        assert_eq!(super::album_key("A - Deluxe - EP"), "A");
+        assert_eq!(super::album_key(&super::album_key("A - Deluxe - EP")), "A");
+        assert_eq!(super::artist_key(" feat. A"), "feat. A");
     }
 
     proptest::proptest! {

@@ -773,7 +773,9 @@ fn secs_until_refresh(now: u64) -> u64 {
 fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<()> {
     const MAX_EXPORT_ENTRIES: usize = 10_000;
     let mut zip = zip::ZipArchive::new(file)?;
-    anyhow::ensure!(zip.len() <= MAX_EXPORT_ENTRIES, "export archive has too many entries");
+    if zip.len() > MAX_EXPORT_ENTRIES {
+        return Err(anyhow::anyhow!("export archive has too many entries").context(InvalidExport));
+    }
     let mut batch = Vec::with_capacity(5000);
     let mut months = Vec::new();
     let mut seen_months = foldhash::HashSet::default();
@@ -784,7 +786,9 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
             .and_then(|name| name.split_once('/'))
         {
             let key = (year.parse::<u32>()?, month.parse::<u32>()?);
-            anyhow::ensure!(seen_months.insert(key), "duplicate month in export archive");
+            if !seen_months.insert(key) {
+                return Err(anyhow::anyhow!("duplicate month in export archive").context(InvalidExport));
+            }
             months.push((key, i));
         }
     }

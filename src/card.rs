@@ -51,7 +51,7 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     let footer = e.footer.as_ref().and_then(|f| {
         let joined = f.text.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("-# {}", escape(l))).collect::<Vec<_>>().join("\n");
         let mut cut: String = joined.chars().take(footer_budget).collect();
-        while cut.ends_with('\\') {
+        if cut.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
             cut.pop();
         }
         (!cut.is_empty()).then_some(cut)

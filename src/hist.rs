@@ -151,17 +151,32 @@ pub(crate) fn mention(arg: &str) -> Option<(i64, &str)> {
 }
 
 /// Pulls a `<@id>` or `<@!id>` mention from anywhere in `arg`, returning `(discord_id, remaining_arg)`.
+/// When no mention is present, `arg` is returned verbatim so trailing sentinels like `"500 "` and internal spaces stay intact.
 pub(crate) fn extract_mention(arg: &str) -> (Option<i64>, String) {
-    let mut found = None;
-    let mut rest = Vec::new();
-    for w in arg.split_whitespace() {
-        if found.is_none() && let Some((id, "")) = mention(w) {
-            found = Some(id);
-        } else {
-            rest.push(w);
+    let bytes = arg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let end = i;
+        if let Some((id, "")) = mention(&arg[start..end]) {
+            let before = arg[..start].trim_end();
+            let after = arg[end..].trim_start();
+            let rest = match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => after.to_owned(),
+                (false, true) => before.to_owned(),
+                (false, false) => format!("{before} {after}"),
+            };
+            return (Some(id), rest);
         }
     }
-    (found, rest.join(" "))
+    (None, arg.to_owned())
 }
 
 /// The overview covers this many days, `PER_PAGE` days with listens per page.
@@ -339,8 +354,8 @@ impl Bot {
         }
         let o = opts(arg);
         if cmd == Hc::Milestone {
-            let Some((total, n, entry)) = self.db().milestone(user, o.number).await? else {
-                return Ok(account_changed().into());
+            let Some((total, n, entry)) = self.db().milestone_in_guild(user, target_guild, o.number).await? else {
+                return Ok(if target_guild.is_some() { member_missing() } else { account_changed() }.into());
             };
             if total == 0 {
                 return Ok(reply("No listens yet.").into());
@@ -1002,6 +1017,11 @@ mod tests {
         assert_eq!(goal_and_name("The 1975"), (None, "The 1975"));
         assert_eq!(goal_and_name("0 50 Cent"), (Some(0), "50 Cent"), "slash: goal 0 is the default goal");
         assert_eq!(goal_and_name("500 "), (Some(500), ""), "slash: no artist is what's playing");
+        assert_eq!(extract_mention("500 "), (None, "500 ".into()), "trailing sentinel must survive extract_mention");
+        assert_eq!(extract_mention("foo  bar"), (None, "foo  bar".into()), "internal spaces stay intact without a mention");
+        assert_eq!(extract_mention("<@123> 500"), (Some(123), "500".into()));
+        assert_eq!(extract_mention("500 <@!123>"), (Some(123), "500".into()));
+        assert_eq!(extract_mention("a <@42> b"), (Some(42), "a b".into()));
     }
 
     #[test]
