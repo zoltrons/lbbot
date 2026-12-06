@@ -88,10 +88,16 @@ const LOCALE_ZONES: [(&str, &[&str]); 32] = [
     ("zh-TW", &["Asia/Taipei"]),
 ];
 
-static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+struct ZoneEntry {
+    name: String,
+    lower: String,
+    city: String,
+}
 
-/// Every IANA name of the form `Area/City`, plus UTC.
-fn names() -> &'static [String] {
+static NAMES: std::sync::OnceLock<Vec<ZoneEntry>> = std::sync::OnceLock::new();
+
+/// Every IANA name of the form `Area/City`, plus UTC, with lowercased keys precomputed for autocomplete.
+fn names() -> &'static [ZoneEntry] {
     NAMES.get_or_init(|| {
         let mut v: Vec<String> = jiff::tz::db()
             .available()
@@ -100,17 +106,19 @@ fn names() -> &'static [String] {
             .collect();
         v.push("UTC".into());
         v.sort_unstable();
-        v
+        v.into_iter()
+            .map(|name| {
+                let lower = name.to_lowercase();
+                let city = lower.rsplit('/').next().unwrap_or(&lower).to_owned();
+                ZoneEntry { name, lower, city }
+            })
+            .collect()
     })
 }
 
 /// "new york" → "new_york": IANA names use underscores.
 fn normalize(q: &str) -> String {
     q.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join("_")
-}
-
-fn city(name: &str) -> String {
-    name.rsplit('/').next().unwrap_or(name).to_lowercase()
 }
 
 /// Whether two zones keep the same clock now and over the next year (an old alias such as Asia/Istanbul).
@@ -125,17 +133,17 @@ fn same_clock(a: &str, b: &str) -> bool {
 pub fn find(query: &str) -> Option<String> {
     let q = normalize(query);
     let all = names();
-    if let Some(n) = all.iter().find(|n| n.to_lowercase() == q) {
-        return Some(n.clone());
+    if let Some(n) = all.iter().find(|n| n.lower == q) {
+        return Some(n.name.clone());
     }
-    let hits: Vec<&String> = all.iter().filter(|n| city(n) == q).collect();
+    let hits: Vec<&str> = all.iter().filter(|n| n.city == q).map(|n| n.name.as_str()).collect();
     let first = *hits.first()?;
     if !hits.iter().all(|h| same_clock(first, h)) {
         return None;
     }
     // Aliases keep the same clock; prefer the name a Discord language lists (Europe/Istanbul over Asia/Istanbul).
-    let listed = hits.iter().find(|h| LOCALE_ZONES.iter().any(|(_, zones)| zones.contains(&h.as_str())));
-    Some((*listed.unwrap_or(&first)).clone())
+    let listed = hits.iter().find(|h| LOCALE_ZONES.iter().any(|(_, zones)| zones.contains(h)));
+    Some((*listed.unwrap_or(&first)).to_owned())
 }
 
 /// Up to 25 zones (Discord's limit for autocomplete) for what the user typed: names whose city starts with it
@@ -153,9 +161,15 @@ pub fn suggest(query: &str, locales: &[&str]) -> Vec<String> {
         return out;
     }
     let all = names();
-    let mut out: Vec<String> = all.iter().filter(|n| city(n).starts_with(&q)).cloned().collect();
-    out.extend(all.iter().filter(|n| !city(n).starts_with(&q) && n.to_lowercase().contains(&q)).cloned());
-    out.truncate(25);
+    let mut out: Vec<String> = all.iter().filter(|n| n.city.starts_with(&q)).map(|n| n.name.clone()).take(25).collect();
+    if out.len() < 25 {
+        out.extend(
+            all.iter()
+                .filter(|n| !n.city.starts_with(&q) && n.lower.contains(&q))
+                .map(|n| n.name.clone())
+                .take(25 - out.len()),
+        );
+    }
     out
 }
 
@@ -219,5 +233,22 @@ mod tests {
         let ny = Tz::new(Some("America/New_York"));
         assert_eq!(ny.day(1), -1);
         assert!(ny.local(1) < 0);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_tz_day_start_roundtrip(zone_idx in 0usize..1000, day in 0i64..47_000) {
+            let all = names();
+            let zone = &all[zone_idx % all.len()].name;
+            let tz = Tz::new(Some(zone));
+            let s0 = tz.start(day);
+            let s1 = tz.start(day + 1);
+            proptest::prop_assert!(s1 >= s0, "{zone} day {day}: {s0} -> {s1}");
+            // Some zones skip an entire civil day (e.g. Pacific/Apia 2011-12-30), so s0 == s1;
+            // every non-skipped day must round-trip cleanly.
+            if s1 > s0 {
+                proptest::prop_assert_eq!(tz.day(s0), day);
+            }
+        }
     }
 }

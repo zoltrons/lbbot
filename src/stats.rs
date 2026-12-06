@@ -3,13 +3,15 @@
 
 use std::{cmp::Reverse, collections::{BTreeMap, HashMap}};
 
+use foldhash::HashMap as FastMap;
+
 use crate::history::Entry;
 
 pub const DAY: i64 = 86_400;
 
 /// Plays per key, most first (ties by key, so the output is stable).
 pub fn top<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> Vec<(i32, u32)> {
-    let mut counts: HashMap<i32, u32> = HashMap::new();
+    let mut counts: FastMap<i32, u32> = FastMap::default();
     for k in entries.iter().flat_map(&key) {
         *counts.entry(k).or_default() += 1;
     }
@@ -20,13 +22,13 @@ pub fn top<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) 
 
 /// Each key's most played (track, album) pair, ties to the lowest ids: the names a chart looks its cover up by.
 pub fn top_pairs<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> HashMap<i32, (i32, i32)> {
-    let mut counts: HashMap<(i32, i32, i32), u32> = HashMap::new();
+    let mut counts: FastMap<(i32, i32, i32), u32> = FastMap::default();
     for e in entries {
         for k in key(e) {
             *counts.entry((k, e.recording_key(), e.album)).or_default() += 1;
         }
     }
-    let mut best: HashMap<i32, (u32, i32, i32)> = HashMap::new();
+    let mut best: FastMap<i32, (u32, i32, i32)> = FastMap::default();
     for ((k, track, album), n) in counts {
         let b = best.entry(k).or_insert((n, track, album));
         if (n, std::cmp::Reverse((track, album))) > (b.0, std::cmp::Reverse((b.1, b.2))) {
@@ -56,10 +58,10 @@ pub fn streak<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entr
 
 /// The longest run of each key, at least `min` long, longest first: (key, length, start).
 pub fn streaks<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, min: usize) -> Vec<(i32, usize, i64)> {
-    let mut best: HashMap<i32, (usize, i64)> = HashMap::new();
+    let mut best: FastMap<i32, (usize, i64)> = FastMap::default();
     // The runs still going: key → (length, start).
-    let mut open: HashMap<i32, (usize, i64)> = HashMap::new();
-    let mut next: HashMap<i32, (usize, i64)> = HashMap::new();
+    let mut open: FastMap<i32, (usize, i64)> = FastMap::default();
+    let mut next: FastMap<i32, (usize, i64)> = FastMap::default();
     let mut close = |k: i32, run: (usize, i64)| {
         let b = best.entry(k).or_insert((0, 0));
         if run.0 > b.0 {
@@ -86,8 +88,8 @@ pub fn streaks<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Ent
 
 /// Each key's longest pause between two plays, longest first: (key, seconds, when they came back).
 pub fn gaps<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> Vec<(i32, i64, i64)> {
-    let mut last: HashMap<i32, i64> = HashMap::new();
-    let mut best: HashMap<i32, (i64, i64)> = HashMap::new();
+    let mut last: FastMap<i32, i64> = FastMap::default();
+    let mut best: FastMap<i32, (i64, i64)> = FastMap::default();
     for e in entries {
         for k in key(e) {
             if let Some(prev) = last.insert(k, e.ts)
@@ -182,8 +184,8 @@ pub fn overdue<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Ent
 /// Keys played in [from, to) after a break: not played in the same length of time before `from`, but played
 /// earlier. (key, plays in the period, last play before the break), most played first.
 pub fn comebacks<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, from: i64, to: i64) -> Vec<(i32, u32, i64)> {
-    let away = from - (to - from);
-    let mut last_before: HashMap<i32, i64> = HashMap::new();
+    let away = from.saturating_sub(to.saturating_sub(from));
+    let mut last_before: FastMap<i32, i64> = FastMap::default();
     for e in range(entries, i64::MIN, from) {
         for k in key(e) {
             last_before.insert(k, e.ts);
@@ -200,8 +202,8 @@ pub fn comebacks<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&E
 /// climbs from just below the old list.
 pub fn movers<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, from: i64, limit: usize) -> Vec<(i32, usize, Option<usize>, u32)> {
     let before = top(range(entries, i64::MIN, from), &key);
-    let rank_before: HashMap<i32, usize> = before.iter().enumerate().map(|(i, (k, _))| (*k, i + 1)).collect();
-    let mut since: HashMap<i32, u32> = HashMap::new();
+    let rank_before: FastMap<i32, usize> = before.iter().enumerate().map(|(i, (k, _))| (*k, i + 1)).collect();
+    let mut since: FastMap<i32, u32> = FastMap::default();
     for e in range(entries, from, i64::MAX) {
         for k in key(e) {
             *since.entry(k).or_default() += 1;
@@ -222,13 +224,13 @@ pub fn movers<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entr
 
 /// Each key's biggest day: (key, day, plays that day), biggest first. `day` turns a time into a day number.
 pub fn binges<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, day: impl Fn(i64) -> i64) -> Vec<(i32, i64, u32)> {
-    let mut per_day: HashMap<(i32, i64), u32> = HashMap::new();
+    let mut per_day: FastMap<(i32, i64), u32> = FastMap::default();
     for e in entries {
         for k in key(e) {
             *per_day.entry((k, day(e.ts))).or_default() += 1;
         }
     }
-    let mut best: HashMap<i32, (i64, u32)> = HashMap::new();
+    let mut best: FastMap<i32, (i64, u32)> = FastMap::default();
     for ((k, d), n) in per_day {
         let b = best.entry(k).or_insert((d, 0));
         if n > b.1 || (n == b.1 && d < b.0) {
@@ -245,8 +247,8 @@ pub fn binges<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entr
 pub fn one_track_artists<A: IntoIterator<Item = i32>, T: IntoIterator<Item = i32>>(
     entries: &[Entry], artist_of: impl Fn(&Entry) -> A, track_of: impl Fn(&Entry) -> T, min: u32, share: f64,
 ) -> Vec<(i32, i32, u32, u32)> {
-    let mut artists: HashMap<i32, (u32, i32, u32)> = HashMap::new();
-    let mut tracks = HashMap::<(i32, i32), u32>::new();
+    let mut artists: FastMap<i32, (u32, i32, u32)> = FastMap::default();
+    let mut tracks: FastMap<(i32, i32), u32> = FastMap::default();
     for entry in entries {
         let Some(track) = track_of(entry).into_iter().next() else { continue };
         for artist in artist_of(entry) {
@@ -303,7 +305,7 @@ pub fn underground(artists: &[(u32, i64)]) -> f64 {
 /// below = 0) plus up to 100 for the share of all ListenBrainz listens that are yours. LB's count includes yours;
 /// when it lags behind (0 or fewer than yours) you count as the only listener.
 pub fn underrated(rank: usize, yours: i64, everyone: i64) -> f64 {
-    let share = if everyone > 0 { (yours as f64 / everyone as f64).min(1.0) } else { 1.0 };
+    let share = if everyone > 0 { (yours as f64 / everyone as f64).clamp(0.0, 1.0) } else { 1.0 };
     1000usize.saturating_sub(rank) as f64 / 10.0 + share * 100.0
 }
 
@@ -316,7 +318,7 @@ pub fn average_length(entries: &[Entry], length: impl Fn(i32) -> Option<i64>) ->
 
 /// Time per key in ms, most first; `length` gives each play's length.
 pub fn time_by<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K, length: impl Fn(&Entry) -> i64) -> Vec<(i32, i64)> {
-    let mut out: HashMap<i32, i64> = HashMap::new();
+    let mut out: FastMap<i32, i64> = FastMap::default();
     for e in entries {
         for k in key(e) {
             *out.entry(k).or_default() += length(e);
@@ -329,12 +331,16 @@ pub fn time_by<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Ent
 
 /// Plays per decade of release (1990 = the 1990s) and the play-weighted mean release year. `(year, plays)` in.
 pub fn decades(rows: &[(i32, u32)]) -> (BTreeMap<i32, u32>, Option<f64>) {
-    let mut out = BTreeMap::new();
-    for &(year, plays) in rows {
-        *out.entry(year / 10 * 10).or_default() += plays;
+    let mut out: BTreeMap<i32, u32> = BTreeMap::new();
+    let mut plays = 0u64;
+    let mut weighted = 0.0f64;
+    for &(year, n) in rows {
+        let e = out.entry(year / 10 * 10).or_default();
+        *e = e.saturating_add(n);
+        plays += u64::from(n);
+        weighted += f64::from(year) * f64::from(n);
     }
-    let plays: u32 = rows.iter().map(|r| r.1).sum();
-    let mean = (plays > 0).then(|| rows.iter().map(|&(y, n)| f64::from(y) * f64::from(n)).sum::<f64>() / f64::from(plays));
+    let mean = (plays > 0).then(|| weighted / plays as f64);
     (out, mean)
 }
 
@@ -346,7 +352,7 @@ pub fn next_goal(n: i64, small: bool) -> i64 {
         (_, n) if n < 10_000 => 1000,
         _ => 10_000,
     };
-    (n / step + 1) * step
+    (n / step).saturating_add(1).saturating_mul(step)
 }
 
 /// The largest round milestone reached: 1, 10, 100, 1000…, then every 10,000.
@@ -373,6 +379,174 @@ pub fn affinity(a: &HashMap<i32, i64>, a_total: i64, b: &HashMap<i32, i64>, b_to
     a.iter()
         .filter_map(|(k, pa)| b.get(k).map(|pb| (*pa as f64 / a_total as f64).min(*pb as f64 / b_total as f64)))
         .sum()
+}
+
+/// A contiguous listening session where consecutive listens are at most `max_gap` seconds apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub plays: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionSummary {
+    pub count: usize,
+    pub avg_plays: f64,
+    pub longest_by_plays: Option<Session>,
+    pub longest_by_span: Option<Session>,
+}
+
+/// Groups listens into sessions (a gap larger than `max_gap` seconds starts a new session).
+pub fn sessions(entries: &[Entry], max_gap: i64) -> SessionSummary {
+    if entries.is_empty() {
+        return SessionSummary { count: 0, avg_plays: 0.0, longest_by_plays: None, longest_by_span: None };
+    }
+    let mut count = 0usize;
+    let mut best_plays: Option<Session> = None;
+    let mut best_span: Option<Session> = None;
+    let mut start = 0usize;
+    let mut flush = |start_idx: usize, end_idx: usize| {
+        let s = Session {
+            start_idx,
+            end_idx,
+            start_ts: entries[start_idx].ts,
+            end_ts: entries[end_idx].ts,
+            plays: end_idx - start_idx + 1,
+        };
+        count += 1;
+        if best_plays.is_none_or(|b| s.plays > b.plays) {
+            best_plays = Some(s);
+        }
+        if best_span.is_none_or(|b| s.end_ts.saturating_sub(s.start_ts) > b.end_ts.saturating_sub(b.start_ts)) {
+            best_span = Some(s);
+        }
+    };
+    for i in 1..entries.len() {
+        if entries[i].ts.saturating_sub(entries[i - 1].ts) > max_gap {
+            flush(start, i - 1);
+            start = i;
+        }
+    }
+    flush(start, entries.len() - 1);
+    SessionSummary {
+        count,
+        avg_plays: entries.len() as f64 / count as f64,
+        longest_by_plays: best_plays,
+        longest_by_span: best_span,
+    }
+}
+
+/// Calendar-day streak and drought stats in the user's local timezone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DayStreakSummary {
+    pub active_days: usize,
+    pub longest_len: usize,
+    pub longest_start: i64,
+    pub longest_end: i64,
+    pub current_len: usize,
+    pub longest_drought: usize,
+    pub drought_start: i64,
+    pub drought_end: i64,
+}
+
+/// Computes longest consecutive active-day streak, current streak (counting up to `today` or `today - 1`),
+/// and longest silent drought between two active days.
+pub fn day_streaks(entries: &[Entry], day: impl Fn(i64) -> i64, today: i64) -> DayStreakSummary {
+    let mut days: Vec<i64> = entries.iter().map(|e| day(e.ts)).collect();
+    days.sort_unstable();
+    days.dedup();
+    if days.is_empty() {
+        return DayStreakSummary::default();
+    }
+    let mut out = DayStreakSummary { active_days: days.len(), ..Default::default() };
+    let (mut run_start, mut run_len) = (days[0], 1usize);
+    for w in days.windows(2) {
+        let gap = w[1] - w[0];
+        if gap == 1 {
+            run_len += 1;
+        } else {
+            if run_len > out.longest_len {
+                (out.longest_len, out.longest_start, out.longest_end) = (run_len, run_start, w[0]);
+            }
+            let silent = (gap - 1).max(0) as usize;
+            if silent > out.longest_drought {
+                (out.longest_drought, out.drought_start, out.drought_end) = (silent, w[0] + 1, w[1] - 1);
+            }
+            (run_start, run_len) = (w[1], 1);
+        }
+    }
+    let last = *days.last().unwrap();
+    if run_len > out.longest_len {
+        (out.longest_len, out.longest_start, out.longest_end) = (run_len, run_start, last);
+    }
+    // Current streak only counts days up to `today`, ignoring any future-dated imported listens.
+    let upto_today = days.partition_point(|&d| d <= today);
+    if upto_today > 0 && days[upto_today - 1] >= today - 1 {
+        let mut cur = 1usize;
+        for i in (1..upto_today).rev() {
+            if days[i] - days[i - 1] == 1 {
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+        out.current_len = cur;
+    }
+    out
+}
+
+/// Most loyal keys: played at least `min_plays` times, ranked by distinct years listened, then lifespan, then plays.
+/// Returns `(key, plays, span_secs, distinct_years, first_ts, last_ts)`.
+pub fn loyalty<K: IntoIterator<Item = i32>>(
+    entries: &[Entry], key: impl Fn(&Entry) -> K, year: impl Fn(i64) -> i64, min_plays: u32,
+) -> Vec<(i32, u32, i64, usize, i64, i64)> {
+    // Entries are oldest-first, so `year(e.ts)` is monotonic; tracking `(last_year, distinct_years)` avoids
+    // allocating a HashSet per artist.
+    let mut seen: FastMap<i32, (u32, i64, i64, i64, usize)> = FastMap::default();
+    for e in entries {
+        let y = year(e.ts);
+        for k in key(e) {
+            let s = seen.entry(k).or_insert((0, e.ts, e.ts, y, 1));
+            s.0 += 1;
+            s.2 = e.ts;
+            if y != s.3 {
+                s.3 = y;
+                s.4 += 1;
+            }
+        }
+    }
+    let mut v: Vec<_> = seen
+        .into_iter()
+        .filter(|(_, (plays, ..))| *plays >= min_plays)
+        .map(|(k, (plays, first, last, _, years))| (k, plays, last.saturating_sub(first), years, first, last))
+        .collect();
+    v.sort_unstable_by_key(|&(k, plays, span, years, ..)| (Reverse(years), Reverse(span), Reverse(plays), k));
+    v
+}
+
+/// Keys you used to play at least `min_plays` times but haven't played in `silent_secs`: `(key, plays, last_ts)`.
+pub fn ghosted<K: IntoIterator<Item = i32>>(
+    entries: &[Entry], key: impl Fn(&Entry) -> K, now: i64, min_plays: u32, silent_secs: i64,
+) -> Vec<(i32, u32, i64)> {
+    let cutoff = now.saturating_sub(silent_secs);
+    let mut seen: FastMap<i32, (u32, i64)> = FastMap::default();
+    for e in entries {
+        for k in key(e) {
+            let s = seen.entry(k).or_insert((0, e.ts));
+            s.0 += 1;
+            s.1 = e.ts;
+        }
+    }
+    let mut v: Vec<_> = seen
+        .into_iter()
+        .filter(|(_, (plays, last))| *plays >= min_plays && *last < cutoff)
+        .map(|(k, (plays, last))| (k, plays, last))
+        .collect();
+    v.sort_unstable_by_key(|&(k, plays, last)| (Reverse(plays), last, k));
+    v
 }
 
 #[cfg(test)]
@@ -536,5 +710,97 @@ mod tests {
         // Pre-1970 negative local time: UTC 1970-01-01 00:00 (Thu) shifted -5h is Wed (day index 2) 19:00.
         let grid = clock(&[e(0, 1)], |t| t - 5 * 3600);
         assert_eq!(grid[2][19], 1);
+    }
+
+    #[test]
+    fn sessions_day_streaks_loyalty_and_ghosted() {
+        // Two sessions: 3 listens 10m apart, then a 2h gap, then 2 listens 5m apart.
+        let h = [e(0, 1), e(600, 1), e(1200, 2), e(8400, 1), e(8700, 2)];
+        let s = sessions(&h, 1800);
+        assert_eq!(s.count, 2);
+        assert_eq!(s.longest_by_plays.unwrap().plays, 3);
+        assert_eq!(s.longest_by_span.unwrap().end_ts - s.longest_by_span.unwrap().start_ts, 1200);
+
+        // Active days: 1, 2, 3 (streak 3), silent 4..=8 (drought 5), active 9, 10 (current streak 2 on day 10).
+        let h = [e(DAY, 1), e(2 * DAY, 1), e(3 * DAY, 1), e(9 * DAY, 1), e(10 * DAY, 1)];
+        let ds = day_streaks(&h, |t| t.div_euclid(DAY), 10);
+        assert_eq!((ds.active_days, ds.longest_len, ds.current_len, ds.longest_drought), (5, 3, 2, 5));
+
+        // Loyalty & ghosted.
+        let h = [e(0, 1), e(400 * DAY, 1), e(800 * DAY, 1), e(10, 2), e(20, 2), e(30, 2)];
+        let l = loyalty(&h, |x| Some(x.track), |t| civil(t.div_euclid(DAY)).0, 3);
+        assert_eq!(l[0].0, 1);
+        assert_eq!(l[0].3, 3);
+        let g = ghosted(&h, |x| Some(x.track), 800 * DAY, 3, 180 * DAY);
+        assert_eq!(g, [(2, 3, 30)]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_stats_invariants(
+            rows in proptest::collection::vec((0i64..2_000_000_000, 1i32..30), 0..120),
+            split in 0i64..2_000_000_000,
+            max_gap in 1i64..10_000,
+        ) {
+            let mut entries: Vec<Entry> = rows.into_iter().map(|(ts, track)| e(ts, track)).collect();
+            entries.sort_by_key(|x| x.ts);
+            let key = |x: &Entry| Some(x.track);
+
+            // gaps: strictly positive durations
+            for &(_, gap, _) in &gaps(&entries, key) {
+                proptest::prop_assert!(gap > 0);
+            }
+
+            // movers: every item strictly climbed
+            for &(_, now_rank, old_rank, _) in &movers(&entries, key, split, 20) {
+                proptest::prop_assert!(old_rank.is_none_or(|o| o > now_rank));
+            }
+
+            // clock: total equals entries.len() even with negative offsets
+            let grid = clock(&entries, |t| t - 10 * 3600);
+            let total: u32 = grid.iter().flat_map(|row| row.iter()).sum();
+            proptest::prop_assert_eq!(total as usize, entries.len());
+
+            // sessions invariants
+            let s = sessions(&entries, max_gap);
+            if entries.is_empty() {
+                proptest::prop_assert_eq!(s.count, 0);
+            } else {
+                proptest::prop_assert!(s.count >= 1);
+                proptest::prop_assert!(s.avg_plays >= 1.0);
+                proptest::prop_assert!(s.longest_by_plays.unwrap().plays <= entries.len());
+            }
+
+            // loyalty fast path matches HashSet reference on chronological input
+            let fast = loyalty(&entries, key, |t| civil(t.div_euclid(DAY)).0, 1);
+            let mut ref_years: HashMap<i32, std::collections::HashSet<i64>> = HashMap::new();
+            for x in &entries {
+                ref_years.entry(x.track).or_default().insert(civil(x.ts.div_euclid(DAY)).0);
+            }
+            for (k, _, _, years, _, _) in fast {
+                proptest::prop_assert_eq!(years, ref_years[&k].len());
+            }
+        }
+
+        #[test]
+        fn prop_extreme_numeric_invariants(
+            n in proptest::prelude::any::<i64>(),
+            small in proptest::prelude::any::<bool>(),
+            rank in 0usize..2000,
+            yours in proptest::prelude::any::<i64>(),
+            everyone in proptest::prelude::any::<i64>(),
+            from in proptest::prelude::any::<i64>(),
+            to in proptest::prelude::any::<i64>(),
+        ) {
+            let g = next_goal(n, small);
+            if (0..i64::MAX - 20_000).contains(&n) {
+                proptest::prop_assert!(g > n);
+            }
+            let u = underrated(rank, yours, everyone);
+            proptest::prop_assert!((0.0..=200.0).contains(&u), "underrated out of bounds: {u}");
+            let _ = comebacks(&[], |x: &Entry| Some(x.track), from, to);
+            let (_, mean) = decades(&[(2000, u32::MAX), (2010, u32::MAX)]);
+            proptest::prop_assert!(mean.is_some());
+        }
     }
 }

@@ -45,12 +45,18 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     if let Some(t) = &e.title {
         header.push(header_line("**", "**", t, e.url.as_ref()));
     }
-    // Embed footers show no Markdown, so their text is escaped; every line is small.
-    let footer = e.footer.as_ref().map(|f| {
-        f.text.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("-# {}", escape(l))).collect::<Vec<_>>().join("\n")
+    // Embed footers show no Markdown, so their text is escaped; keep footer within both per-display and total budgets.
+    let header_used: usize = header.iter().map(|h| h.chars().count() + 1).sum();
+    let footer_budget = MESSAGE_TEXT.saturating_sub(header_used).min(TEXT);
+    let footer = e.footer.as_ref().and_then(|f| {
+        let joined = f.text.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("-# {}", escape(l))).collect::<Vec<_>>().join("\n");
+        let mut cut: String = joined.chars().take(footer_budget).collect();
+        if cut.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+            cut.pop();
+        }
+        (!cut.is_empty()).then_some(cut)
     });
-    let footer = footer.filter(|f| !f.is_empty());
-    let used = header.iter().map(|h| h.chars().count() + 1).sum::<usize>() + footer.as_ref().map_or(0, |f| f.chars().count());
+    let used = header_used + footer.as_ref().map_or(0, |f| f.chars().count());
     let titled = e.title.is_some();
     let header_text = header.join("\n");
     let first_limit = if !titled && !header.is_empty() {
@@ -289,7 +295,7 @@ pub(crate) mod tests {
             .description(days)
             .footer(EmbedFooterBuilder::new("Page 1/3 · 28 days\nDays are counted in Europe/Istanbul"))
             .build();
-        let pages = crate::hist::page_buttons(1, 0, 0, 3);
+        let pages = crate::hist::page_buttons(1, 0, 0, 3, None);
         let chart = base()
             .title("3x3 weekly album chart for zoltrons")
             .url("https://listenbrainz.org/user/zoltrons/")
@@ -437,6 +443,44 @@ pub(crate) mod tests {
             let c = card(&e, &[]);
             twilight_validate::message::components(&c, true).unwrap_or_else(|err| panic!("{name}: {err}"));
             assert!(all_text(&c[0]) <= MESSAGE_TEXT, "{name}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+        #[test]
+        fn prop_card_always_valid_and_within_limits(
+            author in proptest::option::of(".{0,2200}"),
+            title in proptest::option::of(".{0,2200}"),
+            desc in proptest::option::of(".{0,4500}"),
+            footer in proptest::option::of(".{0,2200}"),
+        ) {
+            let mut b = EmbedBuilder::new();
+            if let Some(a) = author.filter(|s| !s.is_empty()) {
+                b = b.author(EmbedAuthorBuilder::new(a));
+            }
+            if let Some(t) = title.filter(|s| !s.is_empty()) {
+                b = b.title(t);
+            }
+            if let Some(d) = desc.filter(|s| !s.is_empty()) {
+                b = b.description(d);
+            }
+            if let Some(f) = footer.filter(|s| !s.is_empty()) {
+                b = b.footer(twilight_util::builder::embed::EmbedFooterBuilder::new(f));
+            }
+            let e = b.build();
+            let c = card(&e, &[]);
+            proptest::prop_assert!(all_text(&c[0]) <= MESSAGE_TEXT);
+            if let Component::Container(ref container) = c[0] {
+                for comp in &container.components {
+                    if let Component::TextDisplay(td) = comp {
+                        proptest::prop_assert!(td.content.chars().count() <= TEXT);
+                    }
+                }
+                if !container.components.is_empty() {
+                    proptest::prop_assert!(twilight_validate::message::components(&c, true).is_ok());
+                }
+            }
         }
     }
 }

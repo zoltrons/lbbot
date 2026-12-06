@@ -8,24 +8,25 @@ use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
     aead::{Aead, Generate, KeyInit, Payload},
 };
+use zeroize::Zeroizing;
 
 /// First byte of a stored token in the current format: version || 24-byte nonce || ciphertext + tag.
 const TOKEN_V2: u8 = 2;
 
 pub struct Crypto {
     tokens: XChaCha20Poly1305,
-    ids: [u8; 32],
+    ids: Zeroizing<[u8; 32]>,
 }
 
 impl Crypto {
     /// `TOKEN_KEY`: 32 bytes, base64 encoded (`openssl rand -base64 32`).
     pub fn from_base64(key: &str) -> Result<Self> {
-        let bytes = STANDARD.decode(key.trim()).context("TOKEN_KEY is not base64")?;
-        let raw = Key::try_from(bytes.as_slice()).context("TOKEN_KEY must be 32 bytes")?;
-        let tokens = blake3::derive_key("lbbot 2026 listenbrainz token encryption", &raw);
+        let bytes = Zeroizing::new(STANDARD.decode(key.trim()).context("TOKEN_KEY is not base64")?);
+        let raw = Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).ok().context("TOKEN_KEY must be 32 bytes")?);
+        let tokens = Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token encryption", raw.as_slice()));
         Ok(Self {
-            tokens: XChaCha20Poly1305::new(&Key::from(tokens)),
-            ids: blake3::derive_key("lbbot 2026 discord id hash", &raw),
+            tokens: XChaCha20Poly1305::new(&Key::from(*tokens)),
+            ids: Zeroizing::new(blake3::derive_key("lbbot 2026 discord id hash", raw.as_slice())),
         })
     }
 
@@ -113,5 +114,26 @@ mod tests {
         assert_ne!(c.id(id), id);
         assert_ne!(c.id(id), c.id(id + 1));
         assert_ne!(c.id(id), other.id(id), "the hash depends on TOKEN_KEY");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_encrypt_decrypt_owner_bound_and_tamper_evident(
+            plain in ".*",
+            owner1 in proptest::prelude::any::<i64>(),
+            owner2 in proptest::prelude::any::<i64>(),
+            bit in 0usize..512,
+        ) {
+            let c = super::test_crypto();
+            let enc = c.encrypt(&plain, owner1);
+            proptest::prop_assert_eq!(c.decrypt(&enc, owner1).unwrap(), plain);
+            if owner1 != owner2 {
+                proptest::prop_assert!(c.decrypt(&enc, owner2).is_err());
+            }
+            let mut flipped = enc.clone();
+            let idx = (bit / 8) % flipped.len();
+            flipped[idx] ^= 1 << (bit % 8);
+            proptest::prop_assert!(c.decrypt(&flipped, owner1).is_err());
+        }
     }
 }

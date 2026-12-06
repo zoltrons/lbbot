@@ -3,7 +3,7 @@
 //! and artist IDs and a source fingerprint; format 2 adds whether the listen counts (see `Uncounted`).
 //! All formats compress the records using zstd.
 
-use std::{collections::HashMap, io::Read};
+use std::cell::RefCell;
 
 use anyhow::{Context, Result, bail};
 
@@ -72,10 +72,15 @@ impl Entry {
 /// A track is the stored name, or what the player sent when the mapping named the copies differently. Rows of two
 /// known, different artists are namesakes, not one play. Different recordings of one artist's title are not: LB
 /// maps two scrobblers' copies of one play to different recordings of the song.
+#[cfg(test)]
 pub fn mark_repeats(stored: &[Entry], new: &mut [Entry]) {
+    mark_repeats_against(&[stored], new);
+}
+
+pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
     const MIN_WINDOW: i64 = 30;
     // The latest play of each artist with that track or fingerprint: (start, window, artist).
-    type Plays = HashMap<u32, Vec<(i64, i64, i32)>>;
+    type Plays = foldhash::HashMap<u32, Vec<(i64, i64, i32)>>;
     fn remember(plays: &mut Plays, key: u32, play: (i64, i64, i32)) {
         let known = plays.entry(key).or_default();
         known.retain(|p| p.2 != play.2);
@@ -86,10 +91,12 @@ pub fn mark_repeats(stored: &[Entry], new: &mut [Entry]) {
             (start - s).abs() < window.max(w) && (a == artist || a == 0 || artist == 0)
         }))
     };
-    let (mut by_track, mut by_heard) = (Plays::new(), Plays::new());
+    let (mut by_track, mut by_heard) = (Plays::default(), Plays::default());
     let since = new.first().map_or(i64::MAX, |e| e.ts).saturating_sub(3600);
-    for e in stored.iter().filter(|e| e.counted() && e.ts >= since) {
-        remember(&mut by_track, e.track as u32, (e.start(), MIN_WINDOW, e.artist));
+    for slice in stored {
+        for e in slice.iter().filter(|e| e.counted() && e.ts >= since) {
+            remember(&mut by_track, e.track as u32, (e.start(), MIN_WINDOW, e.artist));
+        }
     }
     for e in new.iter_mut().filter(|e| e.counted()) {
         let play = (e.start(), i64::from(e.half_length).max(MIN_WINDOW), e.artist);
@@ -107,32 +114,43 @@ pub fn mark_repeats(stored: &[Entry], new: &mut [Entry]) {
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
     let flagged = entries.iter().any(|e| !e.counted());
     let extended = flagged || entries.iter().any(|e| e.recording != 0 || e.artist != 0 || e.source != 0);
-    let mut raw = Vec::with_capacity(entries.len() * if extended { 19 } else { 6 });
-    let mut prev = 0i64;
-    for e in entries {
-        put(&mut raw, (e.ts - prev) as u64);
-        put(&mut raw, e.track as u64);
-        put(&mut raw, e.album as u64);
+    // Reuse a thread-local zstd CCtx (~1 MB) and varint scratch buffer across chunk writes.
+    thread_local! {
+        static SCRATCH: RefCell<(zstd::bulk::Compressor<'static>, Vec<u8>)> = RefCell::new((
+            zstd::bulk::Compressor::new(3).expect("zstd compressor"),
+            Vec::with_capacity(CHUNK * 19),
+        ));
+    }
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let (ref mut compressor, ref mut raw) = *scratch;
+        raw.clear();
+        let mut prev = 0i64;
+        for e in entries {
+            put(raw, e.ts.wrapping_sub(prev) as u64);
+            put(raw, e.track as u64);
+            put(raw, e.album as u64);
+            if extended {
+                put(raw, e.recording as u64);
+                put(raw, e.artist as u64);
+                put(raw, e.source);
+            }
+            if flagged {
+                put(raw, e.uncounted.map_or(0, |u| u as u64));
+            }
+            prev = e.ts;
+        }
+        let compressed = compressor.compress(raw).expect("zstd compress into Vec cannot fail");
         if extended {
-            put(&mut raw, e.recording as u64);
-            put(&mut raw, e.artist as u64);
-            put(&mut raw, e.source);
+            let mut versioned = Vec::with_capacity(compressed.len() + 1);
+            // Legacy chunks start with zstd's frame magic, not this format byte.
+            versioned.push(if flagged { 2 } else { 1 });
+            versioned.extend(compressed);
+            versioned
+        } else {
+            compressed
         }
-        if flagged {
-            put(&mut raw, e.uncounted.map_or(0, |u| u as u64));
-        }
-        prev = e.ts;
-    }
-    let compressed = zstd::bulk::compress(&raw, 3).expect("zstd compress into Vec cannot fail");
-    if extended {
-        let mut versioned = Vec::with_capacity(compressed.len() + 1);
-        // Legacy chunks start with zstd's frame magic, not this format byte.
-        versioned.push(if flagged { 2 } else { 1 });
-        versioned.extend(compressed);
-        versioned
-    } else {
-        compressed
-    }
+    })
 }
 
 pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
@@ -143,33 +161,44 @@ pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
     let extended = format != 0;
     let payload = &data[usize::from(extended)..];
     anyhow::ensure!(!payload.is_empty(), "empty history chunk");
-    let mut decoder = zstd::stream::Decoder::new(payload).context("history chunk is not valid zstd")?.take(MAX_RAW as u64 + 1);
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw).context("history chunk is not valid zstd")?;
-    anyhow::ensure!(raw.len() <= MAX_RAW, "history chunk exceeds size limit");
-    let mut out = Vec::with_capacity(raw.len() / 6);
-    let (mut pos, mut prev) = (0usize, 0i64);
-    while pos < raw.len() {
-        prev += get(&raw, &mut pos)? as i64;
-        let track = get(&raw, &mut pos)? as i32;
-        let album = get(&raw, &mut pos)? as i32;
-        let mut entry = Entry { ts: prev, track, album, ..Entry::default() };
-        if extended {
-            entry.recording = get(&raw, &mut pos)? as i32;
-            entry.artist = get(&raw, &mut pos)? as i32;
-            entry.source = get(&raw, &mut pos)?;
-        }
-        if format == 2 {
-            entry.uncounted = match get(&raw, &mut pos)? {
-                0 => None,
-                1 => Some(Uncounted::Skip),
-                2 => Some(Uncounted::Duplicate),
-                other => bail!("unknown listen flag {other}"),
-            };
-        }
-        out.push(entry);
+    // Reuse a thread-local zstd DCtx and scratch buffer so decoding 100+ chunks doesn't allocate/free ~128 KB per chunk.
+    thread_local! {
+        static SCRATCH: RefCell<(zstd::bulk::Decompressor<'static>, Vec<u8>)> = RefCell::new((
+            zstd::bulk::Decompressor::new().expect("zstd decompressor"),
+            vec![0u8; MAX_RAW],
+        ));
     }
-    Ok(out)
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let (ref mut decompressor, ref mut buf) = *scratch;
+        let len = decompressor
+            .decompress_to_buffer(payload, buf)
+            .context("history chunk is not valid zstd or exceeds size limit")?;
+        let raw = &buf[..len];
+        let mut out = Vec::with_capacity(raw.len() / 6);
+        let (mut pos, mut prev) = (0usize, 0i64);
+        while pos < raw.len() {
+            prev = prev.wrapping_add(get(raw, &mut pos)? as i64);
+            let track = get(raw, &mut pos)? as i32;
+            let album = get(raw, &mut pos)? as i32;
+            let mut entry = Entry { ts: prev, track, album, ..Entry::default() };
+            if extended {
+                entry.recording = get(raw, &mut pos)? as i32;
+                entry.artist = get(raw, &mut pos)? as i32;
+                entry.source = get(raw, &mut pos)?;
+            }
+            if format == 2 {
+                entry.uncounted = match get(raw, &mut pos)? {
+                    0 => None,
+                    1 => Some(Uncounted::Skip),
+                    2 => Some(Uncounted::Duplicate),
+                    other => bail!("unknown listen flag {other}"),
+                };
+            }
+            out.push(entry);
+        }
+        Ok(out)
+    })
 }
 
 fn put(buf: &mut Vec<u8>, mut v: u64) {
@@ -296,5 +325,50 @@ mod tests {
         let mut namesakes = vec![row(10, 4, 1, 0), row(15, 4, 2, 0), row(20, 4, 1, 0)];
         mark_repeats(&[], &mut namesakes);
         assert_eq!(namesakes.iter().map(|e| e.uncounted).collect::<Vec<_>>(), [None, None, Some(Uncounted::Duplicate)]);
+    }
+}
+
+/// Properties over random histories; each guards a format bug class (lost fields, corrupt chunks panicking).
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn entries() -> impl Strategy<Value = Vec<Entry>> {
+        let uncounted = prop_oneof![Just(None), Just(Some(Uncounted::Skip)), Just(Some(Uncounted::Duplicate))];
+        prop::collection::vec((0i64..1 << 40, any::<i32>(), any::<i32>(), any::<i32>(), any::<i32>(), any::<u64>(), uncounted), 0..200)
+            .prop_map(|rows| {
+                let mut v: Vec<Entry> = rows.into_iter()
+                    .map(|(ts, track, album, recording, artist, source, uncounted)| Entry { ts, track, album, recording, artist, source, uncounted, ..Entry::default() })
+                    .collect();
+                v.sort_by_key(|e| e.ts);
+                v
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn every_stored_field_survives_a_round_trip(v in entries()) {
+            prop_assert_eq!(decode(&encode(&v)).unwrap(), v);
+        }
+
+        #[test]
+        fn varints_round_trip(x in any::<u64>()) {
+            let mut buf = Vec::new();
+            put(&mut buf, x);
+            let mut pos = 0;
+            prop_assert_eq!(get(&buf, &mut pos).unwrap(), x);
+            prop_assert_eq!(pos, buf.len());
+        }
+
+        /// A corrupt chunk in the database is an error, never a panic that takes the command down.
+        #[test]
+        fn any_payload_decodes_or_errors(format in 0u8..4, raw in prop::collection::vec(any::<u8>(), 0..300)) {
+            let mut data = if format == 0 { Vec::new() } else { vec![format] };
+            data.extend(zstd::bulk::compress(&raw, 1).unwrap());
+            let _ = decode(&data);
+            let _ = decode(&raw);
+        }
     }
 }

@@ -1,5 +1,8 @@
 //! Name and identity normalization: one canonical key per artist, track and album, whichever client sent the listen.
 
+use std::{borrow::Cow, sync::OnceLock};
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -136,18 +139,28 @@ pub fn uuid(v: &Value) -> Option<String> {
 
 /// "A feat. B" → "A". `&` and `,` are not split: "Simon & Garfunkel", "Tyler, The Creator".
 pub fn artist_key(credit: &str) -> String {
-    const FEAT: [&str; 6] = [" feat. ", " feat ", " ft. ", " featuring ", " (feat", " (ft."];
+    static FEAT: OnceLock<AhoCorasick> = OnceLock::new();
+    let ac = FEAT.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build([" feat. ", " feat ", " ft. ", " featuring ", " (feat", " (ft."])
+            .expect("valid patterns")
+    });
     let credit = apostrophes(credit);
-    let lower = credit.to_ascii_lowercase();
-    match FEAT.iter().filter_map(|s| lower.find(s)).min() {
-        Some(0) | None => credit.trim().to_owned(),
-        Some(i) => credit[..i].trim().to_owned(),
+    let trimmed = credit.trim();
+    match ac.find_iter(trimmed).map(|m| m.start()).min() {
+        Some(0) | None => trimmed.to_owned(),
+        Some(i) => {
+            let head = trimmed[..i].trim();
+            if head.is_empty() { trimmed.to_owned() } else { head.to_owned() }
+        }
     }
 }
 
 /// MusicBrainz writes typographic apostrophes ("Don’t"); clients and users type a straight '.
-fn apostrophes(s: &str) -> String {
-    s.replace(['’', '‘'], "'")
+fn apostrophes(s: &str) -> Cow<'_, str> {
+    if s.contains(['’', '‘']) { Cow::Owned(s.replace(['’', '‘'], "'")) } else { Cow::Borrowed(s) }
 }
 
 /// Strips feat. and remaster suffixes from a track title: "Song (feat. X) - 2011 Remaster" → "Song". Live/remix stay.
@@ -157,13 +170,26 @@ pub fn title_key(title: &str) -> String {
 
 /// Strips edition suffixes from an album title: "Album (Deluxe Edition)" → "Album".
 pub fn album_key(album: &str) -> String {
-    let name = strip_tags(album, &[], &["remaster", "deluxe", "edition", "expanded", "anniversary", "bonus track"]);
-    // Apple and Spotify add " - Single" / " - EP" to the title; other players send the bare one.
-    let lower = name.to_ascii_lowercase();
-    match [" - single", " - ep"].iter().find(|s| lower.ends_with(*s)) {
-        Some(s) if name.len() > s.len() => name[..name.len() - s.len()].trim_end().to_owned(),
-        _ => name,
+    const WORDS: &[&str] = &["remaster", "deluxe", "edition", "expanded", "anniversary", "bonus track"];
+    let mut name = strip_tags(album, &[], WORDS);
+    // Apple and Spotify add " - Single" / " - EP" to the title; stripping one can expose an earlier tag ("A - Deluxe - EP").
+    loop {
+        let suffix_len = [" - single", " - ep"].iter().find_map(|s| {
+            let start = name.len().checked_sub(s.len())?;
+            (name.is_char_boundary(start) && name[start..].eq_ignore_ascii_case(s)).then_some(s.len())
+        });
+        let Some(len) = suffix_len else { break };
+        let trimmed = name[..name.len() - len].trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        let next = strip_tags(trimmed, &[], WORDS);
+        if next == name {
+            break;
+        }
+        name = next;
     }
+    name
 }
 
 /// Removes `(...)`/`[...]` groups and a trailing ` - ...` suffix when the inside starts with `prefixes` or contains `words`.
@@ -175,9 +201,9 @@ fn strip_tags(name: &str, prefixes: &[&str], words: &[&str]) -> String {
         // A feat. group only names artists, so the guard applies to `words` alone ("feat. Clive" holds "live").
         prefixes.iter().any(|p| l.starts_with(p)) || (!KEEP.iter().any(|k| l.contains(k)) && words.iter().any(|w| l.contains(w)))
     };
-    let name = &apostrophes(name);
+    let name = apostrophes(name);
     let mut out = String::with_capacity(name.len());
-    let mut rest = name.as_str();
+    let mut rest = name.as_ref();
     while let Some(i) = rest.find(['(', '[']) {
         let (open, close) = if rest.as_bytes()[i] == b'(' { (b'(', b')') } else { (b'[', b']') };
         // Match the closing bracket at the same depth: "Song (feat. A (B))".
@@ -234,9 +260,15 @@ pub(crate) fn lookup_artist_matches(artist: &str, r: &Value) -> bool {
 
 /// Main (first) artist of a multi-artist credit: "A feat. B", "A & B", "A, B", "A x B" → "A". Unchanged without a separator.
 pub fn main_artist(credit: &str) -> &str {
-    // ASCII lowercasing keeps byte positions, so the cut point is valid in the original too.
-    let lower = credit.to_ascii_lowercase();
-    match SEPARATORS.iter().filter_map(|s| lower.find(s)).min() {
+    static SEP: OnceLock<AhoCorasick> = OnceLock::new();
+    let ac = SEP.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build(SEPARATORS)
+            .expect("valid patterns")
+    });
+    match ac.find_iter(credit).map(|m| m.start()).min() {
         Some(0) | None => credit,
         Some(i) => credit[..i].trim(),
     }
@@ -391,5 +423,37 @@ mod tests {
         assert_eq!(meta("Song [Explicit]", "Song").track_name, "Song");
         // A blank title from the player takes the mapping's.
         assert_eq!(meta("  ", "Real Title").track_name, "Real Title");
+        // Regression cases for idempotence and leading-whitespace credits.
+        assert_eq!(super::album_key("A - Deluxe - EP"), "A");
+        assert_eq!(super::album_key(&super::album_key("A - Deluxe - EP")), "A");
+        assert_eq!(super::artist_key(" feat. A"), "feat. A");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_keys_are_idempotent_and_non_empty(s in ".{0,120}") {
+            let ak = super::artist_key(&s);
+            let tk = super::title_key(&s);
+            let al = super::album_key(&s);
+            proptest::prop_assert_eq!(super::album_key(&al), al.clone(), "album_key must be idempotent for {:?}", s);
+            if !s.trim().is_empty() {
+                proptest::prop_assert!(!ak.is_empty());
+                proptest::prop_assert!(!tk.is_empty());
+                proptest::prop_assert!(!al.is_empty());
+            }
+        }
+
+        #[test]
+        fn prop_lookup_artist_never_matches_prefix_extension(
+            base in "[A-Za-z]{2,15}",
+            ext in "[a-z]{1,8}",
+        ) {
+            let extended = format!("{base}{ext}");
+            let r = serde_json::json!({
+                "artist_credit_name": extended,
+                "artist_mbids": ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"],
+            });
+            proptest::prop_assert!(!super::lookup_artist_matches(&base, &r));
+        }
     }
 }
