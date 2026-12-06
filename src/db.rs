@@ -1104,82 +1104,48 @@ impl Db {
         Ok(counter_table(kind))
     }
 
-    /// Distinct MusicBrainz identities for an ambiguous artist or track name, scoped to WhoKnows visibility:
-    /// (identity id, hint label, visible plays in the guild or bot-wide excluding private accounts).
+    /// Distinct exact MusicBrainz identities (`base_id IS NOT NULL`) for an ambiguous artist or track name,
+    /// scoped to WhoKnows visibility: (identity id, hint label, visible plays in the guild or bot-wide).
+    /// Only child identity rows are returned because `who_knows_page` / `who_knows_and_reconcile_crown`
+    /// only isolate exact identities on `base_id IS NOT NULL` rows.
     pub async fn namesake_candidates(&self, kind: Kind, base_id: i32, guild: Option<i64>) -> Result<Vec<(i32, String, i64)>> {
-        match (kind, guild) {
-            (Kind::Artist, Some(guild)) => Ok(sqlx::query_as(
-                "WITH candidates AS (
-                     SELECT DISTINCT ON (a.mbid) a.id, a.base_id, a.mbid
-                     FROM artists a
-                     WHERE (a.id = $1 OR a.base_id = $1) AND a.mbid IS NOT NULL
-                     ORDER BY a.mbid, (a.base_id IS NULL), a.id
-                 )
-                 SELECT c.id,
-                        left(c.mbid::text, 8) AS hint,
-                        coalesce(sum(p.plays)::bigint, 0) AS plays
-                 FROM candidates c
-                 JOIN artist_identity_plays p ON p.artist_id = c.id
-                 JOIN guild_members gm ON gm.user_id = p.user_id AND gm.guild_hash = $2
-                 WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = gm.user_id)
-                 GROUP BY c.id, c.mbid
-                 HAVING coalesce(sum(p.plays)::bigint, 0) > 0
-                 ORDER BY plays DESC, c.id LIMIT 25",
-            ).bind(base_id).bind(self.1.id(guild)).fetch_all(&self.0).await?),
-            (Kind::Artist, None) => Ok(sqlx::query_as(
-                "WITH candidates AS (
-                     SELECT DISTINCT ON (a.mbid) a.id, a.base_id, a.mbid
-                     FROM artists a
-                     WHERE (a.id = $1 OR a.base_id = $1) AND a.mbid IS NOT NULL
-                     ORDER BY a.mbid, (a.base_id IS NULL), a.id
-                 )
-                 SELECT c.id,
-                        left(c.mbid::text, 8) AS hint,
-                        coalesce(sum(p.plays)::bigint, 0) AS plays
-                 FROM candidates c
-                 JOIN artist_identity_plays p ON p.artist_id = c.id
-                 JOIN users u ON u.id = p.user_id AND NOT u.private
-                 GROUP BY c.id, c.mbid
-                 HAVING coalesce(sum(p.plays)::bigint, 0) > 0
-                 ORDER BY plays DESC, c.id LIMIT 25",
-            ).bind(base_id).fetch_all(&self.0).await?),
-            (Kind::Track, Some(guild)) => Ok(sqlx::query_as(
-                "WITH candidates AS (
-                     SELECT DISTINCT ON (t.mbid) t.id, t.released, t.mbid
-                     FROM tracks t
-                     WHERE (t.id = $1 OR t.base_id = $1) AND t.mbid IS NOT NULL
-                     ORDER BY t.mbid, (t.base_id IS NULL), t.id
-                 )
-                 SELECT c.id,
-                        coalesce(CASE WHEN c.released > 0 THEN (c.released / 10000)::text END, left(c.mbid::text, 8)) AS hint,
-                        coalesce(sum(p.plays)::bigint, 0) AS plays
-                 FROM candidates c
-                 JOIN user_recording_identities p ON p.track_id = c.id
-                 JOIN guild_members gm ON gm.user_id = p.user_id AND gm.guild_hash = $2
-                 WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = gm.user_id)
-                 GROUP BY c.id, c.released, c.mbid
-                 HAVING coalesce(sum(p.plays)::bigint, 0) > 0
-                 ORDER BY plays DESC, c.id LIMIT 25",
-            ).bind(base_id).bind(self.1.id(guild)).fetch_all(&self.0).await?),
-            (Kind::Track, None) => Ok(sqlx::query_as(
-                "WITH candidates AS (
-                     SELECT DISTINCT ON (t.mbid) t.id, t.released, t.mbid
-                     FROM tracks t
-                     WHERE (t.id = $1 OR t.base_id = $1) AND t.mbid IS NOT NULL
-                     ORDER BY t.mbid, (t.base_id IS NULL), t.id
-                 )
-                 SELECT c.id,
-                        coalesce(CASE WHEN c.released > 0 THEN (c.released / 10000)::text END, left(c.mbid::text, 8)) AS hint,
-                        coalesce(sum(p.plays)::bigint, 0) AS plays
-                 FROM candidates c
-                 JOIN user_recording_identities p ON p.track_id = c.id
-                 JOIN users u ON u.id = p.user_id AND NOT u.private
-                 GROUP BY c.id, c.released, c.mbid
-                 HAVING coalesce(sum(p.plays)::bigint, 0) > 0
-                 ORDER BY plays DESC, c.id LIMIT 25",
-            ).bind(base_id).fetch_all(&self.0).await?),
-            (Kind::Album, _) => Ok(Vec::new()),
-        }
+        let (table, counter, col, hint, group_extra) = match kind {
+            Kind::Artist => ("artists", "artist_identity_plays", "artist_id", "left(c.mbid::text, 8)", ""),
+            Kind::Track => (
+                "tracks",
+                "user_recording_identities",
+                "track_id",
+                "coalesce(CASE WHEN c.released > 0 THEN (c.released / 10000)::text END, left(c.mbid::text, 8))",
+                ", c.released",
+            ),
+            Kind::Album => return Ok(Vec::new()),
+        };
+        let (vis_join, vis_where) = if guild.is_some() {
+            (
+                "JOIN guild_members gm ON gm.user_id = p.user_id AND gm.guild_hash = $2",
+                "AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = gm.user_id)",
+            )
+        } else {
+            ("JOIN users u ON u.id = p.user_id AND NOT u.private", "")
+        };
+        let sql = format!(
+            "SELECT c.id,
+                    {hint} AS hint,
+                    sum(p.plays)::bigint AS plays
+             FROM {table} c
+             JOIN {counter} p ON p.{col} = c.id
+             {vis_join}
+             WHERE c.base_id = $1 AND c.mbid IS NOT NULL {vis_where}
+             GROUP BY c.id, c.mbid{group_extra}
+             HAVING sum(p.plays)::bigint > 0
+             ORDER BY plays DESC, c.id LIMIT 25"
+        );
+        let q = sqlx::query_as(AssertSqlSafe(sql)).bind(base_id);
+        let rows = match guild {
+            Some(g) => q.bind(self.1.id(g)).fetch_all(&self.0).await?,
+            None => q.fetch_all(&self.0).await?,
+        };
+        Ok(rows)
     }
 
     /// All artist IDs sharing the same unambiguous MusicBrainz ID (or just `[id]`).
@@ -1202,14 +1168,22 @@ impl Db {
             return Ok(HashMap::new());
         }
         let rows: Vec<(i32, i32)> = sqlx::query_as(
-            "SELECT a.id, (
-                 SELECT min(o.id) FROM artists o
-                 WHERE o.mbid = a.mbid
+            "WITH input AS (
+                 SELECT a.id, a.mbid
+                 FROM artists a
+                 WHERE a.id = ANY($1) AND a.mbid IS NOT NULL
+                   AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid))
+             ),
+             canon AS (
+                 SELECT o.mbid, min(o.id) AS canonical
+                 FROM artists o
+                 WHERE o.mbid IN (SELECT DISTINCT mbid FROM input)
                    AND (o.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = o.id AND v.mbid <> o.mbid))
-             ) AS canonical
-             FROM artists a
-             WHERE a.id = ANY($1) AND a.mbid IS NOT NULL
-               AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid))",
+                 GROUP BY o.mbid
+             )
+             SELECT i.id, c.canonical
+             FROM input i
+             JOIN canon c ON c.mbid = i.mbid",
         ).bind(ids).fetch_all(&self.0).await?;
         Ok(rows.into_iter().collect())
     }
@@ -2955,6 +2929,55 @@ mod tests {
         assert_eq!(window.first().unwrap().ts, cutoff);
         assert_eq!(window.last().unwrap().ts, total as i64 * 100);
 
+        db.delete_user(uid).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn artist_canonical_ids_and_namesake_candidates_isolate_identities() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+        let discord = 9_990_019_000 + i64::from(tag);
+        let guild = 9_990_019_500 + i64::from(tag);
+        let uid = db.upsert_user(discord, &format!("canon-{tag}"), "tok").await?;
+        db.add_members(guild, &[(discord, "CanonUser".into())]).await?;
+
+        // 1) artist_canonical_ids merges two unambiguous aliases sharing one MBID to the lowest id.
+        let mbid_shared = format!("00000000-0000-4000-8000-{tag:012x}");
+        let mut l1 = listen(100, &format!("Alias One {tag}"), "T1", None);
+        l1.track_metadata.artist_mbid = Some(mbid_shared.clone());
+        let mut l2 = listen(200, &format!("Alias Two {tag}"), "T2", None);
+        l2.track_metadata.artist_mbid = Some(mbid_shared.clone());
+        let entries = db.intern(&[l1, l2]).await?;
+        let (a1, a2) = (entries[0].artist, entries[1].artist);
+        let canon = db.artist_canonical_ids(&[a1, a2]).await?;
+        assert_eq!(canon.get(&a1), Some(&a1.min(a2)));
+        assert_eq!(canon.get(&a2), Some(&a1.min(a2)));
+
+        // 2) namesake_candidates returns only exact child identities (never the ambiguous base row).
+        let name = format!("Namesake Test {tag}");
+        let mbid_base = format!("11111111-0000-4000-8000-{tag:012x}");
+        let mbid_child = format!("22222222-0000-4000-8000-{tag:012x}");
+        let unlinked = listen(300, &name, "Old Song", None);
+        let mut mapped = listen(400, &name, "New Song", None);
+        mapped.track_metadata.artist_mbid = Some(mbid_child.clone());
+        let ns_entries = db.intern(&[unlinked, mapped]).await?;
+        db.store(uid, ns_entries, true).await?;
+        let base_id = db.find(Kind::Artist, &name, None).await?.unwrap().0;
+        sqlx::query("UPDATE artists SET mbid = $2::uuid WHERE id = $1").bind(base_id).bind(&mbid_base).execute(&db.0).await?;
+
+        let candidates = db.namesake_candidates(Kind::Artist, base_id, Some(guild)).await?;
+        assert_eq!(candidates.len(), 1);
+        assert_ne!(candidates[0].0, base_id, "ambiguous base row must not be returned as a picker candidate");
+        assert_eq!(candidates[0].2, 1);
+
+        // Picking the returned child ID in who_knows_page only counts that identity (1 play), not the combined base (2 plays).
+        let wk = db.who_knows_page(Kind::Artist, candidates[0].0, Some(guild), 0, 15).await?;
+        assert_eq!(wk.len(), 1);
+        assert_eq!(wk[0].plays, 1);
+
+        db.forget_guild(guild).await?;
         db.delete_user(uid).await?;
         Ok(())
     }

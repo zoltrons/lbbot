@@ -747,6 +747,18 @@ impl Cmd {
                 | Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::Awards | Cmd::FeaturedBlock
         )
     }
+
+    /// Whether this command requires Manage Server when invoked via slash command.
+    fn requires_manage_guild(&self) -> bool {
+        matches!(self, Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers)
+    }
+}
+
+fn has_manage_guild(i: &Interaction) -> bool {
+    i.member
+        .as_ref()
+        .and_then(|m| m.permissions)
+        .is_some_and(|p| p.contains(Permissions::MANAGE_GUILD))
 }
 
 impl Bot {
@@ -934,6 +946,10 @@ impl Bot {
                 let Some(cmd) = parse_slash(data) else {
                     return self.ephemeral(i, "This command is outdated. Try reloading Discord.").await;
                 };
+                // Enforce Manage Server in code as well as Discord's default command permissions.
+                if cmd.requires_manage_guild() && !has_manage_guild(i) {
+                    return self.ephemeral(i, "You need the **Manage Server** permission to run this command.").await;
+                }
                 if cmd == Cmd::RefreshMembers {
                     // Acknowledge before waiting for any roster write already in progress.
                     self.defer(i, true).await?;
@@ -953,17 +969,6 @@ impl Bot {
                 if cmd == Cmd::Login {
                     client.create_response(i.id, &i.token, &login_modal()).await?;
                     return Ok(());
-                }
-                // Enforce Manage Server in code as well as Discord's default command permissions.
-                if matches!(cmd, Cmd::Block { .. } | Cmd::CrownSettings { .. }) {
-                    let can_manage = i
-                        .member
-                        .as_ref()
-                        .and_then(|m| m.permissions)
-                        .is_some_and(|p| p.contains(Permissions::MANAGE_GUILD));
-                    if !can_manage {
-                        return self.ephemeral(i, "You need the **Manage Server** permission to run this command.").await;
-                    }
                 }
                 // Fast O(1) in-memory registration check before deferring: avoids public channel spam for unregistered users.
                 if cmd.requires_account() && !self.db().is_registered(ctx.discord_id) {
@@ -2747,6 +2752,47 @@ pub(crate) mod tests {
                 assert!(commands.iter().any(|c| c.name == name), "missing server-only command {name}");
             }
         }
+    }
+
+    #[test]
+    fn admin_subcommands_require_manage_guild() -> Result<()> {
+        use twilight_model::application::interaction::application_command::CommandDataOption;
+        let admin = slash_commands(false).into_iter().find(|c| c.name == "admin").expect("admin command");
+        assert_eq!(admin.default_member_permissions, Some(Permissions::MANAGE_GUILD));
+        for sub in &admin.options {
+            let data = CommandData {
+                guild_id: None,
+                id: Id::new(1),
+                name: "admin".into(),
+                kind: CommandType::ChatInput,
+                options: vec![CommandDataOption { name: sub.name.clone(), value: CommandOptionValue::SubCommand(Vec::new()) }],
+                resolved: None,
+                target_id: None,
+            };
+            let cmd = parse_slash(&data).unwrap_or_else(|| panic!("/admin {} not parsed", sub.name));
+            assert!(cmd.requires_manage_guild(), "/admin {} must require MANAGE_GUILD", sub.name);
+        }
+        assert!(!Cmd::Np { target: None }.requires_manage_guild());
+        let make = |perms: Option<&str>| -> Result<Interaction> {
+            let mut value = serde_json::json!({
+                "id": "1", "application_id": "2", "type": 2, "token": "fixture",
+                "attachment_size_limit": 0, "authorizing_integration_owners": {"0": "42"}, "entitlements": [],
+                "guild_id": "42",
+                "data": {"id": "3", "name": "admin", "type": 1},
+                "member": {
+                    "deaf": false, "flags": 0, "joined_at": null, "mute": false, "roles": [],
+                    "user": {"id": "4", "username": "tester", "discriminator": "0"},
+                },
+            });
+            if let Some(p) = perms {
+                value["member"]["permissions"] = serde_json::json!(p);
+            }
+            Ok(serde_json::from_value(value)?)
+        };
+        assert!(!has_manage_guild(&make(None)?));
+        assert!(!has_manage_guild(&make(Some("0"))?));
+        assert!(has_manage_guild(&make(Some(&Permissions::MANAGE_GUILD.bits().to_string()))?));
+        Ok(())
     }
 
     #[test]
