@@ -16,12 +16,13 @@ use tokio::sync::OnceCell;
 
 use crate::{chart::*, lb::thumb};
 
-pub(crate) const COVER_BYTES: usize = 512 * 1024;
+pub(crate) const COVER_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const COVER_CONCURRENCY: usize = 24;
-pub(crate) const PHOTO_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
-pub(crate) const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(1);
+pub(crate) const PHOTO_LOOKUP_LIMIT: Duration = Duration::from_secs(3);
+/// Prod timings: archive.org answers in ~3.3 s p50 / ~3.9 s p95, so give the first attempt time to finish.
+pub(crate) const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(4);
 /// The retry's limit; it joins the download the first attempt left running.
-pub(crate) const COVER_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const COVER_TIMEOUT: Duration = Duration::from_secs(8);
 /// Compressed covers (~50 KB each at 500 px) plus the decoded tiles still held; tiles go first when it fills.
 pub(crate) const COVER_CACHE_BYTES: usize = 48 << 20;
 const COVER_ENTRIES: usize = 1024;
@@ -277,9 +278,13 @@ impl CoverCache {
     }
 }
 
+pub(crate) type FallbackCover = std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send>>;
+
 pub(crate) struct CoverCandidate<F> {
     pub(crate) tile: Tile,
     pub(crate) photo: Option<F>,
+    /// Lazy fallback cover lookup (e.g. Spotify oEmbed / iTunes Search), polled only if no primary cover succeeds.
+    pub(crate) fallback: Option<FallbackCover>,
     pub(crate) urls: VecDeque<(String, bool)>,
     pub(crate) failed: bool,
 }
@@ -292,11 +297,16 @@ impl<F> CoverCandidate<F> {
                 urls.push_back((url, false));
             }
         }
-        Self { tile, photo: Some(photo), urls, failed: false }
+        Self { tile, photo: Some(photo), fallback: None, urls, failed: false }
+    }
+
+    pub(crate) fn with_fallback(mut self, fallback: Option<FallbackCover>) -> Self {
+        self.fallback = fallback;
+        self
     }
 
     pub(crate) fn has_fallback(&self) -> bool {
-        self.tile.image.is_none() && !self.urls.is_empty()
+        self.tile.image.is_none() && (!self.urls.is_empty() || self.fallback.is_some())
     }
 }
 
@@ -321,6 +331,19 @@ pub(crate) async fn cover_round<F: Future<Output = Option<String>>>(
                         let url = thumb(&source, px);
                         candidate.urls.retain(|(other, _)| other != &url);
                         candidate.urls.push_front((url, false));
+                    }
+                    Ok(None) => {}
+                    Err(_) => candidate.failed = true,
+                }
+            }
+            if candidate.urls.is_empty()
+                && let Some(fallback) = candidate.fallback.take()
+            {
+                let fallback_deadline = deadline.min(tokio::time::Instant::now() + PHOTO_LOOKUP_LIMIT);
+                match tokio::time::timeout_at(fallback_deadline, fallback).await {
+                    Ok(Some(source)) => {
+                        let url = thumb(&source, px);
+                        candidate.urls.push_back((url, false));
                     }
                     Ok(None) => {}
                     Err(_) => candidate.failed = true,
@@ -417,5 +440,82 @@ mod tests {
         for px in tile.pixels.data().as_chunks::<4>().0 {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "invalid premultiplied pixel {px:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_cover_resolves_when_primary_missing_or_404_and_skips_when_primary_ok() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 2, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header()?;
+            w.write_image_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])?;
+            w.finish()?;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let png = png.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /404 ") {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&png).await;
+                    }
+                });
+            }
+        });
+
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
+        let cache = CoverCache::default();
+        let ok_url = format!("http://{addr}/ok");
+        let missing_url = format!("http://{addr}/404");
+        let fb_url = format!("http://{addr}/fb");
+        let skipped_calls = Arc::new(AtomicUsize::new(0));
+        let skipped_calls_clone = skipped_calls.clone();
+
+        let fb1 = fb_url.clone();
+        let fb2 = fb_url.clone();
+        let candidates = vec![
+            // 1. No primary URLs -> fallback resolves in Round 1.
+            CoverCandidate::new(Tile { lines: vec!["A".into()], plays: 1, image: None }, std::future::ready(None), [None], 16)
+                .with_fallback(Some(Box::pin(async move { Some(fb1) }))),
+            // 2. Primary URL 404s -> fallback resolves in Round 2.
+            CoverCandidate::new(Tile { lines: vec!["B".into()], plays: 1, image: None }, std::future::ready(None), [Some(missing_url)], 16)
+                .with_fallback(Some(Box::pin(async move { Some(fb2) }))),
+            // 3. Primary URL succeeds -> fallback must NOT be polled.
+            CoverCandidate::new(Tile { lines: vec!["C".into()], plays: 1, image: None }, std::future::ready(None), [Some(ok_url)], 16)
+                .with_fallback(Some(Box::pin(async move {
+                    skipped_calls_clone.fetch_add(1, Ordering::Relaxed);
+                    None
+                }))),
+        ];
+        let plan = CoverPlan {
+            px: 16,
+            skip_missing: false,
+            needed: 3,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        };
+        let (tiles, unavailable) = finish_covers(&lb, &cache, candidates, std::future::ready(Vec::new()), plan).await;
+        server.abort();
+        assert!(!unavailable);
+        assert_eq!(tiles.len(), 3);
+        assert!(tiles.iter().all(|t| t.image.is_some()), "all 3 tiles must have covers");
+        assert_eq!(skipped_calls.load(Ordering::Relaxed), 0, "fallback must not run when primary cover succeeded");
+        Ok(())
     }
 }

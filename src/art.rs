@@ -22,7 +22,7 @@ pub struct Art {
 pub(crate) const ART_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 const ART_CACHE_MAX: usize = 10_000;
 /// How long a card waits for its image before showing what it already knows.
-const ART_WAIT: Duration = Duration::from_secs(2);
+const ART_WAIT: Duration = Duration::from_secs(3);
 
 impl Bot {
     /// Card image and tags, from the cache or `fetch_art`. An error doesn't break the card and isn't cached.
@@ -127,6 +127,12 @@ impl Bot {
                                 break;
                             }
                         }
+                        // Many MusicBrainz artists have no Apple/Tidal URL relation; exact-name iTunes lookup fills them in.
+                        if pages.is_empty()
+                            && let Ok(Some(found)) = lb.itunes_artist_image(artist).await
+                        {
+                            photo = Ok(Some(found));
+                        }
                         (info.map(Some), photo)
                     }
                     None => {
@@ -154,7 +160,7 @@ impl Bot {
                 let a = searched.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz artist failed")).ok().flatten();
                 let a = a.filter(|a| known.is_none_or(|k| a["id"].as_str() == Some(k)));
                 let mbid = known.or(a.as_ref().and_then(|a| a["id"].as_str()));
-                let cover = match (photo, mbid) {
+                let mut cover = match (photo, mbid) {
                     (Some(photo), _) => Some(photo),
                     (None, Some(mbid)) => lb.artist_cover(mbid).await.unwrap_or_else(|e| {
                         tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist cover failed");
@@ -163,6 +169,12 @@ impl Bot {
                     }),
                     (None, None) => None,
                 };
+                if cover.is_none() {
+                    cover = crate::lb::cover_url(&mapping);
+                }
+                if cover.is_none() {
+                    cover = self.fallback_album_cover(artist, album, &mapping).await;
+                }
                 let url = mbid.map(|m| crate::lb::page_url("artist", m));
                 (Art { cover, tags: a.as_ref().and_then(crate::lb::tags), url }, complete)
             }
@@ -170,49 +182,131 @@ impl Bot {
                 let q = format!("releasegroup:{} AND artist:{}", crate::lb::phrase(album.unwrap_or_default()), crate::lb::phrase(artist));
                 // If the name is spelled differently (Deluxe etc.) the search is empty; the playing track's cover is still this album's.
                 // Without a playing track (typed query) don't cache an empty result, or it blocks the listener's cover all day.
-                let (searched, (digital, pending)) = tokio::join!(lb.mb_search("release-group", &q), async {
-                    let Ok(Some((id, _))) = self.db().find(Kind::Album, artist, album).await else { return (None, false) };
-                    let (release, pending) = self.album_release(id).await;
-                    (release.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200")), pending)
+                let (searched, (db_album, digital, pending, saved_cover, db_spotify)) = tokio::join!(lb.mb_search("release-group", &q), async {
+                    let Ok(Some((id, _))) = self.db().find(Kind::Album, artist, album).await else {
+                        return (None, None, false, None, None);
+                    };
+                    let ids = [id];
+                    let ((release, pending), stored) = tokio::join!(
+                        self.album_release(id),
+                        self.db().album_covers(&ids),
+                    );
+                    let info = stored.ok().and_then(|mut m| m.remove(&id));
+                    let digital = release.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
+                    (Some(id), digital, pending, info.as_ref().and_then(|i| i.cover_url.clone()), info.and_then(|i| i.spotify_album))
                 });
-                let cover = crate::lb::cover_url(&mapping);
-                // If MusicBrainz is down, carry on with the playing track's cover; an incomplete result isn't cached,
-                // nor one made while the digital release is being looked up.
-                let complete = searched.is_ok() && cover.is_some() && !pending;
-                let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz album failed")).ok().flatten() else {
+                let mapping_cover = crate::lb::cover_url(&mapping);
+                let spotify = mapping["spotify_album"].as_str().or(db_spotify.as_deref());
+                let Some(rg) = searched.as_ref().ok().and_then(Option::as_ref) else {
+                    if let Err(e) = &searched {
+                        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz album failed");
+                    }
+                    let mut cover = digital.or(mapping_cover).or(saved_cover);
+                    if cover.is_none() {
+                        cover = crate::chart::resolve_fallback_cover(
+                            &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, None,
+                        ).await;
+                    }
+                    let complete = searched.is_ok() && cover.is_some() && !pending;
                     let url = mapping["release_group_mbid"].as_str().map(|m| crate::lb::page_url("album", m));
-                    return Ok((Art { cover: digital.or(cover), tags: None, url }, complete));
+                    return Ok((Art { cover, tags: None, url }, complete));
                 };
                 // The digital release's cover first; if the playing track is from this album its mapping's cover surely
-                // exists; otherwise the release-group front cover.
+                // exists; otherwise saved/Spotify cover (fast & verified), and then the release-group front cover.
                 let same = rg["id"].as_str().is_some_and(|id| mapping["release_group_mbid"].as_str() == Some(id));
-                let cover = digital.or(same.then_some(cover).flatten()).or_else(|| {
-                    rg["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"))
-                });
+                let mut cover = digital.or(same.then_some(mapping_cover).flatten()).or(saved_cover);
+                if cover.is_none() && spotify.is_some() {
+                    let zero = std::sync::atomic::AtomicUsize::new(0);
+                    cover = crate::chart::resolve_fallback_cover(
+                        &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, Some(&zero),
+                    ).await;
+                }
+                if cover.is_none() {
+                    cover = rg["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"));
+                }
                 let url = rg["id"].as_str().map(|m| crate::lb::page_url("album", m));
-                (Art { cover, tags: crate::lb::tags(&rg), url }, true)
+                (Art { cover, tags: crate::lb::tags(rg), url }, !pending)
             }
             Kind::Track => {
-                if mapping["recording_mbid"].as_str().is_none() {
-                    let Some(t) = track else { return Ok((Art::default(), true)) };
-                    mapping = match self.stored_track_mbid(artist, t).await {
+                let spotify_hint = mapping["spotify_album"].as_str().map(str::to_owned);
+                let mut lookup_ok = true;
+                if mapping["recording_mbid"].as_str().is_none()
+                    && let Some(t) = track
+                {
+                    let looked_up = match self.stored_track_mbid(artist, t).await {
                         Some(m) => serde_json::json!({ "recording_mbid": m }),
-                        None => lb.lookup(artist, t, album).await?,
+                        None => match lb.lookup(artist, t, album).await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "track lookup failed");
+                                lookup_ok = false;
+                                Value::Null
+                            }
+                        },
                     };
+                    if looked_up["recording_mbid"].is_string() {
+                        mapping = looked_up;
+                        if let Some(sp) = spotify_hint.as_deref() && mapping.is_object() {
+                            mapping["spotify_album"] = Value::String(sp.to_owned());
+                        }
+                    }
                 }
-                let Some(rec) = mapping["recording_mbid"].as_str() else { return Ok((Art::default(), true)) };
+                let Some(rec) = mapping["recording_mbid"].as_str() else {
+                    let mut cover = crate::lb::cover_url(&mapping);
+                    if cover.is_none() {
+                        cover = self.fallback_album_cover(artist, album, &mapping).await;
+                    }
+                    return Ok((Art { cover, tags: None, url: None }, lookup_ok));
+                };
                 let url = Some(crate::lb::page_url("track", rec));
                 // The cover comes from the same release as the track page; if that request fails, use the mapping's and don't cache.
                 match lb.recording_release(rec).await {
                     // For a merged (old) id the service returns nothing while the page redirects: use the mapping's cover then.
-                    Ok(release) => (Art { cover: crate::lb::cover_url(&release).or_else(|| crate::lb::cover_url(&mapping)), tags: None, url }, true),
+                    Ok(release) => {
+                        let mut cover = crate::lb::cover_url(&release).or_else(|| crate::lb::cover_url(&mapping));
+                        if cover.is_none() {
+                            cover = self.fallback_album_cover(artist, album, &mapping).await;
+                        }
+                        (Art { cover, tags: None, url }, true)
+                    }
                     Err(e) => {
                         tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "recording release failed");
-                        (Art { cover: crate::lb::cover_url(&mapping), tags: None, url }, false)
+                        let mut cover = crate::lb::cover_url(&mapping);
+                        if cover.is_none() {
+                            cover = self.fallback_album_cover(artist, album, &mapping).await;
+                        }
+                        (Art { cover, tags: None, url }, false)
                     }
                 }
             }
         })
+    }
+
+    /// Fallback album cover from DB (`albums.release`, `albums.cover_url`, `albums.spotify_album`),
+    /// `mapping["spotify_album"]`, Spotify oEmbed, or iTunes Search API.
+    async fn fallback_album_cover(&self, artist: &str, album: Option<&str>, mapping: &Value) -> Option<String> {
+        let mut db_album = None;
+        let mut db_spotify = None;
+        if let Some(alb) = album.filter(|a| !a.trim().is_empty())
+            && let Ok(Some((id, _))) = self.db().find(Kind::Album, artist, Some(alb)).await
+        {
+            db_album = Some(id);
+            if let Ok(mut map) = self.db().album_covers(&[id]).await
+                && let Some(info) = map.remove(&id)
+            {
+                if let Some(release) = info.release {
+                    return Some(format!("https://coverartarchive.org/release/{release}/front-1200"));
+                }
+                if let Some(url) = info.cover_url {
+                    return Some(url);
+                }
+                db_spotify = info.spotify_album;
+            }
+        }
+        let spotify = mapping["spotify_album"].as_str().or(db_spotify.as_deref());
+        crate::chart::resolve_fallback_cover(
+            &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, None,
+        ).await
     }
 
     /// The cached card of an artist, without a lookup: under its id key when the mapping has one, else its name.
@@ -352,6 +446,20 @@ mod tests {
         // Albums and tracks don't use the id key.
         let (key, name) = art_keys(Kind::Album, "Eden", "Vertigo", &mapped);
         assert_eq!(key, name);
+    }
+
+    #[tokio::test]
+    async fn track_lookup_error_is_not_cached() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(500, 10, "{}")]))).await;
+        let bot = crate::meta::tests::bot(db, crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let art = bot.art(Kind::Track, "Transient Artist", Some("Transient Track"), None, Value::Null).await;
+        server.abort();
+        assert_eq!(art.cover, None);
+        assert!(bot.art_cache.iter().next().is_none(), "transient LB lookup failure must not be cached");
+        Ok(())
     }
 
     #[test]

@@ -192,6 +192,14 @@ pub fn album_key(album: &str) -> String {
     name
 }
 
+/// Normalizes an album or artist title for fuzzy matching: strips edition suffixes, lowercases,
+/// and keeps alphanumerics ("E•MO•TION (Deluxe)" → "emotion"). Symbol-only titles ("÷") stay intact.
+pub fn album_match_key(name: &str) -> String {
+    let key = album_key(name).to_lowercase();
+    let alnum: String = key.chars().filter(|c| c.is_alphanumeric()).collect();
+    if alnum.is_empty() { key } else { alnum }
+}
+
 /// Removes `(...)`/`[...]` groups and a trailing ` - ...` suffix when the inside starts with `prefixes` or contains `words`.
 /// A `words` tag mentioning live/remix/acoustic/demo is never removed, so "Song - Live / Remastered" stays apart from the studio take.
 fn strip_tags(name: &str, prefixes: &[&str], words: &[&str]) -> String {

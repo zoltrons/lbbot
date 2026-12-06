@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -40,7 +40,7 @@ use crate::{
     hist::{capitalized, kind_word, mention, now, with_note},
     history::Entry,
     lb::cover_url,
-    names::album_key,
+    names::{album_key, album_match_key},
     stats::{self, DAY},
 };
 
@@ -60,6 +60,8 @@ const SCAN: usize = 200;
 const NEW_PHOTOS: usize = 3;
 /// Albums with no cover from LB whose digital release a chart starts looking up on MusicBrainz (one request a second).
 const NEW_RELEASES: usize = 3;
+/// Uncached iTunes Search album cover fallbacks per chart (Apple rate-limits ~20 req/min per IP).
+const NEW_ITUNES: usize = 6;
 const COVER_BUDGET: Duration = Duration::from_secs(20);
 const METADATA_REQUEST_LIMIT: Duration = Duration::from_secs(4);
 /// Four charts per user in 40 seconds. Metadata shares the ListenBrainz request queue.
@@ -497,7 +499,7 @@ impl Bot {
         });
         let from = c.days.map_or(i64::MIN, |d| now() - d * DAY);
         let needed = (c.cols * c.rows) as usize;
-        let (h, ranked, best, track_names, album_names, artist_names, artist_mbids, facts) = loop {
+        let (h, ranked, best, track_names, album_names, artist_names, artist_mbids, facts, stored) = loop {
             let h = if let Some(guild) = target_guild {
                 match self.load_member(guild, &user, from).await? {
                     Ok(history) => history,
@@ -525,9 +527,18 @@ impl Bot {
                     tokio::try_join!(self.db().names(Kind::Artist, &artist_ids), self.db().artist_mbids(&artist_ids))
                 } else { Ok((HashMap::new(), HashMap::new())) }
             };
-            let (track_names, album_names, (artist_names, artist_mbids), facts) = tokio::try_join!(
+            let stored_fut = async {
+                if albums.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    Ok(self.db().album_covers(&albums).await
+                        .inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album covers read failed"))
+                        .unwrap_or_default())
+                }
+            };
+            let (track_names, album_names, (artist_names, artist_mbids), facts, stored) = tokio::try_join!(
                 self.db().name_parts(Kind::Track, &tracks), self.db().name_parts(Kind::Album, &albums), names,
-                self.db().track_facts(&tracks),
+                self.db().track_facts(&tracks), stored_fut,
             )?;
             if refresh.as_ref().is_some_and(|task| ranked.is_empty() || task.is_finished())
                 && let Some(task) = refresh.take()
@@ -543,7 +554,7 @@ impl Bot {
             if refresh.is_some() {
                 note = Some("Using saved history. Recent listens may be missing.");
             }
-            break (h, ranked, best, track_names, album_names, artist_names, artist_mbids, facts);
+            break (h, ranked, best, track_names, album_names, artist_names, artist_mbids, facts, stored);
         };
         let names = |k: &i32| {
             let (track, album) = best[k];
@@ -552,25 +563,51 @@ impl Bot {
         };
         let fetch_started = tokio::time::Instant::now();
         let deadline = fetch_started + COVER_BUDGET;
-        // Per album: the digital release cards already chose (see `Bot::album_release`; a chart doesn't wait for
-        // MusicBrainz), and the release group the player named, which decides whose covers belong to the album.
-        let stored = if c.kind != Kind::Artist {
-            let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).collect();
-            self.db().album_covers(&albums).await.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album covers read failed")).unwrap_or_default()
-        } else {
-            HashMap::new()
+        // Fast path for unfiltered album charts: albums that already have a stored cover URL, digital release,
+        // or Spotify album id don't need ListenBrainz's 3-step metadata waterfall at all.
+        let has_direct_cover = |k: &i32| {
+            c.kind == Kind::Album
+                && !c.filtered()
+                && stored.get(&best[k].1).is_some_and(|info| {
+                    info.cover_url.is_some()
+                        || info.release.is_some()
+                        || info.spotify_album.as_deref().is_some_and(|sp| {
+                            !matches!(self.chart_cache.fallback_covers.get(&format!("sp:{sp}")), Some(None))
+                        })
+                })
         };
         let mut metadata_requests = Vec::new();
         for chunk in ranked.chunks(50) {
-            let groups: Vec<_> = chunk.iter().map(|(k, _)| stored.get(&best[k].1).and_then(|(_, group)| group.as_deref())).collect();
-            let keys: Vec<_> = chunk.iter().map(|(k, _)| best[k]).collect();
-            let items: Vec<_> = chunk.iter().map(|(k, _)| names(k)).collect();
-            let known: Vec<_> = keys.iter().zip(chunk).map(|((track, _), (artist, _))| {
-                (facts.get(track).and_then(|f| f.mbid.as_deref()), artist_mbids.get(artist).map(String::as_str))
+            let need_meta: Vec<usize> = chunk.iter().enumerate()
+                .filter_map(|(i, (k, _))| (!has_direct_cover(k)).then_some(i))
+                .collect();
+            let groups: Vec<_> = need_meta.iter().map(|&i| stored.get(&best[&chunk[i].0].1).and_then(|info| info.group.as_deref())).collect();
+            let keys: Vec<_> = need_meta.iter().map(|&i| best[&chunk[i].0]).collect();
+            let items: Vec<_> = need_meta.iter().map(|&i| names(&chunk[i].0)).collect();
+            let known: Vec<_> = keys.iter().zip(&need_meta).map(|((track, _), &i)| {
+                (facts.get(track).and_then(|f| f.mbid.as_deref()), artist_mbids.get(&chunk[i].0).map(String::as_str))
             }).collect();
+            let chunk_len = chunk.len();
             metadata_requests.push(async move {
-                let metadata = self.chart_metadata(c.kind, c.filtered(), &groups, keys, &items, &known, deadline).await;
-                (chunk, metadata)
+                if need_meta.is_empty() {
+                    let empty = ChartMetadata { found: vec![Value::Null; chunk_len], releases: HashMap::new(), groups: HashMap::new(), incomplete: false };
+                    return (chunk, Arc::new(empty));
+                }
+                let partial = self.chart_metadata(c.kind, c.filtered(), &groups, keys, &items, &known, deadline).await;
+                if need_meta.len() == chunk_len {
+                    return (chunk, partial);
+                }
+                let mut found = vec![Value::Null; chunk_len];
+                for (slot, mapping) in need_meta.into_iter().zip(partial.found.iter().cloned()) {
+                    found[slot] = mapping;
+                }
+                let expanded = ChartMetadata {
+                    found,
+                    releases: partial.releases.clone(),
+                    groups: partial.groups.clone(),
+                    incomplete: partial.incomplete,
+                };
+                (chunk, Arc::new(expanded))
             });
         }
         let batches = stream::iter(metadata_requests).buffered(if needed > 50 { 2 } else { 1 });
@@ -579,6 +616,7 @@ impl Bot {
         let lb = &self.ingest.lb;
         let mut tiles = Vec::new();
         let mut photo_fetches = NEW_PHOTOS;
+        let itunes_budget = Arc::new(AtomicUsize::new(NEW_ITUNES));
         let mut release_lookups = Vec::new();
         let px = cell(needed as u32);
         let skip_missing = c.skip || c.rainbow;
@@ -590,18 +628,27 @@ impl Bot {
             for (&(k, plays), mapping) in chunk.iter().zip(found) {
                 let release = mapping["recording_mbid"].as_str().and_then(|r| releases.get(r)).unwrap_or(&Value::Null);
                 let (artist, track, album) = names(&k);
-                let (digital, album_group) = stored.get(&best[&k].1).map_or((None, None), |(r, g)| (r.as_deref(), g.as_deref()));
+                let album_id = best[&k].1;
+                let info = stored.get(&album_id);
+                let digital = info.and_then(|i| i.release.as_deref());
+                let album_group = info.and_then(|i| i.group.as_deref());
+                let saved_cover = info.and_then(|i| i.cover_url.clone());
+                let spotify_album = info.and_then(|i| i.spotify_album.clone());
                 let (group_id, [a, b, c3, d]) = chart_covers(c.kind, album, album_group, mapping, release, groups);
                 let digital_cover = digital.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
-                // An album shows its digital release first; a track its own release's cover, then its album's.
-                let covers = if c.kind == Kind::Album { [digital_cover, a, b, c3, d] } else { [a, b, c3, d, digital_cover] };
+                // An album prefers its fast cached CDN cover (Spotify/iTunes) then its digital release; a track its own release first.
+                let covers = if c.kind == Kind::Album {
+                    [saved_cover.clone(), digital_cover, a, b, c3, d]
+                } else {
+                    [a, b, c3, d, saved_cover.clone(), digital_cover]
+                };
                 if c.filtered() && !keep(c, group_id.and_then(|id| groups.get(id)), *incomplete) {
                     continue;
                 }
                 // LB's metadata trails MusicBrainz by weeks: a new release has no cover there yet, but MusicBrainz finds
                 // its digital release from the player's Spotify link. The next chart shows what this one starts.
-                if covers.iter().all(Option::is_none) && best[&k].1 != 0 && release_lookups.len() < NEW_RELEASES {
-                    release_lookups.push(best[&k].1);
+                if covers.iter().all(Option::is_none) && spotify_album.is_none() && album_id != 0 && release_lookups.len() < NEW_RELEASES {
+                    release_lookups.push(album_id);
                 }
                 let lines = match c.kind {
                     Kind::Artist => vec![artist_names.get(&k).cloned().unwrap_or_default()],
@@ -624,7 +671,20 @@ impl Bot {
                     }
                     self.art(Kind::Artist, artist, Some(track), album, mapping).await.cover
                 };
-                candidates.push(CoverCandidate::new(Tile { lines, plays, image: None }, photo, covers, px));
+                let fallback: Option<FallbackCover> = (saved_cover.is_none() && (spotify_album.is_some() || album.is_some())).then(|| {
+                    let ingest = self.ingest.clone();
+                    let cache = self.chart_cache.fallback_covers.clone();
+                    let budget = itunes_budget.clone();
+                    let artist_owned = artist.to_owned();
+                    let album_owned = album.map(str::to_owned);
+                    let db_album = (album_id != 0).then_some(album_id);
+                    Box::pin(async move {
+                        resolve_fallback_cover(
+                            &ingest, &cache, db_album, spotify_album.as_deref(), &artist_owned, album_owned.as_deref(), Some(&budget),
+                        ).await
+                    }) as FallbackCover
+                });
+                candidates.push(CoverCandidate::new(Tile { lines, plays, image: None }, photo, covers, px).with_fallback(fallback));
                 if !skip_missing && candidates.len() == remaining {
                     break;
                 }
@@ -736,6 +796,8 @@ pub(crate) struct ChartCache {
     releases: Answers<String>,
     /// Release group id → its record.
     groups: Answers<String>,
+    /// Fallback cover lookups (Spotify oEmbed / iTunes Search), shared by charts and cards.
+    pub(crate) fallback_covers: moka::sync::Cache<String, Option<String>>,
 }
 
 /// Per answer cache, as JSON text (the parsed form takes a few times more). LB's answers run from a few hundred
@@ -749,8 +811,86 @@ impl Default for ChartCache {
             lookups: Answers::json(ANSWER_BYTES),
             releases: Answers::json(ANSWER_BYTES),
             groups: Answers::json(ANSWER_BYTES),
+            fallback_covers: moka::sync::Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(Duration::from_secs(6 * 3600))
+                .build(),
         }
     }
+}
+
+/// Resolves an album cover from Spotify oEmbed (using the player's `spotify_album` id) or iTunes Search API,
+/// caching Spotify and iTunes answers separately in memory and persisting found URLs to `albums.cover_url`.
+/// When `itunes_budget` is `Some`, uncached iTunes calls decrement it atomically (0 disables iTunes).
+pub(crate) async fn resolve_fallback_cover(
+    ingest: &crate::ingest::Ingest,
+    cache: &moka::sync::Cache<String, Option<String>>,
+    album_id: Option<i32>,
+    spotify_album: Option<&str>,
+    artist: &str,
+    album: Option<&str>,
+    itunes_budget: Option<&AtomicUsize>,
+) -> Option<String> {
+    if let Some(sp) = spotify_album.filter(|s| !s.is_empty()) {
+        let sp_key = format!("sp:{sp}");
+        if let Some(cached) = cache.get(&sp_key) {
+            if cached.is_some() {
+                return cached;
+            }
+        } else {
+            match ingest.lb.spotify_album_cover(sp).await {
+                Ok(Some(url)) => {
+                    cache.insert(sp_key, Some(url.clone()));
+                    persist_album_cover(ingest, album_id, &url);
+                    return Some(url);
+                }
+                Ok(None) => {
+                    cache.insert(sp_key, None);
+                }
+                Err(e) => {
+                    tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "spotify oembed cover lookup failed");
+                }
+            }
+        }
+    }
+    if let Some(alb) = album.filter(|a| !a.trim().is_empty())
+        && !artist.trim().is_empty()
+    {
+        let it_key = format!("it:{}:{}", artist.to_lowercase(), alb.to_lowercase());
+        if let Some(cached) = cache.get(&it_key) {
+            return cached;
+        }
+        if let Some(budget) = itunes_budget
+            && budget.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err()
+        {
+            return None;
+        }
+        match ingest.lb.itunes_album_cover(artist, alb).await {
+            Ok(Some(url)) => {
+                cache.insert(it_key, Some(url.clone()));
+                persist_album_cover(ingest, album_id, &url);
+                return Some(url);
+            }
+            Ok(None) => {
+                cache.insert(it_key, None);
+            }
+            Err(e) => {
+                tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "itunes album cover lookup failed");
+            }
+        }
+    }
+    None
+}
+
+fn persist_album_cover(ingest: &crate::ingest::Ingest, album_id: Option<i32>, url: &str) {
+    let Some(id) = album_id.filter(|&id| id != 0) else { return };
+    let db = ingest.db.clone();
+    let url = url.to_owned();
+    tokio::spawn(async move {
+        if let Err(e) = db.set_album_cover_url(id, &url).await {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album cover url write failed");
+        }
+    });
 }
 
 impl ChartCache {
@@ -934,15 +1074,8 @@ async fn chart_request<T: Default>(deadline: tokio::time::Instant, request: impl
 fn chart_album_group<'a>(
     kind: Kind, album: Option<&str>, album_group: Option<&'a str>, mapping: &'a Value, release: &'a Value,
 ) -> (bool, bool, Option<&'a str>) {
-    // Letters and digits only: MusicBrainz writes "E•MO•TION" for the "Emotion" a player sends. A title of symbols
-    // only ("÷") is compared whole.
-    let key = |name: &str| {
-        let name = album_key(name).to_lowercase();
-        let letters: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
-        if letters.is_empty() { name } else { letters }
-    };
-    let title = album.map(key).filter(|title| !title.is_empty());
-    let matches_title = |name: &Value| name.as_str().zip(title.as_ref()).is_some_and(|(name, title)| key(name) == *title);
+    let title = album.map(album_match_key).filter(|title| !title.is_empty());
+    let matches_title = |name: &Value| name.as_str().zip(title.as_ref()).is_some_and(|(name, title)| album_match_key(name) == *title);
     let lookup_title_matches = matches_title(&mapping["release_name"]);
     let page_title_matches = matches_title(&release["name"]);
     let lookup_is_album = kind != Kind::Album || lookup_title_matches

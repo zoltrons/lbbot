@@ -337,7 +337,9 @@ async fn timed(req: RequestBuilder) -> reqwest::Result<Response> {
     // Image and page URLs differ per item; grouping them by host keeps their timings comparable.
     let host = req.url().host_str().unwrap_or_default();
     let route = match host {
-        "api.listenbrainz.org" | "musicbrainz.org" | "itunes.apple.com" => format!("{host}{}", crate::telemetry::route(req.url().path())),
+        "api.listenbrainz.org" | "musicbrainz.org" | "itunes.apple.com" | "open.spotify.com" => {
+            format!("{host}{}", crate::telemetry::route(req.url().path()))
+        }
         _ => host.to_owned(),
     };
     let span = tracing::info_span!("http", route, status = tracing::field::Empty);
@@ -728,6 +730,45 @@ impl Lb {
         self.mb_get(&["artist", mbid], &[("inc", "url-rels tags")]).await
     }
 
+    /// Official album cover from Spotify's public oEmbed endpoint (no credentials needed).
+    pub async fn spotify_album_cover(&self, spotify_album: &str) -> Result<Option<String>> {
+        if spotify_album.is_empty() || spotify_album.len() > 32 || !spotify_album.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(None);
+        }
+        let mut url = Url::parse("https://open.spotify.com/oembed").expect("static url");
+        url.query_pairs_mut().append_pair("url", &format!("https://open.spotify.com/album/{spotify_album}"));
+        let resp = timed(self.http.get(url)).await?;
+        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST) {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            bail!("spotify oembed {}", resp.status());
+        }
+        let body: Value = serde_json::from_slice(&read_body(resp, 64 << 10).await?)?;
+        let Some(img) = body["thumbnail_url"].as_str() else { return Ok(None) };
+        Ok(Url::parse(img).ok().filter(is_spotify_image_url).map(|_| img.to_owned()))
+    }
+
+    /// Album cover from the iTunes Search API when ListenBrainz/MusicBrainz and Spotify have none.
+    /// Requires both the artist and album titles to match after normalization.
+    pub async fn itunes_album_cover(&self, artist: &str, album: &str) -> Result<Option<String>> {
+        let (artist, album) = (artist.trim(), album.trim());
+        if artist.is_empty() || album.is_empty() {
+            return Ok(None);
+        }
+        let mut url = Url::parse("https://itunes.apple.com/search").expect("static url");
+        url.query_pairs_mut()
+            .append_pair("term", &format!("{artist} {album}"))
+            .append_pair("entity", "album")
+            .append_pair("limit", "5");
+        let resp = timed(self.http.get(url)).await?;
+        if !resp.status().is_success() {
+            bail!("itunes album search {}", resp.status());
+        }
+        let body: Value = serde_json::from_slice(&read_body(resp, 2 << 20).await?)?;
+        Ok(pick_itunes_album_cover(&body, artist, album))
+    }
+
     /// Apple Music photo from the name alone, used when the id is unknown. Ignored unless the name matches exactly.
     pub async fn itunes_artist_image(&self, artist: &str) -> Result<Option<String>> {
         let mut url = Url::parse("https://itunes.apple.com/search").expect("static url");
@@ -1017,6 +1058,44 @@ fn is_mzstatic_url(url: &Url) -> bool {
         && url.host_str().is_some_and(|h| h == "mzstatic.com" || h.ends_with(".mzstatic.com"))
 }
 
+fn is_spotify_image_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|h| h == "i.scdn.co" || h == "spotifycdn.com" || h.ends_with(".spotifycdn.com"))
+}
+
+pub(crate) fn pick_itunes_album_cover(body: &Value, artist: &str, album: &str) -> Option<String> {
+    use crate::names::album_match_key;
+    let want_album = album_match_key(album);
+    let want_artist = album_match_key(artist);
+    let want_main = album_match_key(crate::names::main_artist(artist));
+    for hit in body["results"].as_array()? {
+        let (Some(hit_artist), Some(hit_album), Some(art)) = (
+            hit["artistName"].as_str(),
+            hit["collectionName"].as_str(),
+            hit["artworkUrl100"].as_str(),
+        ) else {
+            continue;
+        };
+        if album_match_key(hit_album) != want_album {
+            continue;
+        }
+        let ha = album_match_key(hit_artist);
+        let ha_main = album_match_key(crate::names::main_artist(hit_artist));
+        if ha != want_artist && ha != want_main && ha_main != want_main {
+            continue;
+        }
+        let Ok(parsed) = Url::parse(art) else { continue };
+        if !(is_mzstatic_url(&parsed) && parsed.path().contains("/image/thumb/")) {
+            continue;
+        }
+        let (base, _) = art.rsplit_once('/')?;
+        return Some(format!("{base}/600x600bb.jpg"));
+    }
+    None
+}
+
 /// Pages with photos in a MusicBrainz artist record, in order of preference: Apple Music (1200px), Tidal (750px).
 pub fn photo_pages(artist: &Value) -> Vec<String> {
     let urls: Vec<&str> = artist["relations"].as_array().into_iter().flatten().filter_map(|r| r["url"]["resource"].as_str()).collect();
@@ -1111,10 +1190,14 @@ pub fn thumb(url: &str, px: u32) -> String {
     {
         return format!("{head}-{size}{tail}");
     }
-    match url.strip_suffix("/1200x1200cc.jpg") {
-        Some(base) if Url::parse(url).ok().is_some_and(|u| is_mzstatic_url(&u)) => format!("{base}/{px}x{px}cc.jpg"),
-        _ => url.to_owned(),
+    for (suffix, mode) in [("/1200x1200cc.jpg", "cc"), ("/600x600bb.jpg", "bb")] {
+        if let Some(base) = url.strip_suffix(suffix)
+            && Url::parse(url).ok().is_some_and(|u| is_mzstatic_url(&u))
+        {
+            return format!("{base}/{px}x{px}{mode}.jpg");
+        }
     }
+    url.to_owned()
 }
 
 /// 1200px cover URL from an object with `caa_id` + `caa_release_mbid`; otherwise the front cover of `release_mbid`.
@@ -1210,7 +1293,22 @@ pub(crate) mod tests {
             format!("https://archive.org/download/mbid-{r1}/mbid-{r1}-5_thumb500.jpg"));
         assert_eq!(super::thumb("https://coverartarchive.org/release-group/r/front-1200", 200), "https://coverartarchive.org/release-group/r/front-250");
         assert_eq!(super::thumb("https://is1.mzstatic.com/image/thumb/x/1200x1200cc.jpg", 300), "https://is1.mzstatic.com/image/thumb/x/300x300cc.jpg");
+        assert_eq!(super::thumb("https://is1.mzstatic.com/image/thumb/x/600x600bb.jpg", 300), "https://is1.mzstatic.com/image/thumb/x/300x300bb.jpg");
         assert_eq!(super::thumb("https://evil.example/.mzstatic.com/1200x1200cc.jpg", 300), "https://evil.example/.mzstatic.com/1200x1200cc.jpg");
+        assert!(super::is_spotify_image_url(&super::Url::parse("https://image-cdn-fa.spotifycdn.com/image/abc").unwrap()));
+        assert!(super::is_spotify_image_url(&super::Url::parse("https://i.scdn.co/image/abc").unwrap()));
+        assert!(!super::is_spotify_image_url(&super::Url::parse("https://evil.example/spotifycdn.com/abc").unwrap()));
+        let itunes = serde_json::json!({
+            "results": [
+                {"artistName": "Other Artist", "collectionName": "Emotion", "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg"},
+                {"artistName": "Carly Rae Jepsen", "collectionName": "E•MO•TION (Deluxe)", "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/b/100x100bb.jpg"},
+            ]
+        });
+        assert_eq!(
+            super::pick_itunes_album_cover(&itunes, "Carly Rae Jepsen", "Emotion").as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/b/600x600bb.jpg"),
+        );
+        assert!(super::pick_itunes_album_cover(&itunes, "Unknown", "Emotion").is_none());
         assert_eq!(super::thumb("https://resources.tidal.com/images/a/750x750.jpg", 300), "https://resources.tidal.com/images/a/750x750.jpg");
         let html = r#"<meta property="og:image" content="https://is1.mzstatic.com/x/a.png/1200x630cw.png">"#;
         assert_eq!(super::og_image(html).unwrap(), "https://is1.mzstatic.com/x/a.png/1200x630cw.png");

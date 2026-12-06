@@ -1423,7 +1423,8 @@ impl Bot {
         };
         let art = async {
             let started = Instant::now();
-            let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()).await;
+            let art_mapping = Self::with_spotify_album(mapping.clone(), t.spotify_album.as_deref());
+            let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), art_mapping).await;
             // The colour only uses what's left of ACCENT_WAIT, so a slow cover lookup adds no wait (a cached cover
             // still colours the card).
             let accent = self.accent(&art, ACCENT_WAIT.saturating_sub(started.elapsed())).await;
@@ -1648,6 +1649,18 @@ impl Bot {
         Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
     }
 
+fn with_spotify_album(mut mapping: Value, spotify: Option<&str>) -> Value {
+    if let Some(sp) = spotify.filter(|s| !s.is_empty()) {
+        if mapping.is_null() {
+            mapping = serde_json::json!({});
+        }
+        if let Some(obj) = mapping.as_object_mut() {
+            obj.insert("spotify_album".into(), Value::String(sp.to_owned()));
+        }
+    }
+    mapping
+}
+
     /// What a command is about: the typed `Artist` or `Artist - Name`, else the playing track's artist, album or track.
     /// Also the playing track's name and mapping, for the cover (empty for a typed query). `Err` is a reply for the user.
     pub(crate) async fn subject(&self, user: &crate::db::User, kind: Kind, query: Option<String>) -> Result<Result<Subject, Embed>> {
@@ -1672,6 +1685,7 @@ impl Bot {
                     },
                     Kind::Track => Some(t.track_name.clone()),
                 };
+                let mapping = Self::with_spotify_album(mapping, t.spotify_album.as_deref());
                 (t.artist_name, name, (Some(t.track_name), mapping))
             }
         };
