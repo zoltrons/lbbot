@@ -85,6 +85,15 @@ pub struct AlbumRelease {
     pub spotify_album: Option<String>,
 }
 
+/// Stored cover hints and resolved fallback cover for an album (see `Db::album_covers`).
+#[derive(Debug, Default, Clone)]
+pub struct AlbumCover {
+    pub release: Option<String>,
+    pub group: Option<String>,
+    pub spotify_album: Option<String>,
+    pub cover_url: Option<String>,
+}
+
 #[derive(Debug, sqlx::FromRow)]
 pub struct WkRow {
     pub user_id: i32,
@@ -669,12 +678,24 @@ impl Db {
         Ok(())
     }
 
-    /// Per album: the digital release already chosen, and the release group the player named.
-    pub async fn album_covers(&self, albums: &[i32]) -> Result<HashMap<i32, (Option<String>, Option<String>)>> {
-        let rows: Vec<(i32, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, release::text, mbid::text FROM albums WHERE id = ANY($1) AND (release IS NOT NULL OR mbid IS NOT NULL)",
+    pub async fn set_album_cover_url(&self, album: i32, url: &str) -> Result<()> {
+        sqlx::query("UPDATE albums SET cover_url = $2 WHERE id = $1 AND cover_url IS DISTINCT FROM $2")
+            .bind(album).bind(url).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// Per album: the digital release already chosen, the release group the player named,
+    /// its Spotify album id, and any resolved fallback cover URL.
+    pub async fn album_covers(&self, albums: &[i32]) -> Result<HashMap<i32, AlbumCover>> {
+        type Row = (i32, Option<String>, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, release::text, mbid::text, spotify_album, cover_url FROM albums
+             WHERE id = ANY($1)
+               AND (release IS NOT NULL OR mbid IS NOT NULL OR spotify_album IS NOT NULL OR cover_url IS NOT NULL)",
         ).bind(albums).fetch_all(&self.0).await?;
-        Ok(rows.into_iter().map(|(id, release, group)| (id, (release, group))).collect())
+        Ok(rows.into_iter().map(|(id, release, group, spotify_album, cover_url)| {
+            (id, AlbumCover { release, group, spotify_album, cover_url })
+        }).collect())
     }
 
     /// Sets the MusicBrainz id of artists that have none.
@@ -2790,7 +2811,7 @@ mod tests {
         assert!(db.claim_album_release(album).await?.is_some(), "a failed lookup is tried again");
         db.set_album_release(album, "16687dd5-e875-4db5-9423-30fd80363c7e").await?;
         assert_eq!(db.album_release(album).await?.as_deref(), Some("16687dd5-e875-4db5-9423-30fd80363c7e"));
-        assert_eq!(db.album_covers(&[album]).await?[&album].0.as_deref(), Some("16687dd5-e875-4db5-9423-30fd80363c7e"));
+        assert_eq!(db.album_covers(&[album]).await?[&album].release.as_deref(), Some("16687dd5-e875-4db5-9423-30fd80363c7e"));
         Ok(())
     }
 
@@ -2945,15 +2966,22 @@ mod tests {
 
         // 1) artist_canonical_ids merges two unambiguous aliases sharing one MBID to the lowest id.
         let mbid_shared = format!("00000000-0000-4000-8000-{tag:012x}");
-        let mut l1 = listen(100, &format!("Alias One {tag}"), "T1", None);
+        let alias1 = format!("Canon Alias One {tag}");
+        let alias2 = format!("Canon Alias Two {tag}");
+        let mut l1 = listen(100, &alias1, "T1", None);
         l1.track_metadata.artist_mbid = Some(mbid_shared.clone());
-        let mut l2 = listen(200, &format!("Alias Two {tag}"), "T2", None);
+        let mut l2 = listen(200, &alias2, "T2", None);
         l2.track_metadata.artist_mbid = Some(mbid_shared.clone());
         let entries = db.intern(&[l1, l2]).await?;
         let (a1, a2) = (entries[0].artist, entries[1].artist);
-        let canon = db.artist_canonical_ids(&[a1, a2]).await?;
-        assert_eq!(canon.get(&a1), Some(&a1.min(a2)));
-        assert_eq!(canon.get(&a2), Some(&a1.min(a2)));
+        let base1 = db.find(Kind::Artist, &alias1, None).await?.unwrap().0;
+        let base2 = db.find(Kind::Artist, &alias2, None).await?.unwrap().0;
+        let expected = base1.min(base2);
+        let canon = db.artist_canonical_ids(&[a1, a2, base1, base2]).await?;
+        assert_eq!(canon.get(&a1), Some(&expected));
+        assert_eq!(canon.get(&a2), Some(&expected));
+        assert_eq!(canon.get(&base1), Some(&expected));
+        assert_eq!(canon.get(&base2), Some(&expected));
 
         // 2) namesake_candidates returns only exact child identities (never the ambiguous base row).
         let name = format!("Namesake Test {tag}");
