@@ -11,6 +11,7 @@
 @font-face { font-family: "Instrument Serif"; font-display: swap; src: url(fonts/instrument-serif-latin-ext.woff2) format("woff2");
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF; }
 :root {
+  color-scheme: dark; /* the site is dark only, so built-in scrollbars and controls match */
   /* ListenBrainz's own two colours: its purple (#353070), deepened for the page, and its orange (#eb743b) as the accent. */
   --page: #24204a; --card: #2c2858; --raised: #363166; --raised-hover: #403a73;
   --ink: #f4f2fb; --soft: #c9c5e2; --muted: #a9a4cb; --line: rgba(244, 242, 251, .12); --line-strong: rgba(244, 242, 251, .22);
@@ -56,6 +57,8 @@ nav.top { display: flex; align-items: center; gap: 32px; height: 72px; }
 nav.top .links { display: flex; align-items: center; gap: 24px; margin-left: auto; }
 nav.top .links a { color: var(--soft); text-decoration: none; padding: 10px 0; transition: color 150ms var(--ease); }
 nav.top .links a:hover, nav.top .links a[aria-current] { color: var(--ink); }
+/* Not color alone: the current page is also underlined. */
+nav.top .links a[aria-current] { text-decoration: underline; text-underline-offset: 6px; }
 .gh { display: inline-flex; align-items: center; gap: 8px; }
 .gh svg { display: block; }
 nav.top .links a.nav-cta { height: 40px; padding: 0 16px; max-width: 200px; overflow: hidden; color: var(--on-orange);

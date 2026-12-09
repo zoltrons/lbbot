@@ -9,7 +9,8 @@
 <link rel="canonical" href="https://zoltrons.github.io/lbbot/">
 <link rel="icon" type="image/png" href="img/lbbot-64.png">
 <link rel="apple-touch-icon" href="img/lbbot-180.png">
-<meta name="theme-color" content="#1e1f22">
+<meta name="theme-color" content="#24204a">
+<meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="lbbot">
 <meta property="og:title" content="ListenBrainz Discord bot | lbbot charts and listening stats">
@@ -93,7 +94,14 @@
   .chat .bar .key:hover { background: #2e2f34; }
   .chat .bar .icons { margin-left: auto; display: flex; gap: 16px; color: var(--dmuted); }
   .log { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 16px 0 8px; }
-  .log::-webkit-scrollbar { width: 8px; } .log::-webkit-scrollbar-thumb { background: var(--dsurf); border-radius: 4px; }
+  /* Thumb #6d6f78 keeps 3:1 against the window's background. */
+  .log { scrollbar-width: thin; scrollbar-color: #6d6f78 transparent; }
+  @supports not (scrollbar-color: auto) {
+    .log { scrollbar-width: auto; }
+    .log::-webkit-scrollbar { width: 8px; } .log::-webkit-scrollbar-thumb { background: #6d6f78; border-radius: 4px; }
+  }
+  /* .dc clips overflow, so the ring sits inside the log. */
+  .log:focus-visible { outline-offset: -2px; }
   .log noscript img { display: block; width: 100%; height: auto; }
   .no-js .composer, .no-js .chat .bar .try, .no-js .chat .bar .key, .no-js .typing { display: none; }
   .no-js .key { pointer-events: none; box-shadow: none; background: none; border-color: transparent; padding: 0; }
@@ -120,6 +128,8 @@
     transition: box-shadow 150ms var(--ease); }
   /* The input draws no outline of its own; the whole box shows focus instead. */
   .composer form:focus-within { box-shadow: 0 0 0 2px var(--orange); }
+  /* Forced colors drop box-shadow, so focus falls back to an outline. */
+  @media (forced-colors: active) { .composer form:focus-within { outline: 2px solid; } }
   .composer .plus { color: var(--dmuted); display: flex; flex: none; }
   .rail svg { display: block; }
   .composer input { flex: 1; background: none; border: 0; outline: 0; color: var(--text); font: inherit; min-width: 0; }
@@ -134,6 +144,7 @@
   .ac div.o b { color: var(--head); font-weight: 500; white-space: nowrap; }
   .ac div.o span { color: var(--dmuted); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ac div.o[aria-selected="true"] { background: var(--dhover); }
+  @media (forced-colors: active) { .ac div.o[aria-selected="true"], .ac div.o[aria-selected="true"] :is(b, span) { background: Highlight; color: HighlightText; } }
   .note { color: var(--muted); font-size: 14px; line-height: 20px; margin: 16px 0 0; }
 
   /* ---------- sections ---------- */
@@ -225,7 +236,7 @@
     .dc { grid-template-columns: 72px 232px 1fr; } .side { display: flex; }
   }
   @media (prefers-reduced-motion: reduce) {
-    html { scroll-behavior: auto; } * { transition: none !important; } .copy, .demo, discord-message.new { animation: none; }
+    html { scroll-behavior: auto; } * { transition-property: color, background-color, border-color, opacity !important; } .copy, .demo, discord-message.new { animation: none; }
   }
 </style>
 </head>
@@ -245,9 +256,9 @@
 <header class="hero" id="start">
   <div class="wall" aria-hidden="true"><div class="tilt">
     <!-- The covers ,c draws charts from, in shelf order: 6 per row, each row starting 4 covers further on, so no cover sits next to itself. -->
-    <picture><source type="image/avif" srcset="img/covers/ok-computer.avif"><img src="img/covers/ok-computer.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/homogenic.avif"><img src="img/covers/homogenic.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/dummy.avif"><img src="img/covers/dummy.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/mezzanine.avif"><img src="img/covers/mezzanine.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/souvlaki.avif"><img src="img/covers/souvlaki.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/loveless.avif"><img src="img/covers/loveless.webp" alt="" width="200" height="200" fetchpriority="high"></picture>
-    <picture><source type="image/avif" srcset="img/covers/souvlaki.avif"><img src="img/covers/souvlaki.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/loveless.avif"><img src="img/covers/loveless.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/kid-a.avif"><img src="img/covers/kid-a.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/heaven-or-las-vegas.avif"><img src="img/covers/heaven-or-las-vegas.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/third.avif"><img src="img/covers/third.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/in-rainbows.avif"><img src="img/covers/in-rainbows.webp" alt="" width="200" height="200" fetchpriority="high"></picture>
-    <picture><source type="image/avif" srcset="img/covers/third.avif"><img src="img/covers/third.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/in-rainbows.avif"><img src="img/covers/in-rainbows.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/treasure.avif"><img src="img/covers/treasure.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/pygmalion.avif"><img src="img/covers/pygmalion.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/endtroducing.avif"><img src="img/covers/endtroducing.webp" alt="" width="200" height="200" fetchpriority="high"></picture><picture><source type="image/avif" srcset="img/covers/isnt-anything.avif"><img src="img/covers/isnt-anything.webp" alt="" width="200" height="200" fetchpriority="high"></picture>
+    <picture><source type="image/avif" srcset="img/covers/ok-computer.avif"><img src="img/covers/ok-computer.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/homogenic.avif"><img src="img/covers/homogenic.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/dummy.avif"><img src="img/covers/dummy.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/mezzanine.avif"><img src="img/covers/mezzanine.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/souvlaki.avif"><img src="img/covers/souvlaki.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/loveless.avif"><img src="img/covers/loveless.webp" alt="" width="200" height="200"></picture>
+    <picture><source type="image/avif" srcset="img/covers/souvlaki.avif"><img src="img/covers/souvlaki.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/loveless.avif"><img src="img/covers/loveless.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/kid-a.avif"><img src="img/covers/kid-a.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/heaven-or-las-vegas.avif"><img src="img/covers/heaven-or-las-vegas.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/third.avif"><img src="img/covers/third.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/in-rainbows.avif"><img src="img/covers/in-rainbows.webp" alt="" width="200" height="200"></picture>
+    <picture><source type="image/avif" srcset="img/covers/third.avif"><img src="img/covers/third.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/in-rainbows.avif"><img src="img/covers/in-rainbows.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/treasure.avif"><img src="img/covers/treasure.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/pygmalion.avif"><img src="img/covers/pygmalion.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/endtroducing.avif"><img src="img/covers/endtroducing.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/isnt-anything.avif"><img src="img/covers/isnt-anything.webp" alt="" width="200" height="200"></picture>
     <picture><source type="image/avif" srcset="img/covers/endtroducing.avif"><img src="img/covers/endtroducing.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/isnt-anything.avif"><img src="img/covers/isnt-anything.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/ok-computer.avif"><img src="img/covers/ok-computer.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/homogenic.avif"><img src="img/covers/homogenic.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/dummy.avif"><img src="img/covers/dummy.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/mezzanine.avif"><img src="img/covers/mezzanine.webp" alt="" width="200" height="200"></picture>
     <picture><source type="image/avif" srcset="img/covers/dummy.avif"><img src="img/covers/dummy.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/mezzanine.avif"><img src="img/covers/mezzanine.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/souvlaki.avif"><img src="img/covers/souvlaki.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/loveless.avif"><img src="img/covers/loveless.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/kid-a.avif"><img src="img/covers/kid-a.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/heaven-or-las-vegas.avif"><img src="img/covers/heaven-or-las-vegas.webp" alt="" width="200" height="200"></picture>
     <picture><source type="image/avif" srcset="img/covers/kid-a.avif"><img src="img/covers/kid-a.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/heaven-or-las-vegas.avif"><img src="img/covers/heaven-or-las-vegas.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/third.avif"><img src="img/covers/third.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/in-rainbows.avif"><img src="img/covers/in-rainbows.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/treasure.avif"><img src="img/covers/treasure.webp" alt="" width="200" height="200"></picture><picture><source type="image/avif" srcset="img/covers/pygmalion.avif"><img src="img/covers/pygmalion.webp" alt="" width="200" height="200"></picture>
@@ -290,14 +301,14 @@
           </div>
           <div class="chat">
             <div class="bar"># music<span class="try">Try</span><button class="key" disabled data-run=",np">,np</button><button class="key" disabled data-run="/iceberg">/iceberg</button><button class="key wide" disabled data-run=",w">,w</button><button class="key wide" disabled data-run=",c 3x3 week">,c 3x3 week</button><button class="key wide" disabled data-run=",year">,year</button><span class="icons" aria-hidden="true"><svg class="ic"><use href="#i-bell"/></svg><svg class="ic"><use href="#i-pin"/></svg><svg class="ic"><use href="#i-users"/></svg></span></div>
-            <div class="log" id="log" role="log" tabindex="0" aria-label="Messages"><discord-messages id="msgs"></discord-messages><noscript><img src="img/demo-np.png" width="814" height="340" alt="zoltrons sends ,np and lbbot answers with a Now playing card: Paranoid Android by Radiohead from OK Computer, with 1,204 artist plays"></noscript></div>
+            <div class="log" id="log" role="log" aria-live="off" tabindex="0" aria-label="Messages"><discord-messages id="msgs"></discord-messages><noscript><img src="img/demo-np.png" width="814" height="340" alt="zoltrons sends ,np and lbbot answers with a Now playing card: Paranoid Android by Radiohead from OK Computer, with 1,204 artist plays"></noscript></div>
             <p class="sr-only" id="status" aria-live="polite"></p>
             <div class="typing" id="typing"></div>
             <div class="composer">
               <div class="ac" id="ac" role="listbox" aria-label="Commands" hidden></div>
               <form id="form" autocomplete="off">
                 <span class="plus" aria-hidden="true"><svg class="ic"><use href="#i-plus"/></svg></span>
-                <input id="input" aria-label="Message #music" placeholder="Message #music, try ,np" spellcheck="false"
+                <input id="input" aria-label="Message #music" placeholder="Message #music, try ,np" spellcheck="false" autocorrect="off" autocapitalize="none" enterkeyhint="send"
                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="ac">
                 <button type="submit">Send</button>
               </form>
@@ -454,8 +465,9 @@ function whoKnows(kind, arg, global) {
   const title = name ? `${name} by ${artist}` : artist;
   const rows = WK.map(([u, p], i) => {
     const rank = i === 0 ? "👑\u00a0" : `${i + 1}\\.`;
-    const line = `${rank} [${u}](https://listenbrainz.org/user/${u === ME ? LB_NAME : u}/) · **${n(global ? p * 3 : p)}** plays`;
-    return u === ME ? `**${line}**` : line;
+    // As in src/bot.rs: your own row bolds the rank and name; wrapping the whole line would nest the count's **.
+    const who = `${rank} [${u}](https://listenbrainz.org/user/${u === ME ? LB_NAME : u}/)`;
+    return `${u === ME ? `**${who}**` : who} · **${n(global ? p * 3 : p)}** plays`;
   }).join("\n");
   const total = WK.reduce((a, [, p]) => a + p, 0) * (global ? 3 : 1);
   return {
@@ -726,7 +738,7 @@ function pick(i) {
 }
 input.addEventListener("input", () => { sel = 0; moved = false; suggest(); });
 input.addEventListener("keydown", e => {
-  if (!options.length) return;
+  if (!options.length || e.isComposing) return;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault(); moved = true; sel = (sel + (e.key === "ArrowDown" ? 1 : options.length - 1)) % options.length; suggest();
   } else if (e.key === "Tab") { hide(); }
