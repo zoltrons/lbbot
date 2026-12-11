@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use twilight_model::channel::message::{
-    Component,
+    Component, Embed,
     component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
 };
 use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder};
@@ -23,6 +23,15 @@ use crate::{
 };
 
 pub(crate) const PAGE_SIZE: usize = 15;
+const LIVE_NOTE: &str = "Straight from ListenBrainz while the history imports.";
+
+fn now_playing_line(t: &crate::lb::TrackMetadata) -> String {
+    format!("▶ **{}** — {} *(now playing)*", escape(&t.track_name), escape(&t.artist_name))
+}
+
+fn listen_line(title: &str, artist: &str, at: i64) -> String {
+    format!("**{}** — {} · {}", escape(title), escape(artist), ago(at))
+}
 
 fn kind_code(kind: Kind) -> char {
     match kind {
@@ -245,6 +254,9 @@ impl Bot {
             Ok(r) => r,
             Err(e) => return Ok(e.into()),
         };
+        if let Some(card) = self.first_import(&user, &name).await {
+            return self.recent_live(&user, &name, card).await;
+        }
         let (now_playing, refreshed) = tokio::join!(
             self.ingest.lb.now_or_last(&user.lb_name),
             self.ingest.refresh_for_command(&user),
@@ -276,7 +288,7 @@ impl Bot {
         };
         let mut lines = Vec::new();
         if let Ok(Some((t, None, _))) = now_playing {
-            lines.push(format!("▶ **{}** — {} *(now playing)*", escape(&t.track_name), escape(&t.artist_name)));
+            lines.push(now_playing_line(&t));
         }
         let recent_entries: Vec<_> = entries.iter().rev().take(10).copied().collect();
         let parts = self
@@ -285,7 +297,7 @@ impl Bot {
             .await?;
         for e in &recent_entries {
             let (artist, title) = parts.get(&e.track).map_or(("?", "?"), |(a, t)| (a.as_str(), t.as_str()));
-            lines.push(format!("**{}** — {} · {}", escape(title), escape(artist), ago(e.ts)));
+            lines.push(listen_line(title, artist, e.ts));
         }
         if lines.is_empty() {
             lines.push("No listens yet.".into());
@@ -300,6 +312,55 @@ impl Bot {
         Ok(with_note(e, user.indexing_note()).into())
     }
 
+    /// `,recent` while the first import runs: the listens straight from ListenBrainz, or the import's status
+    /// when ListenBrainz can't be read either.
+    async fn recent_live(&self, user: &User, name: &str, status: Embed) -> Result<Out> {
+        let (playing, listens) = tokio::join!(self.ingest.lb.playing_now(&user.lb_name, crate::lb::Prio::Command), self.ingest.lb.recent_listens(&user.lb_name, 10));
+        let Ok(listens) = listens else { return Ok(status.into()) };
+        let mut lines = Vec::new();
+        if let Ok(Some((t, _))) = playing {
+            lines.push(now_playing_line(&t));
+        }
+        lines.extend(listens.iter().map(|(t, at)| listen_line(&t.track_name, &t.artist_name, *at)));
+        if lines.is_empty() {
+            lines.push("No listens yet.".into());
+        }
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Recent tracks for {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .description(lines.join("\n"))
+            .build();
+        Ok(with_note(e, Some(LIVE_NOTE)).into())
+    }
+
+    /// `,top` while the first import runs: ListenBrainz's own daily stats for the nearest period it has.
+    async fn top_live(&self, user: &User, name: &str, kind: Kind, days: Option<i64>, status: Embed) -> Result<Out> {
+        let (range, label) = match days {
+            Some(..=7) => ("week", "last week"),
+            Some(..=30) => ("month", "last month"),
+            Some(..=90) => ("quarter", "last quarter"),
+            Some(..=182) => ("half_yearly", "last half year"),
+            Some(..=365) => ("year", "last year"),
+            _ => ("all_time", "all time"),
+        };
+        let endpoint = match kind { Kind::Artist => "artists", Kind::Album => "release-groups", Kind::Track => "recordings" };
+        let rows = match self.ingest.lb.top_stats(&user.lb_name, endpoint, range, PAGE_SIZE as i64).await {
+            Ok(rows) if !rows.is_empty() => rows,
+            // No stats yet (a new ListenBrainz account) or ListenBrainz can't be read: the import's status says more.
+            _ => return Ok(status.into()),
+        };
+        let lines: Vec<String> = rows.iter().enumerate().map(|(i, (title, artist, plays))| {
+            let item = if kind == Kind::Artist { format!("**{}**", escape(artist)) } else { format!("**{}** — {}", escape(title), escape(artist)) };
+            format!("{}\\. {item} · {}", i + 1, count(*plays, "play"))
+        }).collect();
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label})", kind_word(kind))).url(crate::lb::profile_url(&user.lb_name)))
+            .description(lines.join("\n"))
+            .build();
+        Ok(with_note(e, Some("From ListenBrainz's stats, which it updates daily, while the history imports.")).into())
+    }
+
     /// `,topartists` / `,topalbums` / `,toptracks` — paginated text top list with period & `@user`.
     pub(crate) async fn top_list(&self, ctx: &Ctx, caller: &User, kind: Kind, arg: &str) -> Result<Out> {
         let (target_id, rest) = extract_mention(arg);
@@ -307,10 +368,13 @@ impl Bot {
             Ok(r) => r,
             Err(e) => return Ok(e.into()),
         };
+        let o = opts(&rest);
+        if let Some(card) = self.first_import(&user, &name).await {
+            return self.top_live(&user, &name, kind, o.period.as_ref().and_then(|p| p.0), card).await;
+        }
         if let Err(e) = self.ingest.refresh_for_command(&user).await {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during top list failed");
         }
-        let o = opts(&rest);
         let days = o.period.as_ref().and_then(|p| p.0);
         let label = o.period.as_ref().map_or("all time".to_owned(), |p| p.1.clone());
         self.render_top_page(ctx.discord_id, &user, &name, target_guild, kind, days, &label, 0).await
@@ -537,6 +601,9 @@ impl Bot {
 
     /// `,plays` / `,ap` / `,alp` / `,tp` — quick play count check.
     pub(crate) async fn plays_cmd(&self, ctx: &Ctx, user: &User, kind: Kind, query: Option<String>) -> Result<Out> {
+        if let Some(card) = self.first_import(user, &ctx.name).await {
+            return Ok(card.into());
+        }
         let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
         if let Err(e) = refreshed {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during plays failed");
@@ -564,6 +631,9 @@ impl Bot {
             Ok(r) => r,
             Err(e) => return Ok(e.into()),
         };
+        if let Some(card) = self.first_import(&user, &name).await {
+            return Ok(card.into());
+        }
         if let Err(e) = self.ingest.refresh_for_command(&user).await {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during profile failed");
         }

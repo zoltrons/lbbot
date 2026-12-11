@@ -490,6 +490,9 @@ impl Bot {
                 }
             }
         };
+        if let Some(card) = self.first_import(&user, &name).await {
+            return Ok(with_edit(card));
+        }
         let mut note = user.indexing_note();
         // Stored history is immediately useful while a slow upstream refresh runs.
         let mut refresh = user.indexed.then(|| {

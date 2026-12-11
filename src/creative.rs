@@ -73,6 +73,9 @@ impl Bot {
             Ok(r) => r,
             Err(e) => return Ok(Err(e.into())),
         };
+        if let Some(card) = self.first_import(&user, &name).await {
+            return Ok(Err(card.into()));
+        }
         if let Err(e) = self.ingest.refresh_for_command(&user).await {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during creative command failed");
         }

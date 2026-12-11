@@ -64,7 +64,7 @@ impl User {
 
     /// Footer note while the first import runs; replies about this account say so.
     pub fn indexing_note(&self) -> Option<&'static str> {
-        (!self.indexed).then_some("This history is still downloading, so counts may be incomplete.")
+        (!self.indexed).then_some("This history is still being imported, so its counts may be missing or incomplete.")
     }
 }
 
@@ -1218,6 +1218,24 @@ impl Db {
         ).bind(id).fetch_optional(&self.0).await?.flatten())
     }
 
+    /// The artist rows an MBID's plays are counted under: base artists with no other identity, and the exact
+    /// identities whose base isn't one of them. Read first so the counter views are filtered by id (`= ANY`):
+    /// Postgres can't push a subquery filter into their GROUP BY and totals every artist instead (60x slower in prod).
+    async fn alias_rows(db: impl sqlx::PgExecutor<'_>, mbid: &str) -> Result<(Vec<i32>, Vec<i32>)> {
+        Ok(sqlx::query_as(
+            "WITH alias_bases AS (
+                 SELECT a.id FROM artists a
+                 WHERE a.base_id IS NULL AND a.mbid = $1::uuid
+                   AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
+             ), alias_exact AS (
+                 SELECT a.id FROM artists a
+                 WHERE a.base_id IS NOT NULL AND a.mbid = $1::uuid
+                   AND a.base_id NOT IN (SELECT id FROM alias_bases)
+             )
+             SELECT ARRAY(SELECT id FROM alias_bases), ARRAY(SELECT id FROM alias_exact)",
+        ).bind(mbid).fetch_one(db).await?)
+    }
+
     /// Server WhoKnows when `guild` is given, otherwise bot-wide (private users excluded).
     #[cfg(test)]
     pub async fn who_knows(&self, kind: Kind, id: i32, guild: Option<i64>) -> Result<Vec<WkRow>> {
@@ -1227,39 +1245,32 @@ impl Db {
     /// Paginated WhoKnows; merges MBID aliases for artists and excludes server-blocked members in guilds.
     pub async fn who_knows_page(&self, kind: Kind, id: i32, guild: Option<i64>, offset: i64, limit: i64) -> Result<Vec<WkRow>> {
         if kind == Kind::Artist && let Some(mbid) = self.artist_alias_mbid(id).await? {
-            let cte = "WITH alias_bases AS (
-                     SELECT a.id FROM artists a
-                     WHERE a.base_id IS NULL AND a.mbid = $1::uuid
-                       AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
-                 ), alias_exact AS (
-                     SELECT a.id FROM artists a
-                     WHERE a.base_id IS NOT NULL AND a.mbid = $1::uuid
-                       AND a.base_id NOT IN (SELECT id FROM alias_bases)
-                 ), c AS (
+            let (bases, exact) = Self::alias_rows(&self.0, &mbid).await?;
+            let cte = "WITH c AS (
                      SELECT user_id, sum(plays)::int AS plays FROM (
-                         SELECT user_id, plays FROM artist_plays WHERE artist_id IN (SELECT id FROM alias_bases)
+                         SELECT user_id, plays FROM artist_plays WHERE artist_id = ANY($1)
                          UNION ALL
-                         SELECT user_id, plays FROM artist_identity_plays WHERE artist_id IN (SELECT id FROM alias_exact)
+                         SELECT user_id, plays FROM artist_identity_plays WHERE artist_id = ANY($2)
                      ) x GROUP BY user_id
                  )";
             return Ok(match guild {
                 Some(guild) => sqlx::query_as(AssertSqlSafe(format!(
                     "{cte}
                      SELECT u.id AS user_id, gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                     FROM c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $2
+                     FROM c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $3
                      JOIN users u ON u.id = c.user_id
-                     WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = u.id)
-                     ORDER BY c.plays DESC, u.id LIMIT $3 OFFSET $4"
+                     WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = u.id)
+                     ORDER BY c.plays DESC, u.id LIMIT $4 OFFSET $5"
                 )))
-                .bind(&mbid).bind(self.1.id(guild)).bind(limit).bind(offset).fetch_all(&self.0).await?,
+                .bind(&bases).bind(&exact).bind(self.1.id(guild)).bind(limit).bind(offset).fetch_all(&self.0).await?,
                 None => sqlx::query_as(AssertSqlSafe(format!(
                     "{cte}
                      SELECT u.id AS user_id, u.lb_name AS name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
                      FROM c JOIN users u ON u.id = c.user_id
                      WHERE NOT u.private
-                     ORDER BY c.plays DESC, u.id LIMIT $2 OFFSET $3"
+                     ORDER BY c.plays DESC, u.id LIMIT $3 OFFSET $4"
                 )))
-                .bind(&mbid).bind(limit).bind(offset).fetch_all(&self.0).await?,
+                .bind(&bases).bind(&exact).bind(limit).bind(offset).fetch_all(&self.0).await?,
             });
         }
         let (table, col) = self.selected_counter(kind, id).await?;
@@ -1303,22 +1314,14 @@ impl Db {
 
     pub async fn plays(&self, kind: Kind, id: i32, user_id: i32, global: bool) -> Result<i32> {
         if kind == Kind::Artist && let Some(mbid) = self.artist_alias_mbid(id).await? {
+            let (bases, exact) = Self::alias_rows(&self.0, &mbid).await?;
             return Ok(sqlx::query_scalar(
-                "WITH alias_bases AS (
-                     SELECT a.id FROM artists a
-                     WHERE a.base_id IS NULL AND a.mbid = $1::uuid
-                       AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
-                 ), alias_exact AS (
-                     SELECT a.id FROM artists a
-                     WHERE a.base_id IS NOT NULL AND a.mbid = $1::uuid
-                       AND a.base_id NOT IN (SELECT id FROM alias_bases)
-                 )
-                 SELECT coalesce(sum(x.plays), 0)::int FROM (
-                     SELECT plays FROM artist_plays WHERE user_id = $2 AND artist_id IN (SELECT id FROM alias_bases)
+                "SELECT coalesce(sum(x.plays), 0)::int FROM (
+                     SELECT plays FROM artist_plays WHERE user_id = $3 AND artist_id = ANY($1)
                      UNION ALL
-                     SELECT plays FROM artist_identity_plays WHERE user_id = $2 AND artist_id IN (SELECT id FROM alias_exact)
-                 ) x JOIN users u ON u.id = $2 WHERE NOT $3 OR NOT u.private",
-            ).bind(&mbid).bind(user_id).bind(global).fetch_optional(&self.0).await?.unwrap_or(0));
+                     SELECT plays FROM artist_identity_plays WHERE user_id = $3 AND artist_id = ANY($2)
+                 ) x JOIN users u ON u.id = $3 WHERE NOT $4 OR NOT u.private",
+            ).bind(&bases).bind(&exact).bind(user_id).bind(global).fetch_optional(&self.0).await?.unwrap_or(0));
         }
         let (table, col) = self.selected_counter(kind, id).await?;
         Ok(sqlx::query_scalar(AssertSqlSafe(format!("SELECT c.plays FROM {table} c JOIN users u ON u.id = c.user_id WHERE c.{col} = $1 AND u.id = $2 AND (NOT $3 OR NOT u.private)")))
@@ -1686,28 +1689,21 @@ impl Db {
                  ORDER BY a.id",
             ).bind(mbid).fetch_all(&mut *tx).await?;
             let canonical_id = alias_ids.first().copied().unwrap_or(artist_id);
+            let (bases, exact) = Self::alias_rows(&mut *tx, mbid).await?;
             let rows: Vec<WkRow> = sqlx::query_as(
-                "WITH alias_bases AS (
-                     SELECT a.id FROM artists a
-                     WHERE a.base_id IS NULL AND a.mbid = $1::uuid
-                       AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
-                 ), alias_exact AS (
-                     SELECT a.id FROM artists a
-                     WHERE a.base_id IS NOT NULL AND a.mbid = $1::uuid
-                       AND a.base_id NOT IN (SELECT id FROM alias_bases)
-                 ), c AS (
+                "WITH c AS (
                      SELECT user_id, sum(plays)::int AS plays FROM (
-                         SELECT user_id, plays FROM artist_plays WHERE artist_id IN (SELECT id FROM alias_bases)
+                         SELECT user_id, plays FROM artist_plays WHERE artist_id = ANY($1)
                          UNION ALL
-                         SELECT user_id, plays FROM artist_identity_plays WHERE artist_id IN (SELECT id FROM alias_exact)
+                         SELECT user_id, plays FROM artist_identity_plays WHERE artist_id = ANY($2)
                      ) x GROUP BY user_id
                  )
                  SELECT u.id AS user_id, gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                 FROM c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $2
+                 FROM c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $3
                  JOIN users u ON u.id = c.user_id
-                 WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = u.id)
-                 ORDER BY c.plays DESC, u.id LIMIT $3",
-            ).bind(mbid).bind(gh).bind(limit).fetch_all(&mut *tx).await?;
+                 WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = u.id)
+                 ORDER BY c.plays DESC, u.id LIMIT $4",
+            ).bind(&bases).bind(&exact).bind(gh).bind(limit).fetch_all(&mut *tx).await?;
             (canonical_id, alias_ids, rows)
         } else {
             let exact: bool = sqlx::query_scalar("SELECT base_id IS NOT NULL FROM artists WHERE id = $1")
@@ -1753,24 +1749,16 @@ impl Db {
                 true
             } else if rows.len() as i64 >= limit && rows.last().is_some_and(|r| r.plays == top_plays) {
                 let incumbent_plays: Option<i32> = if let Some(ref mbid) = mbid {
+                    let (bases, exact) = Self::alias_rows(&mut *tx, mbid).await?;
                     sqlx::query_scalar(
-                        "WITH alias_bases AS (
-                             SELECT a.id FROM artists a
-                             WHERE a.base_id IS NULL AND a.mbid = $1::uuid
-                               AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
-                         ), alias_exact AS (
-                             SELECT a.id FROM artists a
-                             WHERE a.base_id IS NOT NULL AND a.mbid = $1::uuid
-                               AND a.base_id NOT IN (SELECT id FROM alias_bases)
-                         )
-                         SELECT coalesce(sum(x.plays), 0)::int FROM (
-                             SELECT plays FROM artist_plays WHERE user_id = $3 AND artist_id IN (SELECT id FROM alias_bases)
+                        "SELECT coalesce(sum(x.plays), 0)::int FROM (
+                             SELECT plays FROM artist_plays WHERE user_id = $4 AND artist_id = ANY($1)
                              UNION ALL
-                             SELECT plays FROM artist_identity_plays WHERE user_id = $3 AND artist_id IN (SELECT id FROM alias_exact)
+                             SELECT plays FROM artist_identity_plays WHERE user_id = $4 AND artist_id = ANY($2)
                          ) x
-                         WHERE EXISTS (SELECT 1 FROM guild_members gm WHERE gm.guild_hash = $2 AND gm.user_id = $3)
-                           AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = $3)",
-                    ).bind(mbid).bind(gh).bind(*incumbent_id).fetch_optional(&mut *tx).await?
+                         WHERE EXISTS (SELECT 1 FROM guild_members gm WHERE gm.guild_hash = $3 AND gm.user_id = $4)
+                           AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = $4)",
+                    ).bind(&bases).bind(&exact).bind(gh).bind(*incumbent_id).fetch_optional(&mut *tx).await?
                 } else {
                     let exact: bool = sqlx::query_scalar("SELECT base_id IS NOT NULL FROM artists WHERE id = $1")
                         .bind(artist_id).fetch_optional(&mut *tx).await?.unwrap_or(false);

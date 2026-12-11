@@ -642,6 +642,27 @@ impl Lb {
         Ok(first_listen(&body).transpose()?.map(|(t, at, m)| (t, Some(at), m)))
     }
 
+    /// The newest `count` listens with the time each was played, straight from ListenBrainz.
+    pub async fn recent_listens(&self, user: &str, count: i64) -> Result<Vec<(TrackMetadata, i64)>> {
+        let req = self.req_query(Method::GET, &["1", "user", user, "listens"], &[("count", count)], None);
+        let mut body = self.json(req, Prio::Command).await?;
+        let listens: Vec<Listen> = serde_json::from_value(body["payload"]["listens"].take())?;
+        Ok(listens.into_iter().map(|l| (l.track_metadata, l.listened_at as i64)).collect())
+    }
+
+    /// ListenBrainz's own top list (it computes these daily): (title, artist, plays), best first; empty when
+    /// it has no stats yet. `kind` is `artists`, `release-groups` or `recordings`; `range` an LB stats range.
+    pub async fn top_stats(&self, user: &str, kind: &str, range: &str, count: i64) -> Result<Vec<(String, String, i64)>> {
+        let mut url = self.url(&["1", "stats", "user", user, kind], &[("count", count)]);
+        url.query_pairs_mut().append_pair("range", range);
+        let body = self.json(self.http.get(url), Prio::Command).await?;
+        let rows = body["payload"][kind.replace('-', "_")].as_array().cloned().unwrap_or_default();
+        Ok(rows.iter().map(|r| {
+            let title = r["release_group_name"].as_str().or(r["track_name"].as_str()).unwrap_or("");
+            (title.to_owned(), r["artist_name"].as_str().unwrap_or("?").to_owned(), r["listen_count"].as_i64().unwrap_or(0))
+        }).collect())
+    }
+
     /// The track the user is playing now, with its MusicBrainz mapping.
     pub async fn playing_now(&self, user: &str, prio: Prio) -> Result<Option<(TrackMetadata, Value)>> {
         let body = self.json(self.req(Method::GET, &["1", "user", user, "playing-now"], None), prio).await?;
@@ -1078,6 +1099,16 @@ fn is_mzstatic_url(url: &Url) -> bool {
 }
 
 /// The first listen of a `playing-now` or `listens` payload, with its time and mapping.
+/// ListenBrainz (or another service the bot reads) is down, slow, rate limiting or behind its bot check:
+/// trying again later helps, unlike a bug.
+pub fn unavailable(error: &anyhow::Error) -> bool {
+    error.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_timeout() || e.is_connect() || e.status().is_some_and(|s| s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS)
+        }) || matches!(c.to_string().as_str(), m if m.contains("returned non-json"))
+    })
+}
+
 fn first_listen(body: &Value) -> Option<Result<(TrackMetadata, i64, Value)>> {
     body["payload"]["listens"].get(0).map(|l| {
         serde_json::from_value::<Listen>(l.clone())
@@ -1485,6 +1516,23 @@ pub(crate) mod tests {
     }
 
     const COUNT: &str = r#"{"payload":{"count":5}}"#;
+
+    #[tokio::test]
+    async fn top_stats_reads_listenbrainz_stats_and_their_absence() -> anyhow::Result<()> {
+        // Trimmed from the examples in ListenBrainz's stats_api.py.
+        let (addr, server) = fake_lb(&[
+            (200, 20, r#"{"payload":{"release_groups":[{"artist_name":"The Weeknd","listen_count":381,"release_group_name":"After Hours"}],"count":1,"range":"month"}}"#),
+            (200, 20, r#"{"payload":{"recordings":[{"artist_name":"The Fray","listen_count":23,"track_name":"How to Save a Life"}]}}"#),
+            (204, 20, ""),
+        ]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        assert_eq!(lb.top_stats("u", "release-groups", "month", 15).await?, [("After Hours".into(), "The Weeknd".into(), 381)]);
+        assert_eq!(lb.top_stats("u", "recordings", "week", 15).await?, [("How to Save a Life".into(), "The Fray".into(), 23)]);
+        assert!(lb.top_stats("u", "artists", "all_time", 15).await?.is_empty());
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(paths[0], "/1/stats/user/u/release-groups?count=15&range=month");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn canceled_musicbrainz_wait_does_not_reserve_a_slot() -> anyhow::Result<()> {

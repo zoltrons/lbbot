@@ -1303,7 +1303,7 @@ impl Bot {
         // Each /login downloads the full history once; the token is deleted when that finishes.
         self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), ctx.received, Some(guard), notification);
         let mut text = format!(
-            "Connected as **{}**. Your full history is downloading as a ListenBrainz export. Large accounts can take a few minutes. You'll get a message when it's done and your token has been deleted.",
+            "Connected as **{}**. ListenBrainz now prepares an export of your full history, which the bot then imports. This usually takes a few minutes, longer for large accounts or when ListenBrainz is busy. You'll get a message when it's done and your token has been deleted.\n\nUntil then `/np`, `/recent` and `/top` show your listens straight from ListenBrainz, and `/update` shows how far the import is.",
             escape(&lb_name),
         );
         if ctx.guild.is_none() {
@@ -1336,7 +1336,10 @@ impl Bot {
                     "Your history is downloaded: **{n}** listens.{note} Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
                 ),
                 Ok(None) => return,
-                Err(_) => "Your history import could not be verified or completed. Use `/update` to retry. Your encrypted token is still stored for the retry. Use `/remove` to delete your account data.".to_owned(),
+                Err(e) => format!(
+                    "Your history import could not be verified or completed.{} Use `/update` to retry. Your encrypted token is still stored for the retry. Use `/remove` to delete your account data.",
+                    crate::ingest::failure_reason(&e).map(|why| format!(" {why}")).unwrap_or_default(),
+                ),
             };
             let card = card(&reply(text), &[]);
             let sent = if let Some(token) = interaction_token.filter(|_| received.elapsed() < std::time::Duration::from_secs(14 * 60)) {
@@ -1528,7 +1531,11 @@ impl Bot {
             .color(accent)
             .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(&user.lb_name)))
             .description(desc)
-            .footer(EmbedFooterBuilder::new(np_footer(plays?)));
+            .footer(EmbedFooterBuilder::new(if !user.indexed && user.stored_rows() == 0 {
+                "Play counts appear once the history import finishes.".to_owned()
+            } else {
+                np_footer(plays?)
+            }));
         let components = artist_id.ok().flatten().map(|id| vec![crate::social::np_wk_button(id)]).unwrap_or_default();
         Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
     }
@@ -1589,16 +1596,17 @@ impl Bot {
                     if user.lb_token.is_none() {
                         return Ok(reply("Run `/login` again to download your history."));
                     }
+                    let status = self.ingest.import_status(user.id).map(|s| format!("\n{s}")).unwrap_or_default();
                     let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
-                        return Ok(reply("A completion notification for your history import is already scheduled."));
+                        return Ok(reply(format!("Your history is being imported; a message comes when it finishes.{status}")));
                     };
                     let guard = self.ingest.claim(user.discord_hash);
                     let restarted = guard.is_some();
                     self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, guard, notification);
                     return Ok(reply(if restarted {
-                        "Restarted the download of your history. You'll get a DM when it finishes."
+                        "Restarted the import of your history. You'll get a DM when it finishes.".to_owned()
                     } else {
-                        "Your history is downloading now. You'll get a DM when it finishes."
+                        format!("Your history is being imported now. You'll get a DM when it finishes.{status}")
                     }));
                 }
                 if self.ingest.is_busy(user.discord_hash) {
@@ -1932,7 +1940,12 @@ pub(crate) fn escape(s: &str) -> String {
 
 fn error_reply(e: anyhow::Error) -> Embed {
     tracing::error!(error = %redacted(e.as_ref()), "command failed");
-    EmbedBuilder::new().color(ERROR_COLOR).description("Something went wrong. Try again in a bit.").build()
+    let text = if crate::lb::unavailable(&e) {
+        "ListenBrainz isn't answering right now: it may be busy or down. Nothing was lost; try again in a minute."
+    } else {
+        "Something went wrong. Try again in a bit."
+    };
+    EmbedBuilder::new().color(ERROR_COLOR).description(text).build()
 }
 
 /// np's text: the track (linked when its page is known), the artist and album, and when a past listen was played.
@@ -2389,7 +2402,7 @@ pub(crate) mod tests {
         let user = db.user_by_discord(ctx.discord_id).await?.unwrap();
         for _ in 0..3 {
             let out = bot.run_embed(&ctx, user.clone(), Cmd::Update).await?;
-            assert!(out.description.unwrap().contains("already scheduled"));
+            assert!(out.description.unwrap().contains("a message comes when it finishes"));
         }
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server).await???;
@@ -2471,7 +2484,7 @@ pub(crate) mod tests {
             assert!(out.description.unwrap().contains("You'll get a DM"));
             for _ in 0..3 {
                 let out = bot.run_embed(&ctx, db.user(id).await?, Cmd::Update).await?;
-                assert!(out.description.unwrap().contains("already scheduled"));
+                assert!(out.description.unwrap().contains("a message comes when it finishes"));
             }
             release.send(()).unwrap();
             let running = existing.map(|guard| {

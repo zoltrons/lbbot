@@ -28,6 +28,60 @@ const EXPORT_POLL_BUDGET: Duration = Duration::from_secs(2 * 3600);
 const EXPORT_DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
 const EXPORT_VERIFICATION_BUDGET: Duration = Duration::from_secs(60);
 
+/// Where a running full import is, for the user to see (`Ingest::import_status`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Requesting,
+    Preparing,
+    Queued,
+    Downloading,
+    Reading,
+    Verifying,
+    /// The last attempt failed; the next starts at this time.
+    Retrying(i64, &'static str),
+}
+
+impl Phase {
+    fn describe(self) -> String {
+        match self {
+            Phase::Requesting => "asking ListenBrainz for an export of the history".into(),
+            Phase::Preparing => "ListenBrainz is preparing the export (usually the longest step)".into(),
+            Phase::Queued => "waiting for other imports to finish".into(),
+            Phase::Downloading => "downloading the export".into(),
+            Phase::Reading => "reading the listens".into(),
+            Phase::Verifying => "checking the import against ListenBrainz's listen count".into(),
+            Phase::Retrying(at, why) => format!("trying again <t:{at}:R> after a failed attempt ({})", why.trim_end_matches('.')),
+        }
+    }
+}
+
+/// ListenBrainz refused the user's token: retrying can't help.
+fn token_refused(error: &anyhow::Error) -> bool {
+    let status = error.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()).and_then(reqwest::Error::status);
+    matches!(status, Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN))
+}
+
+/// The account was deleted (`/remove`) while its import waited: nobody is left to retry for or to tell.
+fn account_gone(error: &anyhow::Error) -> bool {
+    error.chain().any(|c| matches!(c.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound)))
+}
+
+/// Why an import failed, in words for the user; `None` when the cause isn't one they can act on.
+pub fn failure_reason(error: &anyhow::Error) -> Option<&'static str> {
+    let text = format!("{error:#}");
+    if token_refused(error) {
+        Some("ListenBrainz rejected the token, perhaps because it was reset. Copy the current **User token** from your ListenBrainz settings and run `/login` again.")
+    } else if text.contains("still pending after") {
+        Some("ListenBrainz didn't finish preparing the export within 2 hours.")
+    } else if text.contains("missing listens") {
+        Some("The export had fewer listens than ListenBrainz's own count.")
+    } else if crate::lb::unavailable(error) {
+        Some("ListenBrainz couldn't be reached.")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncStatus {
     /// ListenBrainz reports as many rows as are stored.
@@ -73,6 +127,11 @@ pub struct Ingest {
     /// The rest wait their turn in order, so many logins at once don't spike memory and disk.
     heavy: Semaphore,
     idle: tokio::sync::Notify,
+    /// Running full imports by user id: the phase and when the import started.
+    progress: Mutex<HashMap<i32, (Phase, i64)>>,
+    /// A failed full import is tried this many more times, this far apart, before the user hears it failed.
+    /// Off in tests, whose fake servers answer one attempt.
+    retry: (u32, Duration),
 }
 
 /// Removes the user from the busy set when the work ends.
@@ -86,7 +145,7 @@ impl Drop for BusyGuard {
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new() })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new(), progress: Mutex::default(), retry: (if cfg!(test) { 0 } else { 2 }, Duration::from_secs(10 * 60)) })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -131,13 +190,62 @@ impl Ingest {
         });
     }
 
-    /// Hold the same claim from account changes through the import.
-    pub(crate) async fn index_now(&self, user_id: i32, _guard: BusyGuard) -> Result<Option<i32>> {
-        let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET).await;
+    /// Hold the same claim from account changes through the import. Failures that a later attempt can fix
+    /// (ListenBrainz down, a slow or failed export) are retried before they are reported.
+    pub(crate) async fn index_now(self: &Arc<Self>, user_id: i32, mut guard: BusyGuard) -> Result<Option<i32>> {
+        let discord_hash = guard.1;
+        self.progress.lock().unwrap().insert(user_id, (Phase::Requesting, crate::hist::now()));
+        let mut retries = 0;
+        let result = loop {
+            let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET).await;
+            match result {
+                Err(e) if retries < self.retry.0 && !token_refused(&e) && !account_gone(&e) => {
+                    retries += 1;
+                    tracing::warn!(user_id, retries, error = %crate::bot::redacted(e.as_ref()), "index failed, retrying");
+                    let at = crate::hist::now() + self.retry.1.as_secs() as i64;
+                    self.set_phase(user_id, Phase::Retrying(at, failure_reason(&e).unwrap_or("An unexpected error stopped it.")));
+                    // The claim is free while waiting, so `/remove` isn't blocked by a retry. A deleted account ends
+                    // the wait within seconds, freeing its notification for a new `/login`.
+                    drop(guard);
+                    let wake = tokio::time::Instant::now() + self.retry.1;
+                    while tokio::time::Instant::now() < wake {
+                        tokio::time::sleep_until(wake.min(tokio::time::Instant::now() + Duration::from_secs(10))).await;
+                        if matches!(self.db.user(user_id).await, Err(ref e) if account_gone(e)) {
+                            self.progress.lock().unwrap().remove(&user_id);
+                            return Ok(None);
+                        }
+                    }
+                    // Whoever holds the claim now (a refused `/login`, `/remove`, another import) is waited out: an
+                    // import that finished leaves the account indexed and a deleted one is `account_gone` below.
+                    guard = loop {
+                        self.wait_until_idle(discord_hash).await;
+                        if let Some(claimed) = self.claim(discord_hash) {
+                            break claimed;
+                        }
+                    };
+                }
+                Err(e) if account_gone(&e) => break Ok(None),
+                result => break result,
+            }
+        };
+        drop(guard);
+        self.progress.lock().unwrap().remove(&user_id);
         if let Err(e) = &result {
             tracing::error!(user_id, error = %crate::bot::redacted(e.as_ref()), "index failed");
         }
         result
+    }
+
+    fn set_phase(&self, user_id: i32, phase: Phase) {
+        if let Some(entry) = self.progress.lock().unwrap().get_mut(&user_id) {
+            entry.0 = phase;
+        }
+    }
+
+    /// A running full import's phase and start, as a sentence; `None` when none is running.
+    pub fn import_status(&self, user_id: i32) -> Option<String> {
+        let (phase, started) = *self.progress.lock().unwrap().get(&user_id)?;
+        Some(format!("Step: {}. Started <t:{started}:R>.", phase.describe()))
     }
 
     async fn index(&self, user_id: i32, export_budget: Duration, verification_budget: Duration) -> Result<Option<i32>> {
@@ -151,6 +259,7 @@ impl Ingest {
         let export_id = match user.export_id {
             Some(id) => id,
             None => {
+                self.set_phase(user_id, Phase::Requesting);
                 self.db.begin_export_request(user_id).await?;
                 let id = tokio::time::timeout_at(export_deadline, self.lb.export(&token, user.export_requested_at))
                     .await.context("export lookup or creation exceeded its deadline")??;
@@ -158,13 +267,17 @@ impl Ingest {
                 id
             }
         };
+        self.set_phase(user_id, Phase::Preparing);
         self.wait_export(
             &token, export_id, user_id, user.export_id.is_none() && user.export_requested_at.is_none(),
             export_deadline,
         ).await?;
+        self.set_phase(user_id, Phase::Queued);
         let _permit = self.heavy.acquire().await?;
+        self.set_phase(user_id, Phase::Downloading);
         let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(&token, export_id, user_id))
             .await.context("export download exceeded its time budget")??;
+        self.set_phase(user_id, Phase::Reading);
         let mut entries = match self.import_archive(archive).await {
             Ok(entries) => entries,
             Err(error) if error.is::<InvalidExport>() => {
@@ -173,6 +286,7 @@ impl Ingest {
             }
             Err(error) => return Err(error),
         };
+        self.set_phase(user_id, Phase::Verifying);
         let verification = tokio::time::timeout(
             verification_budget, self.verify_import(&user, &mut entries),
         ).await.context("export verification exceeded its time budget")?;
@@ -1351,6 +1465,97 @@ mod tests {
         assert_eq!(db.user(id).await?.counting_version, 0);
         db.delete_user(id).await?;
         Ok(())
+    }
+
+    type Server = tokio::task::JoinHandle<Vec<(tokio::time::Instant, String)>>;
+    type Task = tokio::task::JoinHandle<anyhow::Result<Option<i32>>>;
+
+    /// An account waiting on export 42, its import running with retries `delay` apart, against a fake ListenBrainz.
+    async fn retrying_import(
+        url: &str, responses: &'static [(u16, u32, &'static str)], discord_id: i64, delay: std::time::Duration,
+    ) -> anyhow::Result<(crate::db::Db, std::sync::Arc<super::Ingest>, i32, i64, Server, Task)> {
+        let (addr, server) = crate::lb::tests::fake_lb(responses).await;
+        let db = crate::db::connect(url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(discord_id, &format!("export-retry-{discord_id}"), "token").await?;
+        db.set_export_id(id, Some(42)).await?;
+        let mut ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        std::sync::Arc::get_mut(&mut ingest).unwrap().retry = (2, delay);
+        let hash = db.user(id).await?.discord_hash;
+        let guard = ingest.claim(hash).unwrap();
+        let task = tokio::spawn({
+            let ingest = ingest.clone();
+            async move { ingest.index_now(id, guard).await }
+        });
+        Ok((db, ingest, id, hash, server, task))
+    }
+
+    /// The claim the first failed attempt frees for its wait, as `/login` or `/remove` would take it.
+    async fn take_freed_claim(ingest: &std::sync::Arc<super::Ingest>, hash: i64) -> super::BusyGuard {
+        let take = async {
+            loop {
+                if let Some(guard) = ingest.claim(hash) { return guard }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), take).await.expect("the failed attempt never freed the claim for its wait")
+    }
+
+    /// The export failed (worth another try); the retry finds the token revoked (not worth one).
+    const FAILED_THEN_REVOKED: &[(u16, u32, &str)] =
+        &[(200, 20, r#"{"export_id":42,"status":"failed"}"#), (401, 20, r#"{"error":"invalid token"}"#)];
+
+    #[tokio::test]
+    async fn failed_import_is_retried_until_listenbrainz_refuses_the_token() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let (db, ingest, id, _, server, task) = retrying_import(&url, FAILED_THEN_REVOKED, 103, std::time::Duration::ZERO).await?;
+        let error = task.await?.unwrap_err();
+        assert!(super::failure_reason(&error).unwrap().contains("rejected the token"));
+        assert!(ingest.import_status(id).is_none());
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, path)| path).collect();
+        assert_eq!(paths, ["/1/export/42", "/1/export/list"]);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_waits_for_whoever_holds_the_claim() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        // A wait long enough that the test surely takes the claim first, even on a loaded machine.
+        let (db, ingest, id, hash, server, task) = retrying_import(&url, FAILED_THEN_REVOKED, 104, std::time::Duration::from_secs(1)).await?;
+        let held = take_freed_claim(&ingest, hash).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!task.is_finished(), "the retry gave up instead of waiting for the claim");
+        assert!(ingest.import_status(id).unwrap().contains("trying again"));
+        drop(held);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), task).await??.unwrap_err();
+        assert!(super::failure_reason(&error).unwrap().contains("rejected the token"));
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, path)| path).collect();
+        assert_eq!(paths, ["/1/export/42", "/1/export/list"]);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_the_account_ends_the_retry_wait() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let failed = &[(200, 20, r#"{"export_id":42,"status":"failed"}"#)];
+        let (db, ingest, id, hash, server, task) = retrying_import(&url, failed, 105, std::time::Duration::from_secs(600)).await?;
+        // `/remove` during the 10-minute wait: the claim is free, and the import stops without telling anyone.
+        let removing = take_freed_claim(&ingest, hash).await;
+        db.delete_user(id).await?;
+        drop(removing);
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(15), task).await??.ok(), Some(None));
+        assert!(ingest.import_status(id).is_none());
+        assert_eq!(server.await?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failure_reasons_name_what_the_user_can_do() {
+        assert!(super::failure_reason(&anyhow::anyhow!("export 42 still pending after 2h")).unwrap().contains("2 hours"));
+        let html = anyhow::anyhow!("expected value").context("listenbrainz 200 OK returned non-json");
+        assert!(crate::lb::unavailable(&html) && super::failure_reason(&html).unwrap().contains("couldn't be reached"));
+        assert!(super::failure_reason(&anyhow::anyhow!("bug")).is_none());
     }
 
     #[tokio::test]

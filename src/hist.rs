@@ -287,6 +287,33 @@ pub(crate) fn since(o: &Opts, default_days: Option<i64>, default_label: &str) ->
 }
 
 impl Bot {
+    /// The import is still running for an account with nothing stored yet. Commands that count the stored
+    /// history answer with this instead of an empty card; `None` once anything is stored.
+    pub(crate) async fn first_import(&self, user: &User, name: &str) -> Option<Embed> {
+        if user.indexed || user.stored_rows() > 0 {
+            return None;
+        }
+        let mut text = match self.ingest.import_status(user.id) {
+            Some(status) => format!(
+                "**{}**'s history is still being imported from ListenBrainz, so there is nothing to count yet.\n{status}",
+                escape(name),
+            ),
+            None if self.ingest.is_busy(user.discord_hash) => {
+                format!("**{}**'s history is still being imported from ListenBrainz, so there is nothing to count yet.", escape(name))
+            }
+            None if user.lb_token.is_some() => {
+                return Some(reply(format!("**{}**'s history import stopped before it finished. `/update` from that account restarts it.", escape(name))));
+            }
+            None => return Some(reply("This history hasn't been imported. Run `/login` to import it.")),
+        };
+        let count = self.ingest.lb.listen_count(&user.lb_name, crate::lb::Prio::Command);
+        if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), count).await {
+            text.push_str(&format!("\nListenBrainz has **{}** listens to import.", crate::bot::num(n)));
+        }
+        text.push_str("\nA message comes when it's done. Until then `/np`, `/recent` and `/top` show listens straight from ListenBrainz.");
+        Some(reply(text))
+    }
+
     pub(crate) async fn hist(&self, ctx: &Ctx, user: &User, cmd: Hc, kind: Kind, arg: &str) -> Result<Out> {
         let note = user.indexing_note();
         // The server iceberg reads the members' counters, not this user's history.
@@ -305,6 +332,10 @@ impl Bot {
             let Some(other) = self.db().user_by_discord(id).await? else { return Ok(member_missing().into()) };
             if other.id == user.id {
                 return Ok(reply("That's you. Mention someone else.").into());
+            }
+            // Only the caller: whether the mentioned account is importing is theirs to know (see `load_member`).
+            if let Some(card) = self.first_import(user, &ctx.name).await {
+                return Ok(card.into());
             }
             let (r1, r2) = tokio::join!(self.ingest.refresh_for_command(user), self.ingest.refresh_for_command(&other));
             if let Err(e) = r1 {
@@ -343,6 +374,9 @@ impl Bot {
         };
         let user = &target_user;
         let arg = cleaned_arg.as_str();
+        if let Some(card) = self.first_import(user, &target_ctx.name).await {
+            return Ok(card.into());
+        }
         let note = user.indexing_note();
         if let Err(e) = self.ingest.refresh_for_command(user).await {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during history command failed");
