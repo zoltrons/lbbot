@@ -349,13 +349,18 @@ impl Ingest {
 
     /// Refresh public listens and check the total as a signal for changes behind the cursor.
     pub async fn sync(self: &Arc<Self>, user: &User) -> Result<(usize, SyncStatus)> {
+        self.sync_with_priority(user, Prio::Command).await
+    }
+
+    async fn sync_with_priority(self: &Arc<Self>, user: &User, prio: Prio) -> Result<(usize, SyncStatus)> {
         let Some(_guard) = self.claim(user.discord_hash) else { return Ok((0, SyncStatus::Unverified)) };
+        self.recent.invalidate(&user.id);
         let mut added = 0;
         for _ in 0..2 {
             let Some(fresh) = self.db.indexed_account(user).await? else { return Ok((added, SyncStatus::Unverified)) };
-            let before = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
+            let before = self.lb.listen_count(&fresh.lb_name, prio).await?;
             let (entries, complete) = self.read_pages(
-                &fresh.lb_name, incremental_cursor(&fresh), fresh.export_boundary_verified, Prio::Command,
+                &fresh.lb_name, incremental_cursor(&fresh), fresh.export_boundary_verified, prio,
                 Some(tokio::time::Instant::now() + SCHEDULED_FETCH_LIMIT), &mut None, MAX_INCREMENTAL_PAGES,
             ).await;
             added += self.store_new(fresh.id, entries).await?;
@@ -370,22 +375,22 @@ impl Ingest {
             }
             let local = self.db.user(user.id).await?;
             let page = if local.stored_rows() != 0 || before != 0 {
-                self.lb.newest_listen_page(&fresh.lb_name, Prio::Command, &mut None).await?
+                self.lb.newest_listen_page(&fresh.lb_name, prio, &mut None).await?
             } else {
                 Vec::new()
             };
-            let after = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
+            let after = self.lb.listen_count(&fresh.lb_name, prio).await?;
             if before == after {
                 if let Some(status) = self.check_recent(&local, after, page).await? {
                     return Ok((added, status));
                 }
-                self.mark_recent(fresh.id);
                 let stored = local.stored_rows();
                 let status = match after.cmp(&stored) {
                     std::cmp::Ordering::Equal => SyncStatus::Current,
                     std::cmp::Ordering::Greater => SyncStatus::MissingRows,
                     std::cmp::Ordering::Less => SyncStatus::DeletedRows(stored - after),
                 };
+                if status == SyncStatus::Current { self.mark_recent(fresh.id); }
                 return Ok((added, status));
             }
         }
@@ -876,8 +881,10 @@ impl Ingest {
         if !user.indexed || user.counting_version >= crate::db::COUNTING_VERSION {
             return Ok(None);
         }
-        // A login, update or removal running for this account goes first; the next start rebuilds it.
+        // Re-read the account under the claim in case a new login completed during lookup.
         let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
+        let Some(user) = self.db.indexed_account(&user).await? else { return Ok(None) };
+        if user.counting_version >= crate::db::COUNTING_VERSION { return Ok(None); }
         let _permit = self.heavy.acquire().await?;
         // Paging a long history takes minutes and the account may scrobble meanwhile, which only adds rows; LB's
         // counter runs a little behind the rows it returns, so the rows must at least reach the starting count.
@@ -908,16 +915,30 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
             }
         };
         let total = users.len();
-        let (completed, added) = ingest.refresh_users(users).await;
+        let (completed, added) = ingest.refresh_users(users, morning).await;
         tracing::info!(users = total, completed, added, "refreshed listens");
     }
 }
 
 impl Ingest {
-    async fn refresh_users(self: &Arc<Self>, users: Vec<User>) -> (usize, usize) {
+    async fn refresh_users(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize) {
         let updates = stream::iter(users).map(|user: User| {
             let ingest = self;
-            async move { (user.id, ingest.update(&user, Prio::Background).await) }
+            async move {
+                let result = if check_edits {
+                    match ingest.sync_with_priority(&user, Prio::Background).await {
+                        Ok((added, SyncStatus::Current | SyncStatus::Reconciled)) => Ok(Refresh::Complete(added)),
+                        Ok((added, status)) => {
+                            tracing::debug!(user_id = user.id, ?status, "daily history check incomplete");
+                            Ok(Refresh::TimedOut { added, last_failure: None })
+                        }
+                        Err(error) => Ok(Refresh::Failed { added: 0, error }),
+                    }
+                } else {
+                    ingest.update(&user, Prio::Background).await
+                };
+                (user.id, result)
+            }
         }).buffer_unordered(3);
         finish_refreshes(updates).await
     }
@@ -1172,7 +1193,7 @@ mod tests {
         lb.listen_count("warm", crate::lb::Prio::Command).await?;
         let ingest = super::Ingest::new(db.clone(), lb);
         let users = vec![db.user(one).await?, db.user(two).await?];
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), ingest.refresh_users(users)).await?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), ingest.refresh_users(users, false)).await?;
         assert_eq!(result, (2, 0));
         server.await??;
         db.delete_user(one).await?;
@@ -1292,7 +1313,7 @@ mod tests {
             users.push(db.user(id).await?);
         }
         let ingest = super::Ingest::new(db.clone(), lb);
-        let result = ingest.refresh_users(users.clone()).await;
+        let result = ingest.refresh_users(users.clone(), false).await;
         for user in users {
             db.delete_user(user.id).await?;
         }
@@ -1433,6 +1454,28 @@ mod tests {
         let _guard = ingest.claim(user.discord_hash).expect("account deletion can acquire the lock");
         db.delete_user(id).await?;
         assert!(db.user_by_discord(discord).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn morning_refresh_replaces_a_deleted_listen_even_with_unchanged_total() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(91372, "morning-edit", "tok").await?;
+        db.store(id, db.intern(&[listen(100, 1), listen(200, 2)]).await?, true).await?;
+        db.finish_index(id).await?;
+        const COUNT: &str = r#"{"payload":{"count":2}}"#;
+        const EDGE: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"A","track_name":"T2"}}]}}"#;
+        const RECENT: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"A","track_name":"T2"}},{"listened_at":120,"track_metadata":{"artist_name":"A","track_name":"T3"}}]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[
+            (200, 20, COUNT), (200, 19, EDGE), (200, 18, RECENT), (200, 17, COUNT),
+        ]).await;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
+        ingest.mark_recent(id);
+        ingest.refresh_users(vec![db.user(id).await?], true).await;
+        assert_eq!(db.raw_since(id, 0).await?.iter().map(|e| e.ts).collect::<Vec<_>>(), [120, 200]);
+        assert_eq!(server.await?.len(), 4);
+        db.delete_user(id).await?;
         Ok(())
     }
 
