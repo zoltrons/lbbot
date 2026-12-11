@@ -1598,6 +1598,7 @@ impl Db {
 
     pub async fn replace_members(&self, guild: i64, members: Vec<(i64, String)>) -> Result<()> {
         let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(self.1.id(guild)).execute(&mut *tx).await?;
         let hashed: Vec<(i64, &str)> = members.iter().map(|(id, name)| (self.1.id(*id), name.as_str())).collect();
         let ids: Vec<i64> = hashed.iter().map(|(id, _)| *id).collect();
         sqlx::query("DELETE FROM guild_members gm WHERE gm.guild_hash = $1 AND NOT EXISTS (
@@ -1624,6 +1625,7 @@ impl Db {
 
     pub async fn remove_member(&self, guild: i64, discord_id: i64) -> Result<()> {
         let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(self.1.id(guild)).execute(&mut *tx).await?;
         let gh = self.1.id(guild);
         let dh = self.1.id(discord_id);
         sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1 AND user_id = (SELECT id FROM users WHERE discord_hash = $2)")
@@ -1636,6 +1638,7 @@ impl Db {
     /// The bot was removed from a server: drop its member list, crowns, blocks and prefix.
     pub async fn forget_guild(&self, guild: i64) -> Result<()> {
         let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(self.1.id(guild)).execute(&mut *tx).await?;
         let gh = self.1.id(guild);
         sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM guild_blocks WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;

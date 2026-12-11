@@ -1715,6 +1715,11 @@ impl Bot {
         }
         // The refresh only adds listens, so it runs beside the LB call that names the subject.
         let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
+        let ready = matches!(refreshed, Ok(Some(_)));
+        if !ready && kind == Kind::Artist && guild.is_some() {
+            // Even a zero-add refresh can make the next pass eligible to award a crown.
+            crate::later::defer(async { true });
+        }
         if let Err(e) = refreshed {
             tracing::warn!(error = %redacted(e.as_ref()), "update during wk failed");
         }
@@ -1746,12 +1751,13 @@ impl Bot {
         if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
             return Ok(crate::hist::roster_pending().into());
         }
+        let indexing_note = indexing_note.or_else(|| (!ready).then_some("Showing cached counts while the refresh is incomplete."));
         let mut art = art;
         if kind == Kind::Artist && art.cover.is_none() {
             art.cover = crate::lb::cover_url(&now.1);
         }
         let counts = async {
-            if kind == Kind::Artist && !global && let Some(g) = guild {
+            if ready && kind == Kind::Artist && !global && let Some(g) = guild {
                 let ((rows, crown), own) = tokio::try_join!(
                     self.checked_crown(g, id),
                     self.db().plays_in_scope(kind, id, user.id, guild, global),

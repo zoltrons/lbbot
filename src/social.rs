@@ -227,8 +227,10 @@ impl Bot {
             return Ok(reply(format!("Server WhoKnows only works in servers. Use {} for global.", self.cmd_mention("gwk"))).into());
         }
         let offset = (page * PAGE_SIZE) as i64;
+        let check_crown = kind == Kind::Artist && !global && page == 0;
+        let ready = !check_crown || matches!(self.ingest.refresh_for_command(user).await, Ok(Some(_)));
         let counts = async {
-            if kind == Kind::Artist && !global && page == 0 && let Some(g) = guild {
+            if check_crown && ready && let Some(g) = guild {
                 let ((rows, crown), own) = tokio::try_join!(
                     self.checked_crown(g, entity_id),
                     self.db().plays_in_scope(kind, entity_id, user.id, guild, global),
@@ -267,7 +269,9 @@ impl Bot {
         let pages = listeners.div_ceil(PAGE_SIZE).max(1);
         let embed = self
             .who_knows_embed_paged(
-                user, kind, own, global, ctx, &title, &rows, tags, user.indexing_note(), page, pages, crown.as_ref(),
+                user, kind, own, global, ctx, &title, &rows, tags,
+                user.indexing_note().or_else(|| (!ready).then_some("Showing cached counts while the refresh is incomplete.")),
+                page, pages, crown.as_ref(),
             )
             .color(accent);
         let components = if pages > 1 {
