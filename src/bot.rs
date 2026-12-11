@@ -1742,9 +1742,10 @@ impl Bot {
         Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
     }
 
-/// The listen's mapping with the Spotify ids its player sent (`spotify_album`, `spotify_artist`), for the art.
+/// The listen's mapping with the Spotify ids its player sent (`spotify_album`, `spotify_artist`) and the release it
+/// said it played (`played_release`: the mapping's own `release_mbid` is the recording's canonical one), for the art.
 pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> Value {
-    for (key, id) in [("spotify_album", &t.spotify_album), ("spotify_artist", &t.spotify_artist)] {
+    for (key, id) in [("spotify_album", &t.spotify_album), ("spotify_artist", &t.spotify_artist), ("played_release", &t.release_mbid)] {
         let Some(id) = id.as_deref().filter(|s| !s.is_empty()) else { continue };
         if mapping.is_null() {
             mapping = serde_json::json!({});
@@ -2251,7 +2252,7 @@ pub(crate) mod tests {
         });
         let user = db.upsert_user(9150, "quick-enrich", "token").await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 9150, guild: None, name: "Quick".into() };
-        let cover = format!("coverartarchive.org/release/{release}/7-1200.jpg");
+        let cover = format!("archive.org/download/mbid-{release}/mbid-{release}-7_thumb1200.jpg");
         let card = |out: &Out| serde_json::to_string(&out.card()).unwrap();
 
         let (first, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None }).await;

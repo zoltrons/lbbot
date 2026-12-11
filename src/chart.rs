@@ -39,7 +39,7 @@ use crate::{
     draw::{FALLBACK, SANS, xml},
     hist::{capitalized, kind_word, mention, now, with_note},
     history::Entry,
-    lb::cover_url,
+    lb::{cover_url, thumb},
     names::{album_key, album_match_key},
     stats::{self, DAY},
 };
@@ -898,8 +898,9 @@ fn persist_album_cover(ingest: &crate::ingest::Ingest, album_id: Option<i32>, ur
 
 impl ChartCache {
     /// fmbot's card accent: the average colour of a cover a chart already downloaded; cards download nothing.
+    /// Charts hold covers under their thumbnail URL (`thumb`): a Cover Art Archive cover is under its 250 or 500px copy.
     pub(crate) fn cached_accent(&self, url: &str) -> Option<u32> {
-        self.covers.cached_color(url).and_then(accent_rgb)
+        [url.to_owned(), thumb(url, 250), thumb(url, 500)].iter().find_map(|u| self.covers.cached_color(u)).and_then(accent_rgb)
     }
 }
 
@@ -1106,12 +1107,11 @@ fn chart_covers<'a>(
     let group_front = group_id.and_then(|id| crate::names::uuid(&Value::String(id.to_owned())))
         .map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"));
     let page_cover = if page_is_album {
-        cover_url(release).or_else(|| crate::names::uuid(&release["mbid"])
-            .map(|id| format!("https://coverartarchive.org/release/{id}/front-1200")))
+        cover_url(release).or_else(|| crate::lb::release_front(&release["mbid"]))
     } else {
         None
     };
-    let lookup_cover = if lookup_is_album { cover_url(mapping) } else { None };
+    let lookup_cover = if lookup_is_album { cover_url(mapping).or_else(|| crate::lb::release_front(&mapping["release_mbid"])) } else { None };
     let mut covers = [group_cover, page_cover, lookup_cover, group_front];
     if kind == Kind::Track && has_cover_id(mapping) && !has_cover_id(release) {
         covers.swap(1, 2);
@@ -2087,6 +2087,27 @@ mod tests {
     }
 
     #[test]
+    fn card_accents_find_the_cover_a_chart_holds_under_its_thumbnail_url() {
+        let cache = ChartCache::default();
+        let mut red = Pixmap::new(4, 4).unwrap();
+        red.fill(Color::from_rgba8(255, 0, 0, 255));
+        let held = |url: String| {
+            let entry = CoverEntry::default();
+            let source = CoverSource { kind: "image/png".into(), bytes: Vec::new(), tile: std::sync::Mutex::new(Some((4, CoverImage::new(red.clone(), 4)))), resize: Default::default() };
+            assert!(entry.result.set((std::time::Instant::now(), CoverResult::Image(Arc::new(source)))).is_ok());
+            cache.covers.0.lock().unwrap().insert(url, Arc::new(entry));
+        };
+        let caa = "https://coverartarchive.org/release/00000000-0000-0000-0000-000000000001/5-1200.jpg";
+        assert_eq!(cache.cached_accent(caa), None);
+        held(thumb(caa, 300));
+        assert_eq!(cache.cached_accent(caa), Some(0xff0000), "the card asks with the 1200px URL the chart shrank");
+        // Spotify photos keep their URL in charts.
+        let spotify = "https://i.scdn.co/image/ab6761610000e5ebabc";
+        held(thumb(spotify, cell(9)));
+        assert_eq!(cache.cached_accent(spotify), Some(0xff0000));
+    }
+
+    #[test]
     fn accents_show_on_dark_theme() {
         assert_eq!(accent_rgb([1.0, 0.5, 0.0]), Some(0xff8000));
         assert_eq!(accent_rgb([0.2, 0.1, 0.1]), Some(0x8c4646));
@@ -2268,7 +2289,7 @@ mod tests {
             let justice = lb.lookup_many(&[("Metallica", "One", Some("...And Justice for All"))]).await.unwrap().remove(0);
             let rec = justice["recording_mbid"].as_str().unwrap();
             assert!(same_album(&justice, &lb.recording_releases(&[rec]).await.unwrap()[rec]), "{justice}");
-            assert_eq!(cover_url(&hits).unwrap(), format!("https://coverartarchive.org/release/{}/front-1200", hits["release_mbid"].as_str().unwrap()));
+            assert!(hits["release_mbid"].is_string() && cover_url(&hits).is_none(), "lookups carry no caa_id: {hits}");
         }
         let albums = lb.featured_albums("rob", Some("all_time")).await.unwrap();
         for (side, name) in [(3u32, "3x3"), (10, "10x10")] {

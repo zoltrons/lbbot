@@ -1232,10 +1232,21 @@ async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Resu
     Ok((kind, bytes))
 }
 
-/// A smaller copy of a cover or photo URL made in this file: the Cover Art Archive has 250 and 500px thumbnails,
-/// Apple any size. Other URLs (Tidal's 750px photos) stay as they are.
+/// Card covers (`art::with_art`) are embedded, not downloaded, so they ask for the largest each source has: the Cover
+/// Art Archive's 1200px (originals can be huge PNGs or PDFs), Apple up to 3000px, Spotify's original (up to 2000px).
+pub const CARD_COVER_PX: u32 = 3000;
+
+/// Spotify's image size codes, smallest first, with the largest px each serves: album 300, 640 and the original
+/// (up to 2000px); artist 320 and 640. `thumb` only moves up this list.
+const SPOTIFY_SIZES: [&[(&str, u32)]; 2] = [
+    &[("ab67616d00001e02", 300), ("ab67616d0000b273", 640), ("ab67616d000082c1", u32::MAX)],
+    &[("ab67616100005174", 320), ("ab6761610000e5eb", u32::MAX)],
+];
+
+/// A copy of a cover or photo URL made in this file at about `px`: the Cover Art Archive has 250, 500 and 1200px
+/// thumbnails, Apple any size, Spotify a few (`SPOTIFY_SIZES`). Other URLs (Tidal's 750px photos) stay as they are.
 pub fn thumb(url: &str, px: u32) -> String {
-    let size = if px <= 250 { 250 } else { 500 };
+    let size = match px { 0..=250 => 250, 251..=500 => 500, _ => 1200 };
     // A known image skips coverartarchive.org's redirect, as ListenBrainz's own cover grids do.
     if let Some((release, id)) = url.strip_prefix("https://coverartarchive.org/release/")
         .and_then(|rest| rest.strip_suffix("-1200.jpg")?.split_once('/'))
@@ -1256,15 +1267,35 @@ pub fn thumb(url: &str, px: u32) -> String {
             return format!("{base}/{px}x{px}{mode}.jpg");
         }
     }
+    if Url::parse(url).ok().is_some_and(|u| is_spotify_image_url(&u)) {
+        for sizes in SPOTIFY_SIZES {
+            if let Some(i) = sizes.iter().position(|(code, _)| url.contains(&format!("/image/{code}"))) {
+                // Only up: charts keep the URL they were given, which is the key card accents look up (`cached_accent`).
+                let to = (i..sizes.len()).find(|&j| px <= sizes[j].1).unwrap_or(sizes.len() - 1);
+                return url.replacen(sizes[i].0, sizes[to].0, 1);
+            }
+        }
+    }
     url.to_owned()
 }
 
-/// 1200px cover URL from an object with `caa_id` + `caa_release_mbid`; otherwise the front cover of `release_mbid`.
+/// The listen's own cover when LB's mapping took it from the release the player said it played (`played_release`,
+/// see `Bot::with_spotify`). Otherwise the mapping's cover is the recording's canonical release, maybe another edition.
+pub fn played_release_cover(mapping: &Value) -> Option<String> {
+    let played = uuid(&mapping["played_release"])?;
+    cover_url(mapping).filter(|_| uuid(&mapping["caa_release_mbid"]).is_some_and(|c| c == played))
+}
+
+/// 1200px cover URL from an object with `caa_id` + `caa_release_mbid`: an image LB knows exists. Without them the
+/// release group has no front cover, so `release_mbid`'s front would be a 404 (charts try it, they download first).
 pub fn cover_url(v: &Value) -> Option<String> {
-    match (uuid(&v["caa_release_mbid"]), v["caa_id"].as_i64().filter(|&id| id >= 0)) {
-        (Some(mbid), Some(id)) => Some(format!("https://coverartarchive.org/release/{mbid}/{id}-1200.jpg")),
-        _ => uuid(&v["release_mbid"]).map(|mbid| format!("https://coverartarchive.org/release/{mbid}/front-1200")),
-    }
+    let (mbid, id) = (uuid(&v["caa_release_mbid"])?, v["caa_id"].as_i64().filter(|&id| id >= 0)?);
+    Some(format!("https://coverartarchive.org/release/{mbid}/{id}-1200.jpg"))
+}
+
+/// The front cover of a release by id, which may not exist: only for covers that are downloaded and checked (charts).
+pub fn release_front(mbid: &Value) -> Option<String> {
+    uuid(mbid).map(|id| format!("https://coverartarchive.org/release/{id}/front-1200"))
 }
 
 /// What the stats commands read about a recording. 0 = unknown.
@@ -1343,7 +1374,8 @@ pub(crate) mod tests {
         let caa = serde_json::json!({"caa_release_mbid": r1, "caa_id": 5, "release_mbid": r2});
         assert_eq!(super::cover_url(&caa).unwrap(), format!("https://coverartarchive.org/release/{r1}/5-1200.jpg"));
         let rel = serde_json::json!({"release_mbid": r2});
-        assert_eq!(super::cover_url(&rel).unwrap(), format!("https://coverartarchive.org/release/{r2}/front-1200"));
+        assert!(super::cover_url(&rel).is_none(), "a release without caa_id has no known front cover");
+        assert_eq!(super::release_front(&rel["release_mbid"]).unwrap(), format!("https://coverartarchive.org/release/{r2}/front-1200"));
         assert!(super::cover_url(&serde_json::json!({"caa_release_mbid": "bad", "caa_id": 5, "release_mbid": "../etc"})).is_none());
         assert!(super::cover_url(&serde_json::json!({"caa_release_mbid": r1, "caa_id": -1})).is_none());
         assert!(super::cover_url(&serde_json::json!({})).is_none());
@@ -1354,6 +1386,24 @@ pub(crate) mod tests {
         assert_eq!(super::thumb("https://is1.mzstatic.com/image/thumb/x/1200x1200cc.jpg", 300), "https://is1.mzstatic.com/image/thumb/x/300x300cc.jpg");
         assert_eq!(super::thumb("https://is1.mzstatic.com/image/thumb/x/600x600bb.jpg", 300), "https://is1.mzstatic.com/image/thumb/x/300x300bb.jpg");
         assert_eq!(super::thumb("https://evil.example/.mzstatic.com/1200x1200cc.jpg", 300), "https://evil.example/.mzstatic.com/1200x1200cc.jpg");
+        let sp = "https://i.scdn.co/image/ab67616d00001e02abc";
+        assert_eq!(super::thumb(sp, super::CARD_COVER_PX), "https://i.scdn.co/image/ab67616d000082c1abc");
+        assert_eq!(super::thumb(sp, 500), "https://i.scdn.co/image/ab67616d0000b273abc");
+        assert_eq!(super::thumb(sp, 154), sp);
+        assert_eq!(super::thumb("https://i.scdn.co/image/ab6761610000e5ebabc", 154), "https://i.scdn.co/image/ab6761610000e5ebabc", "a chart's copy is the URL card accents look up");
+        assert_eq!(super::thumb("https://i.scdn.co/image/ab6761610000e5ebabc", super::CARD_COVER_PX), "https://i.scdn.co/image/ab6761610000e5ebabc");
+        // Cards: the largest of each source.
+        assert_eq!(super::thumb(&format!("https://coverartarchive.org/release/{r1}/5-1200.jpg"), super::CARD_COVER_PX),
+            format!("https://archive.org/download/mbid-{r1}/mbid-{r1}-5_thumb1200.jpg"));
+        assert_eq!(super::thumb("https://coverartarchive.org/release-group/r/front-1200", super::CARD_COVER_PX), "https://coverartarchive.org/release-group/r/front-1200");
+        assert_eq!(super::thumb("https://is1.mzstatic.com/image/thumb/x/600x600bb.jpg", super::CARD_COVER_PX), "https://is1.mzstatic.com/image/thumb/x/3000x3000bb.jpg");
+        assert_eq!(super::thumb("https://evil.example/image/ab67616d00001e02abc", 500), "https://evil.example/image/ab67616d00001e02abc");
+        // The played release's cover only when the mapping's cover is that release's.
+        let played = serde_json::json!({"played_release": r1.to_uppercase(), "caa_release_mbid": r1, "caa_id": 5, "release_mbid": r2});
+        assert_eq!(super::played_release_cover(&played).unwrap(), format!("https://coverartarchive.org/release/{r1}/5-1200.jpg"));
+        assert!(super::played_release_cover(&serde_json::json!({"played_release": r2, "caa_release_mbid": r1, "caa_id": 5})).is_none());
+        assert!(super::played_release_cover(&serde_json::json!({"played_release": r1, "release_mbid": r1})).is_none());
+        assert!(super::played_release_cover(&caa).is_none());
         assert!(super::is_spotify_image_url(&super::Url::parse("https://image-cdn-fa.spotifycdn.com/image/abc").unwrap()));
         assert!(super::is_spotify_image_url(&super::Url::parse("https://i.scdn.co/image/abc").unwrap()));
         assert!(!super::is_spotify_image_url(&super::Url::parse("https://evil.example/spotifycdn.com/abc").unwrap()));
