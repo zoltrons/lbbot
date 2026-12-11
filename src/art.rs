@@ -27,12 +27,7 @@ const ART_WAIT: Duration = Duration::from_secs(3);
 impl Bot {
     /// Card image and tags, from the cache or `fetch_art`. An error doesn't break the card and isn't cached.
     pub(crate) async fn art(&self, kind: Kind, artist: &str, track: Option<&str>, album: Option<&str>, mapping: Value) -> Art {
-        let name = match kind {
-            Kind::Artist => "",
-            Kind::Album => album.unwrap_or_default(),
-            Kind::Track => track.unwrap_or_default(),
-        };
-        let (key, name_key) = art_keys(kind, artist, name, &mapping);
+        let (key, name_key) = art_keys(kind, artist, &card_name(kind, track, album, &mapping), &mapping);
         let cached = self.art_cache.get(&key);
         let mut art = match cached {
             Some(art) => art,
@@ -67,8 +62,8 @@ impl Bot {
         if art.url.is_none() {
             let (search_type, term) = match kind {
                 Kind::Artist => ("artist", artist),
-                Kind::Album => ("album", name),
-                Kind::Track => ("track", name),
+                Kind::Album => ("album", album.unwrap_or_default()),
+                Kind::Track => ("track", track.unwrap_or_default()),
             };
             art.url = Some(crate::lb::search_url(search_type, term));
         }
@@ -77,12 +72,7 @@ impl Bot {
 
     /// Fills the art cache ahead of a card (`warm`): waits for the whole lookup, which only resolves URLs.
     pub(crate) async fn warm_art(&self, kind: Kind, artist: &str, track: Option<&str>, album: Option<&str>, mapping: Value) {
-        let name = match kind {
-            Kind::Artist => "",
-            Kind::Album => album.unwrap_or_default(),
-            Kind::Track => track.unwrap_or_default(),
-        };
-        let (key, name_key) = art_keys(kind, artist, name, &mapping);
+        let (key, name_key) = art_keys(kind, artist, &card_name(kind, track, album, &mapping), &mapping);
         if self.art_cache.get(&key).is_none() {
             self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key).await;
         }
@@ -213,17 +203,24 @@ impl Bot {
                     Ok(_) => (None, Ok(Value::Null)),
                     Err(e) => (group.filter(|_| certain), Err(e)),
                 };
-                // The digital release's cover first, then the playing track's (when its group is this album), the saved
-                // one, ListenBrainz's for the release group (as its pages show), and Spotify or iTunes last.
+                // What the player said it played comes first: its Spotify album (the listen's id, else the stored one),
+                // then the album's chosen release (the player's own or the digital one), the playing track's (when its
+                // group is this album), the saved one, ListenBrainz's for the release group (as its pages show), and an
+                // iTunes search last.
+                let spotify = mapping["spotify_album"].as_str().or(stored.spotify_album.as_deref());
+                let played = crate::chart::resolve_fallback_cover(
+                    &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, None, None,
+                ).await;
                 let mapping_is_album = group.is_some() && mapping["release_group_mbid"].as_str() == group.as_deref();
-                let mut cover = digital
+                let mut cover = played
+                    .or(digital)
                     .or_else(|| crate::lb::cover_url(&mapping).filter(|_| mapping_is_album))
                     .or(stored.cover_url)
                     .or_else(|| meta.as_ref().ok().and_then(|m| crate::lb::cover_url(&m["release_group"])));
                 if cover.is_none() {
-                    let spotify = mapping["spotify_album"].as_str().or(stored.spotify_album.as_deref());
+                    // Spotify was asked above; only iTunes is left.
                     cover = crate::chart::resolve_fallback_cover(
-                        &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, None,
+                        &self.ingest, &self.chart_cache.fallback_covers, db_album, None, artist, album, None,
                     ).await;
                 }
                 // Cached under the album's name, for typed and playing cards alike: one without the group (a typed name
@@ -235,6 +232,9 @@ impl Bot {
             }
             Kind::Track => {
                 let spotify_hint = mapping["spotify_album"].as_str().map(str::to_owned);
+                // What the player said it played comes first: LB's track page can show another edition ("Violator" for
+                // "Violator | The 12" Singles"). With it, the page's release isn't asked for.
+                let played = self.played_album_cover(artist, album, &mapping).await;
                 let mut lookup_ok = true;
                 if mapping["recording_mbid"].as_str().is_none()
                     && let Some(t) = track
@@ -258,13 +258,16 @@ impl Bot {
                     }
                 }
                 let Some(rec) = mapping["recording_mbid"].as_str() else {
-                    let mut cover = crate::lb::cover_url(&mapping);
+                    let mut cover = played.or_else(|| crate::lb::cover_url(&mapping));
                     if cover.is_none() {
                         cover = self.fallback_album_cover(artist, album, &mapping).await;
                     }
                     return Ok((Art { cover, tags: None, url: None }, lookup_ok));
                 };
                 let url = Some(crate::lb::page_url("track", rec));
+                if played.is_some() {
+                    return Ok((Art { cover: played, tags: None, url }, lookup_ok));
+                }
                 // The cover comes from the same release as the track page; if that request fails, use the mapping's and don't cache.
                 match lb.recording_release(rec).await {
                     // For a merged (old) id the service returns nothing while the page redirects: use the mapping's cover then.
@@ -286,6 +289,23 @@ impl Bot {
                 }
             }
         })
+    }
+
+    /// The cover of the album the player says it played: its Spotify album (the listen's id, else the stored one;
+    /// cached, and saved with the album), else the album's chosen release (the player's own or the digital one, see
+    /// `album_release`). `None` when the player said neither.
+    async fn played_album_cover(&self, artist: &str, album: Option<&str>, mapping: &Value) -> Option<String> {
+        let id = match album.filter(|a| !a.trim().is_empty()) {
+            Some(a) => self.db().find(Kind::Album, artist, Some(a)).await.ok().flatten().map(|(id, _)| id),
+            None => None,
+        };
+        let stored = match id {
+            Some(id) => self.db().album_covers(&[id]).await.ok().and_then(|mut m| m.remove(&id)),
+            None => None,
+        };
+        let spotify = mapping["spotify_album"].as_str().or(stored.as_ref().and_then(|s| s.spotify_album.as_deref()));
+        let cover = crate::chart::resolve_fallback_cover(&self.ingest, &self.chart_cache.fallback_covers, id, spotify, artist, None, None).await;
+        cover.or_else(|| stored?.release.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200")))
     }
 
     /// Fallback album cover from DB (`albums.release`, `albums.cover_url`, `albums.spotify_album`),
@@ -318,6 +338,19 @@ impl Bot {
     /// The cached card of an artist, without a lookup: under its id key when the mapping has one, else its name.
     pub(crate) fn cached_artist_art(&self, artist: &str, mapping: &Value) -> Option<Art> {
         self.art_cache.get(&art_keys(Kind::Artist, artist, "", mapping).0)
+    }
+}
+
+/// The card's name in its cache key. A track's cover follows the album it was played from (its name, or only its
+/// Spotify id for `/track`), so both are part of it.
+fn card_name(kind: Kind, track: Option<&str>, album: Option<&str>, mapping: &Value) -> String {
+    match kind {
+        Kind::Artist => String::new(),
+        Kind::Album => album.unwrap_or_default().to_owned(),
+        Kind::Track => {
+            let spotify = mapping["spotify_album"].as_str().unwrap_or_default();
+            format!("{}\u{1f}{}\u{1f}{spotify}", track.unwrap_or_default(), album.unwrap_or_default())
+        }
     }
 }
 
@@ -548,6 +581,44 @@ mod tests {
         assert_eq!(art.cover.as_deref(), Some(itunes));
         let (key, _) = art_keys(Kind::Album, "Typed Artist", "Typed Album", &Value::Null);
         assert!(bot.art_cache.get(&key).is_none(), "a card without the album's group was cached for the playing one too");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cards_show_the_spotify_album_played_before_listenbrainz_s_edition() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = Arc::new_cyclic(|me| crate::bot::Bot { me: me.clone(), ..crate::meta::tests::bot(db, lb) });
+        let (track, release) = ("e97f805a-ab48-4c52-855e-07049142116d", "e97f805a-ab48-4c52-855e-07049142116f");
+        // LB's track page shows another edition; the player named the box set by its Spotify id.
+        let body = format!(r#"{{"{track}":{{"release":{{"caa_release_mbid":"{release}","caa_id":7}}}}}}"#);
+        let server = tokio::spawn(async move { crate::bot::tests::reply_after(listener, async { Ok(()) }, &body).await });
+        let spotify = "https://i.scdn.co/image/ab67616d00001e02972ac79d249efed1c7b2c8c1";
+        bot.chart_cache.fallback_covers.insert("sp:0c2eDi1S58XzaqxwOC1FMZ".into(), Some(spotify.into()));
+        let mapping = serde_json::json!({"recording_mbid": track, "spotify_album": "0c2eDi1S58XzaqxwOC1FMZ",
+            "caa_release_mbid": release, "caa_id": 7});
+        let art = bot.art(Kind::Track, "Played Artist", Some("Played Track"), Some("Played Box Set"), mapping.clone()).await;
+        assert_eq!(art.cover.as_deref(), Some(spotify), "the track page's edition won over the album played");
+        assert_eq!(art.url, Some(crate::lb::page_url("track", track)));
+        // The same track played from another album shows that album, not the cached box set.
+        let other = "https://i.scdn.co/image/ab67616d00001e02other";
+        bot.chart_cache.fallback_covers.insert("sp:0Tg76MY2wNK4j37iCb6qyH".into(), Some(other.into()));
+        let mut from_album = mapping.clone();
+        from_album["spotify_album"] = "0Tg76MY2wNK4j37iCb6qyH".into();
+        let art = bot.art(Kind::Track, "Played Artist", Some("Played Track"), Some("Played Album"), from_album.clone()).await;
+        assert_eq!(art.cover.as_deref(), Some(other), "a track's cover cached for one album showed for another");
+        // `/track` sends no album name, only the playing listen's Spotify album.
+        let art = bot.art(Kind::Track, "Played Artist", Some("Played Track"), None, mapping.clone()).await;
+        assert_eq!(art.cover.as_deref(), Some(spotify));
+        let art = bot.art(Kind::Track, "Played Artist", Some("Played Track"), None, from_album).await;
+        assert_eq!(art.cover.as_deref(), Some(other), "a /track cover cached for one Spotify album showed for another");
+        let album = bot.art(Kind::Album, "Played Artist", None, Some("Played Box Set"), mapping).await;
+        assert_eq!(album.cover.as_deref(), Some(spotify), "the album card didn't show the album played");
+        assert!(!server.is_finished(), "asked LB for the page's release though the played album's cover was known");
+        server.abort();
         Ok(())
     }
 
