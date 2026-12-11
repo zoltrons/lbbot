@@ -41,7 +41,11 @@ pub struct User {
 }
 
 /// Bumped when the rules that decide which rows count change; older histories are rebuilt.
-pub const COUNTING_VERSION: i16 = 1;
+pub const COUNTING_VERSION: i16 = 2;
+
+#[derive(Debug, thiserror::Error)]
+#[error("This ListenBrainz account is already linked to another Discord account.")]
+pub struct AlreadyLinked;
 
 impl User {
     /// Rows ListenBrainz holds for this account, counted or not; what its listen count compares with.
@@ -314,6 +318,15 @@ impl Db {
         let hash = self.1.id(discord_id);
         let token = self.1.encrypt(token, hash);
         let mut tx = self.0.begin().await?;
+        // Serialize claims even on upgraded installations with pre-existing duplicate links.
+        sqlx::query("SELECT pg_advisory_xact_lock(23142, hashtext(lower($1)))")
+            .bind(lb_name).execute(&mut *tx).await?;
+        let linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE lower(lb_name) = lower($1) AND discord_hash <> $2)",
+        ).bind(lb_name).bind(hash).fetch_one(&mut *tx).await?;
+        if linked {
+            return Err(AlreadyLinked.into());
+        }
         let inserted: Option<i32> = sqlx::query_scalar(
             "INSERT INTO users (discord_hash, lb_name, lb_token) VALUES ($1, $2, $3)
              ON CONFLICT (discord_hash) DO NOTHING RETURNING id",
@@ -325,6 +338,7 @@ impl Db {
                 let old: User = sqlx::query_as("SELECT * FROM users WHERE discord_hash = $1 FOR NO KEY UPDATE")
                     .bind(hash).fetch_one(&mut *tx).await?;
                 if !old.lb_name.eq_ignore_ascii_case(lb_name) {
+                    sqlx::query("DELETE FROM guild_crowns WHERE user_id = $1").bind(old.id).execute(&mut *tx).await?;
                     clear_listening_data(&mut tx, old.id).await?;
                 }
                 sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, indexed = false, export_id = NULL, export_requested_at = NULL WHERE id = $1")
@@ -348,11 +362,24 @@ impl Db {
         Ok(())
     }
 
-    /// Indexed users who listened in the last 30 days, for the twice-daily refresh. Uses the newest stored
-    /// listen as the activity signal, so the bot doesn't track when people use it.
-    pub async fn active_users(&self) -> Result<Vec<User>> {
-        Ok(sqlx::query_as("SELECT * FROM users WHERE indexed AND last_ts > extract(epoch FROM now())::bigint - 30 * 86400")
-            .fetch_all(&self.0).await?)
+    /// The morning run also checks dormant and empty accounts so a returning listener is discovered.
+    pub async fn scheduled_users(&self, include_dormant: bool) -> Result<Vec<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE indexed AND ($1 OR last_ts > extract(epoch FROM now())::bigint - 30 * 86400)
+                           ORDER BY last_ts DESC")
+            .bind(include_dormant).fetch_all(&self.0).await?)
+    }
+
+    /// Spread idle listeners over ticks. Currently playing accounts stay on the fast path.
+    pub async fn warm_users(&self, minute: i64, playing: &[i32]) -> Result<Vec<User>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM users WHERE indexed AND (id = ANY($2) OR (
+                last_ts > $1::bigint * 60 - 30 * 86400 AND
+                ($1 - id) % CASE
+                    WHEN last_ts > $1 * 60 - 3600 THEN 5
+                    WHEN last_ts > $1 * 60 - 86400 THEN 30
+                    WHEN last_ts > $1 * 60 - 7 * 86400 THEN 240
+                    ELSE 720 END = 0))",
+        ).bind(minute).bind(playing).fetch_all(&self.0).await?)
     }
 
     /// A random user for the bot's avatar: indexed, not private, listened in the last 30 days.
@@ -890,6 +917,20 @@ impl Db {
         Ok(())
     }
 
+    /// Include skipped and duplicate rows when comparing with the public API.
+    pub async fn raw_since(&self, id: i32, from: i64) -> Result<Vec<Entry>> {
+        let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT data FROM history WHERE user_id = $1 AND (max_ts IS NULL OR max_ts >= $2) ORDER BY seq",
+        ).bind(id).bind(from).fetch_all(&self.0).await?;
+        tokio::task::spawn_blocking(move || {
+            let mut rows = Vec::new();
+            for chunk in chunks {
+                rows.extend(history::decode(&chunk)?.into_iter().filter(|e| e.ts >= from));
+            }
+            Ok(rows)
+        }).await?
+    }
+
     pub async fn begin_import(&self, user_id: i32) -> Result<Tx<'static>> {
         let mut tx = self.0.begin().await?;
         // Membership writes only need a key-share lock. Import never changes the user key.
@@ -959,15 +1000,17 @@ impl Db {
         if entries.is_empty() {
             return Ok(0);
         }
-        // Repeats look back an hour, which can reach past a last chunk that has only just started.
-        let earlier = match pending.first() {
-            Some(first) if seq > 0 && entries[0].ts - first.ts < 3600 => {
-                let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
-                    .bind(user_id).bind(seq - 1).fetch_one(&mut **tx).await?;
-                history::decode(&data)?
+        // Dense imports can put multiple chunk boundaries inside the repeat window.
+        let since = history::repeat_since(&entries);
+        let mut earlier = Vec::new();
+        if seq > 0 && pending.first().is_some_and(|first| first.ts >= since) {
+            let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT data FROM history WHERE user_id = $1 AND seq < $2 AND (max_ts IS NULL OR max_ts >= $3) ORDER BY seq",
+            ).bind(user_id).bind(seq).bind(since).fetch_all(&mut **tx).await?;
+            for chunk in chunks {
+                earlier.extend(history::decode(&chunk)?);
             }
-            _ => Vec::new(),
-        };
+        }
         history::mark_repeats_against(&[&earlier, &pending], &mut entries);
         pending.extend_from_slice(&entries);
         let newest = pending.last().map_or(i64::MIN, |e| e.ts);
@@ -1038,6 +1081,13 @@ impl Db {
         sqlx::query("UPDATE users SET indexed = true, lb_token = NULL, export_id = NULL, export_requested_at = NULL,
                             export_boundary_verified = $2, counting_version = $3, credits_scanned = true WHERE id = $1")
             .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).execute(&mut **tx).await?;
+        // Lock guilds in the same order for concurrent imports.
+        let held: Vec<(i64, i32)> = sqlx::query_as(
+            "SELECT guild_hash, artist_id FROM guild_crowns WHERE user_id = $1 ORDER BY guild_hash, artist_id",
+        ).bind(user_id).fetch_all(&mut **tx).await?;
+        for (guild, artist) in held {
+            Self::reconcile_in_tx(tx, guild, artist, 2, None).await?;
+        }
         Ok(())
     }
 
@@ -1620,9 +1670,8 @@ impl Db {
              RETURNING crown_min_plays, crowns_enabled",
         )
         .bind(gh).bind(min_plays).bind(enabled).fetch_one(&mut *tx).await?;
-        if !settings.crowns_enabled {
-            sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
-        }
+        sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1 AND (NOT $2 OR plays < $3)")
+            .bind(gh).bind(settings.crowns_enabled).bind(settings.crown_min_plays).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(settings)
     }
@@ -1662,24 +1711,38 @@ impl Db {
         ).bind(self.1.id(guild)).fetch_all(&self.0).await?)
     }
 
+    pub async fn crown_holder_ids(&self, guild: i64, artist: i32) -> Result<Vec<i32>> {
+        let aliases = self.artist_alias_ids(artist).await?;
+        Ok(sqlx::query_scalar("SELECT user_id FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)")
+            .bind(self.1.id(guild)).bind(aliases).fetch_all(&self.0).await?)
+    }
+
     /// Reads page 1 of server artist WhoKnows and reconciles the persistent crown inside one serialized transaction.
     /// Consolidates any existing crowns across MBID aliases and never writes from stale rankings after a block.
     pub async fn who_knows_and_reconcile_crown(
-        &self, guild: i64, artist_id: i32, limit: i64,
+        &self, guild: i64, artist_id: i32, limit: i64, verified: &[i32],
     ) -> Result<(Vec<WkRow>, Option<CrownStatus>)> {
         let gh = self.1.id(guild);
         let mut tx = self.0.begin().await?;
+        let result = Self::reconcile_in_tx(&mut tx, gh, artist_id, limit, Some(verified)).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn reconcile_in_tx(
+        tx: &mut Tx<'_>, gh: i64, artist_id: i32, limit: i64, verified: Option<&[i32]>,
+    ) -> Result<(Vec<WkRow>, Option<CrownStatus>)> {
         // Same guild-level lock as `block_member`, so blocks and crown writes are strictly serialized.
-        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut *tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut **tx).await?;
 
         let settings: GuildSettings = sqlx::query_as("SELECT crown_min_plays, crowns_enabled FROM guilds WHERE guild_hash = $1")
-            .bind(gh).fetch_optional(&mut *tx).await?.unwrap_or_default();
+            .bind(gh).fetch_optional(&mut **tx).await?.unwrap_or_default();
 
         let mbid: Option<String> = sqlx::query_scalar(
             "SELECT a.mbid::text FROM artists a
              WHERE a.id = $1 AND a.mbid IS NOT NULL
                AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid))",
-        ).bind(artist_id).fetch_optional(&mut *tx).await?.flatten();
+        ).bind(artist_id).fetch_optional(&mut **tx).await?.flatten();
 
         let (canonical_id, alias_ids, rows): (i32, Vec<i32>, Vec<WkRow>) = if let Some(ref mbid) = mbid {
             let alias_ids: Vec<i32> = sqlx::query_scalar(
@@ -1687,9 +1750,9 @@ impl Db {
                  WHERE a.mbid = $1::uuid
                    AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid))
                  ORDER BY a.id",
-            ).bind(mbid).fetch_all(&mut *tx).await?;
+            ).bind(mbid).fetch_all(&mut **tx).await?;
             let canonical_id = alias_ids.first().copied().unwrap_or(artist_id);
-            let (bases, exact) = Self::alias_rows(&mut *tx, mbid).await?;
+            let (bases, exact) = Self::alias_rows(&mut **tx, mbid).await?;
             let rows: Vec<WkRow> = sqlx::query_as(
                 "WITH c AS (
                      SELECT user_id, sum(plays)::int AS plays FROM (
@@ -1703,11 +1766,11 @@ impl Db {
                  JOIN users u ON u.id = c.user_id
                  WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = u.id)
                  ORDER BY c.plays DESC, u.id LIMIT $4",
-            ).bind(&bases).bind(&exact).bind(gh).bind(limit).fetch_all(&mut *tx).await?;
+            ).bind(&bases).bind(&exact).bind(gh).bind(limit).fetch_all(&mut **tx).await?;
             (canonical_id, alias_ids, rows)
         } else {
             let exact: bool = sqlx::query_scalar("SELECT base_id IS NOT NULL FROM artists WHERE id = $1")
-                .bind(artist_id).fetch_optional(&mut *tx).await?.unwrap_or(false);
+                .bind(artist_id).fetch_optional(&mut **tx).await?.unwrap_or(false);
             let table = if exact { "artist_identity_plays" } else { "artist_plays" };
             let rows: Vec<WkRow> = sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT u.id AS user_id, gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
@@ -1716,14 +1779,22 @@ impl Db {
                  WHERE c.artist_id = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = u.id)
                  ORDER BY c.plays DESC, u.id LIMIT $3"
-            ))).bind(artist_id).bind(gh).bind(limit).fetch_all(&mut *tx).await?;
+            ))).bind(artist_id).bind(gh).bind(limit).fetch_all(&mut **tx).await?;
             (artist_id, vec![artist_id], rows)
         };
 
+        // The leader or incumbent may have changed while remote checks were in flight.
+        if let Some(verified) = verified && settings.crowns_enabled && (rows.iter().take(2).any(|r| !verified.contains(&r.user_id))
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)
+                 AND NOT (user_id = ANY($3)))",
+            ).bind(gh).bind(&alias_ids).bind(verified).fetch_one(&mut **tx).await?)
+        {
+            return Ok((rows, None));
+        }
         if !settings.crowns_enabled || rows.len() < 2 || rows[0].plays < settings.crown_min_plays {
             sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)")
-                .bind(gh).bind(&alias_ids).execute(&mut *tx).await?;
-            tx.commit().await?;
+                .bind(gh).bind(&alias_ids).execute(&mut **tx).await?;
             return Ok((rows, None));
         }
 
@@ -1734,12 +1805,12 @@ impl Db {
              LEFT JOIN guild_members gm ON gm.guild_hash = gc.guild_hash AND gm.user_id = gc.user_id
              WHERE gc.guild_hash = $1 AND gc.artist_id = ANY($2)
              ORDER BY (gc.artist_id = $3) DESC, gc.claimed_at DESC LIMIT 1",
-        ).bind(gh).bind(&alias_ids).bind(canonical_id).fetch_optional(&mut *tx).await?;
+        ).bind(gh).bind(&alias_ids).bind(canonical_id).fetch_optional(&mut **tx).await?;
 
         // Remove any duplicate alias crown rows outside the canonical ID.
         if alias_ids.len() > 1 {
             sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2) AND artist_id <> $3")
-                .bind(gh).bind(&alias_ids).bind(canonical_id).execute(&mut *tx).await?;
+                .bind(gh).bind(&alias_ids).bind(canonical_id).execute(&mut **tx).await?;
         }
 
         let top_plays = rows[0].plays;
@@ -1749,7 +1820,7 @@ impl Db {
                 true
             } else if rows.len() as i64 >= limit && rows.last().is_some_and(|r| r.plays == top_plays) {
                 let incumbent_plays: Option<i32> = if let Some(ref mbid) = mbid {
-                    let (bases, exact) = Self::alias_rows(&mut *tx, mbid).await?;
+                    let (bases, exact) = Self::alias_rows(&mut **tx, mbid).await?;
                     sqlx::query_scalar(
                         "SELECT coalesce(sum(x.plays), 0)::int FROM (
                              SELECT plays FROM artist_plays WHERE user_id = $4 AND artist_id = ANY($1)
@@ -1758,17 +1829,17 @@ impl Db {
                          ) x
                          WHERE EXISTS (SELECT 1 FROM guild_members gm WHERE gm.guild_hash = $3 AND gm.user_id = $4)
                            AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = $4)",
-                    ).bind(&bases).bind(&exact).bind(gh).bind(*incumbent_id).fetch_optional(&mut *tx).await?
+                    ).bind(&bases).bind(&exact).bind(gh).bind(*incumbent_id).fetch_optional(&mut **tx).await?
                 } else {
                     let exact: bool = sqlx::query_scalar("SELECT base_id IS NOT NULL FROM artists WHERE id = $1")
-                        .bind(artist_id).fetch_optional(&mut *tx).await?.unwrap_or(false);
+                        .bind(artist_id).fetch_optional(&mut **tx).await?.unwrap_or(false);
                     let table = if exact { "artist_identity_plays" } else { "artist_plays" };
                     sqlx::query_scalar(AssertSqlSafe(format!(
                         "SELECT c.plays FROM {table} c
                          JOIN guild_members gm ON gm.guild_hash = $2 AND gm.user_id = c.user_id
                          WHERE c.artist_id = $1 AND c.user_id = $3
                            AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = c.user_id)"
-                    ))).bind(artist_id).bind(gh).bind(*incumbent_id).fetch_optional(&mut *tx).await?
+                    ))).bind(artist_id).bind(gh).bind(*incumbent_id).fetch_optional(&mut **tx).await?
                 };
                 incumbent_plays == Some(top_plays)
             } else {
@@ -1783,19 +1854,23 @@ impl Db {
                     "INSERT INTO guild_crowns (guild_hash, artist_id, user_id, plays) VALUES ($1, $2, $3, $4)
                      ON CONFLICT (guild_hash, artist_id) DO UPDATE SET user_id = $3, plays = $4",
                 )
-                .bind(gh).bind(canonical_id).bind(*incumbent_id).bind(top_plays).execute(&mut *tx).await?;
+                .bind(gh).bind(canonical_id).bind(*incumbent_id).bind(top_plays).execute(&mut **tx).await?;
             }
-            tx.commit().await?;
             return Ok((rows, Some(CrownStatus { holder_id: *incumbent_id, note: None })));
         }
 
+        // Imports may retire an invalid crown but must never award one from cached rankings.
+        if verified.is_none() {
+            sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)")
+                .bind(gh).bind(&alias_ids).execute(&mut **tx).await?;
+            return Ok((rows, None));
+        }
         let (winner_id, winner_plays, winner_name) = (rows[0].user_id, rows[0].plays, rows[0].name.clone());
         sqlx::query(
             "INSERT INTO guild_crowns (guild_hash, artist_id, user_id, plays) VALUES ($1, $2, $3, $4)
              ON CONFLICT (guild_hash, artist_id) DO UPDATE SET user_id = $3, plays = $4, claimed_at = now()",
         )
-        .bind(gh).bind(canonical_id).bind(winner_id).bind(winner_plays).execute(&mut *tx).await?;
-        tx.commit().await?;
+        .bind(gh).bind(canonical_id).bind(winner_id).bind(winner_plays).execute(&mut **tx).await?;
 
         let note = match existing {
             Some((_, prev_id, prev_name, _)) if prev_id != winner_id => {
@@ -1809,7 +1884,8 @@ impl Db {
 
     #[cfg(test)]
     pub async fn reconcile_crown(&self, guild: i64, artist_id: i32, _rows: &[WkRow]) -> Result<Option<CrownStatus>> {
-        Ok(self.who_knows_and_reconcile_crown(guild, artist_id, 15).await?.1)
+        let ids: Vec<_> = _rows.iter().map(|r| r.user_id).collect();
+        Ok(self.who_knows_and_reconcile_crown(guild, artist_id, 15, &ids).await?.1)
     }
 
     pub async fn user_crowns(&self, guild: i64, user_id: i32, offset: i64, limit: i64) -> Result<(Vec<(i32, String, i32)>, i64)> {
@@ -2275,11 +2351,11 @@ mod tests {
         db.finish_index(a).await?;
         assert!(db.user(a).await?.indexed);
         assert_eq!(db.user(a).await?.lb_token, None, "the token is deleted once the first index is done");
-        // Only users who listened in the last 30 days get the background refresh.
+        // Only users who listened in the last 30 days get the afternoon refresh.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         sqlx::query("UPDATE users SET indexed = true WHERE id = $1").bind(b).execute(&db.0).await?;
         db.store(b, db.intern(&[listen(now, "Radiohead", "Creep", None)]).await?, false).await?;
-        let active: Vec<i32> = db.active_users().await?.iter().map(|u| u.id).collect();
+        let active: Vec<i32> = db.scheduled_users(false).await?.iter().map(|u| u.id).collect();
         assert!(active.contains(&b) && !active.contains(&a), "{active:?}");
 
         // Clearing an account must not depend on being able to decode its history.
@@ -2887,12 +2963,31 @@ mod tests {
         assert!(db.server_eclectic_leader(guild).await?.is_some());
         assert!(db.random_server_pick(guild, u2).await?.is_some(), "u1 has Track A with 20 plays, unheard by u2");
 
+        // A refresh cannot transfer the crown if the holder was not checked.
+        let (_, deferred) = db.who_knows_and_reconcile_crown(guild, artist_id, 15, &[u1]).await?;
+        assert!(deferred.is_none());
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        db.finish_index(u2).await?;
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
         // Blocking Bob removes his crowns and hides him from server WK and leaderboards.
         db.block_member(guild, u2, false).await?;
         assert_eq!(db.user_crown_count(guild, u2).await?, 0);
         assert_eq!(db.who_knows(Kind::Artist, artist_id, Some(guild)).await?.len(), 1);
         assert!(!db.unblock_member(guild, u2, true).await?, "mod block cannot be self-unblocked");
         assert!(db.unblock_member(guild, u2, false).await?);
+
+        db.reconcile_crown(guild, artist_id, &wk_steal).await?;
+        db.set_crown_settings(guild, Some(50), None).await?;
+        assert_eq!(db.user_crown_count(guild, u2).await?, 0);
+        db.set_crown_settings(guild, Some(30), None).await?;
+        db.reconcile_crown(guild, artist_id, &wk_steal).await?;
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        let discord = 880_002 + i64::from(tag);
+        let err = db.upsert_user(discord, &format!("CROWN-A-{tag}"), "tok").await.unwrap_err();
+        assert!(err.is::<AlreadyLinked>());
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        db.upsert_user(discord, &format!("switched-{tag}"), "tok").await?;
+        assert_eq!(db.user_crown_count(guild, u2).await?, 0);
 
         // Disabling crowns suppresses crown awards.
         let s = db.set_crown_settings(guild, Some(50), Some(false)).await?;

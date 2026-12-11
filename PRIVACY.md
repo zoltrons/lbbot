@@ -14,7 +14,7 @@ When you run `/login`:
 
 After login, the bot downloads your ListenBrainz history and keeps:
 
-- Every listen as a timestamp, a track and an album. The listens are compressed in chunks and stored by internal ids, not as text.
+- Every listen as a timestamp, a track and an album. To recognize duplicate plays, the bot also saves playback timing and fingerprints of the submitted artist and title and the latest recording identifiers. The listens are compressed in chunks and stored by internal ids, not as text.
 - Play counts per artist, album and track.
 - The time of your newest listen, how many listens are stored, and whether your history has finished downloading.
 - Whether you turned on `/privacy`.
@@ -63,7 +63,7 @@ Export downloads use an unlinked temporary file. The operating system reclaims i
 
 Run `/remove confirm:True` (or `,remove confirm`). The bot deletes your account, your token if it still has it, your listening history, your play counts and your server memberships right away. If your account is being linked or its history is being updated, the bot asks you to retry after that operation finishes.
 
-Logging in with a different ListenBrainz account deletes the history and the `,obscurity` score of the previous account.
+Logging in with a different ListenBrainz account deletes the history, crowns and `,obscurity` score of the previous account.
 
 `/remove` doesn't touch logs. The person running the bot has to remove those.
 

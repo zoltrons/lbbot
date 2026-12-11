@@ -1,6 +1,6 @@
 //! Compressed listening history. A chunk is listens in time order, each stored as
 //! timestamp delta, track ID and album ID as varints. Extended chunks (format 1) also encode exact recording
-//! and artist IDs and a source fingerprint; format 2 adds whether the listen counts (see `Uncounted`).
+//! and artist IDs and a source fingerprint; format 2 adds counting flags and format 3 preserves repeat detection inputs.
 //! All formats compress the records using zstd.
 
 use std::cell::RefCell;
@@ -8,9 +8,9 @@ use std::cell::RefCell;
 use anyhow::{Context, Result, bail};
 
 pub const CHUNK: usize = 4096;
-const MAX_RAW: usize = CHUNK * 64;
+const MAX_RAW: usize = CHUNK * 80;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Entry {
     pub ts: i64,
     pub track: i32,
@@ -23,7 +23,7 @@ pub struct Entry {
     pub source: u64,
     /// Why ListenBrainz has this row but the bot doesn't count it; `None` for a counted listen.
     pub uncounted: Option<Uncounted>,
-    /// Not stored, only known while a listen is written, for `mark_repeats`: seconds from the start of the play to
+    /// Inputs for `mark_repeats`: seconds from the start of the play to
     /// `ts` (see `TrackMetadata::start_offset`), half the track's length up to 4 minutes, and the fingerprint of what
     /// the player sent (`TrackMetadata::heard`). They fit the struct's padding, so a history costs no more memory.
     pub started_before: u16,
@@ -40,16 +40,6 @@ pub enum Uncounted {
     /// Another row already counts this play: the same track starting within half its length.
     Duplicate = 2,
 }
-
-/// Rows are equal when what is stored is: the write-time fields don't survive a round trip.
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        (self.ts, self.track, self.album, self.recording, self.artist, self.source, self.uncounted)
-            == (other.ts, other.track, other.album, other.recording, other.artist, other.source, other.uncounted)
-    }
-}
-
-impl Eq for Entry {}
 
 impl Entry {
     pub fn recording_key(&self) -> i32 {
@@ -77,6 +67,11 @@ pub fn mark_repeats(stored: &[Entry], new: &mut [Entry]) {
     mark_repeats_against(&[stored], new);
 }
 
+// End-timestamped plays may start much earlier than the first new timestamp.
+pub fn repeat_since(new: &[Entry]) -> i64 {
+    new.iter().map(Entry::start).min().unwrap_or(i64::MAX).saturating_sub(240)
+}
+
 pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
     const MIN_WINDOW: i64 = 30;
     // The latest play of each artist with that track or fingerprint: (start, window, artist).
@@ -92,10 +87,14 @@ pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
         }))
     };
     let (mut by_track, mut by_heard) = (Plays::default(), Plays::default());
-    let since = new.first().map_or(i64::MAX, |e| e.ts).saturating_sub(3600);
+    let since = repeat_since(new);
     for slice in stored {
         for e in slice.iter().filter(|e| e.counted() && e.ts >= since) {
-            remember(&mut by_track, e.track as u32, (e.start(), MIN_WINDOW, e.artist));
+            let play = (e.start(), i64::from(e.half_length).max(MIN_WINDOW), e.artist);
+            remember(&mut by_track, e.track as u32, play);
+            if e.heard != 0 {
+                remember(&mut by_heard, e.heard, play);
+            }
         }
     }
     for e in new.iter_mut().filter(|e| e.counted()) {
@@ -112,7 +111,8 @@ pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
 }
 
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
-    let flagged = entries.iter().any(|e| !e.counted());
+    let timing = entries.iter().any(|e| e.started_before != 0 || e.half_length != 0 || e.heard != 0);
+    let flagged = timing || entries.iter().any(|e| !e.counted());
     let extended = flagged || entries.iter().any(|e| e.recording != 0 || e.artist != 0 || e.source != 0);
     // Reuse a thread-local zstd CCtx (~1 MB) and varint scratch buffer across chunk writes.
     thread_local! {
@@ -138,13 +138,18 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
             if flagged {
                 put(raw, e.uncounted.map_or(0, |u| u as u64));
             }
+            if timing {
+                put(raw, u64::from(e.started_before));
+                put(raw, u64::from(e.half_length));
+                put(raw, u64::from(e.heard));
+            }
             prev = e.ts;
         }
         let compressed = compressor.compress(raw).expect("zstd compress into Vec cannot fail");
         if extended {
             let mut versioned = Vec::with_capacity(compressed.len() + 1);
             // Legacy chunks start with zstd's frame magic, not this format byte.
-            versioned.push(if flagged { 2 } else { 1 });
+            versioned.push(if timing { 3 } else if flagged { 2 } else { 1 });
             versioned.extend(compressed);
             versioned
         } else {
@@ -155,7 +160,7 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
 
 pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
     let format = match data.first() {
-        Some(&f @ (1 | 2)) => f,
+        Some(&f @ 1..=3) => f,
         _ => 0,
     };
     let extended = format != 0;
@@ -187,13 +192,18 @@ pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
                 entry.artist = get(raw, &mut pos)? as i32;
                 entry.source = get(raw, &mut pos)?;
             }
-            if format == 2 {
+            if format >= 2 {
                 entry.uncounted = match get(raw, &mut pos)? {
                     0 => None,
                     1 => Some(Uncounted::Skip),
                     2 => Some(Uncounted::Duplicate),
                     other => bail!("unknown listen flag {other}"),
                 };
+            }
+            if format >= 3 {
+                entry.started_before = get(raw, &mut pos)?.try_into()?;
+                entry.half_length = get(raw, &mut pos)?.try_into()?;
+                entry.heard = get(raw, &mut pos)?.try_into()?;
             }
             out.push(entry);
         }
@@ -283,6 +293,25 @@ mod tests {
         let mut bad = vec![2];
         bad.extend(zstd::bulk::compress(&raw, 3).unwrap());
         assert!(decode(&bad).is_err(), "an unknown flag is refused rather than counted");
+    }
+
+    #[test]
+    fn split_import_matches_single_batch() {
+        let first = Entry { ts: 1000, track: 1, half_length: 100, heard: 42, ..Entry::default() };
+        for next in [
+            Entry { ts: 1060, track: 1, ..Entry::default() },
+            Entry { ts: 1200, started_before: 190, track: 2, heard: 42, ..Entry::default() },
+            Entry { ts: 5000, started_before: 4000, track: 1, ..Entry::default() },
+        ] {
+            let mut both = [first, next];
+            mark_repeats(&[], &mut both);
+            let stored = decode(&encode(&[first])).unwrap();
+            let mut later = [next];
+            mark_repeats(&stored, &mut later);
+            assert_eq!(later[0].uncounted, Some(Uncounted::Duplicate));
+            assert_eq!(both, [stored[0], later[0]]);
+            assert_eq!(decode(&encode(&both)).unwrap(), both);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ lbbot is a Discord bot in the style of fmbot, built on ListenBrainz (LB) instead
 
 A user runs `/login` and pastes their LB user token into a Discord modal. The bot checks the token with LB, takes the username from LB's answer, and stores the token encrypted with XChaCha20-Poly1305, bound to the user (`src/crypto.rs`), until the full index it starts is done. Then the token is deleted. Discord user and server ids are stored only as keyed BLAKE3 hashes. Both use subkeys of `TOKEN_KEY`. If that key is lost, the hashed ids no longer match anyone and users have to log in again. Card images need LB's metadata lookups, which require a token; they use the operator's own `LB_TOKEN`. The text command `,login` doesn't accept a token. It points to `/login` instead, so nobody pastes a token into a public channel.
 
-Logging in with a different LB account deletes the old listening data and indexes the new account from scratch.
+Logging in with a different LB account clears the old history and crowns and indexes the new account from scratch. Linking a name already held by another Discord account is refused. Migration 0021 preserves any existing conflicting links for manual resolution.
 
 ## Fetching listening history
 
@@ -24,7 +24,9 @@ When `,update` restarts an unfinished import, or finds one already running after
 
 Incremental updates normally include the last stored second and reconcile overlapping records by recording MSID and occurrence count, with names as a fallback for older rows. Each pass fetches at most ten pages. If a single second fills a page and prevents progress, the bot reports the gap so the user can request a fresh export. Once the export covers that second, subsequent refreshes can continue after it.
 
-The bot refreshes active accounts at 06:00 and 14:00 UTC and when commands need recent data. The scheduled refresh covers users who listened in the last 30 days. `,update` compares the number of stored rows, counted or not, with LB's listen count. More rows on LB means a backdated import or a gap, which a fresh `/login` export fixes. Fewer is normal: on five accounts checked, LB's counter was 31 to 250 below the listens its API and exports return. Listens deleted on LB also lower it; the stored history keeps those until the next `/login`. Changes that preserve the same total can still require a fresh `/login` export.
+At 06:00 UTC the bot checks all indexed accounts, including empty and dormant ones. At 14:00 UTC it checks accounts with a listen in the last 30 days. The separate playing-now loop checks current listeners every minute. Other users rotate through 5, 30, 240 or 720 minute intervals according to how recently they listened.
+
+`,update` compares complete seconds in the newest page (up to 1,000 listens) with stored rows, including skips and duplicates. If the count stays stable and replacing that interval gives the same total as ListenBrainz, it rebuilds the counters atomically. A matching total alone cannot verify older edits. Use `,update full` or `/update full:true` for those. Full updates page through public listens with a 60-second fetch budget and replace history only when both count checks agree with the result. A fresh `/login` requests an export if paging fails, a second fills a page or the counter lags behind the API.
 
 ## What counts as a listen
 
@@ -75,7 +77,7 @@ The `artists`, `albums` and `tracks` tables are dictionaries that map normalized
 
 The `user_artists`, `user_albums` and `user_tracks` tables hold one play count per user and entity. Their primary key starts with the entity id, which makes "everyone who played X, sorted by plays" a single index lookup.
 
-The `history` table stores each user's full listen list, used by future time-based commands like streaks and discoveries. Listens are packed in chunks of up to 4,096. Each entry stores the time since the previous listen, the track ID and the album ID. Extended chunks also store the exact recording and artist IDs and, from format 2, whether the row counts. Listens at the newest stored second also keep a fingerprint of their ListenBrainz recording MSID, for matching the next update; older listens drop it when their chunk is written, since it was 41% of a stored history. A second whose listens span two chunks keeps the fingerprints in the earlier chunk, which is not rewritten. `users.listens` is the number of counted rows; `skipped` and `duplicates` hold the rest. Each chunk is compressed with zstd (`src/history.rs`).
+The `history` table stores each user's full listen list, used by future time-based commands like streaks and discoveries. Listens are packed in chunks of up to 4,096. Each entry stores the time since the previous listen, the track ID and the album ID. Extended chunks also store the exact recording and artist IDs and, from format 2, whether the row counts. Format 3 keeps the playback start offset, repeat window and a fingerprint of the original artist and title so split updates can detect the same duplicates as a full import. Listens at the newest stored second also keep a fingerprint of their ListenBrainz recording MSID, for matching the next update; older listens drop it when their chunk is written, since it was 41% of a stored history. A second whose listens span two chunks keeps the fingerprints in the earlier chunk, which is not rewritten. `users.listens` is the number of counted rows; `skipped` and `duplicates` hold the rest. Each chunk is compressed with zstd (`src/history.rs`).
 
 The `guild_members` table lists which registered users are in which Discord server, and `guilds` stores custom prefixes.
 
@@ -85,7 +87,7 @@ New listens are written in one transaction. The bot rewrites the last history ch
 
 ## WhoKnows
 
-`,w`, `,wa` and `,wt` (artist, album, track) answer "who in this server played this, and how much". Without an argument they use the user's current or last track. With one they take `Artist` or `Artist - Name`. The bot fetches the user's newest listens first, so their own count is current, then reads the top 15 from the counter table, joined with `guild_members` for server lists. The footer shows listener count, total plays and the average. If the asking user has played it but isn't in the top 15, their row is added at the bottom.
+`,w`, `,wa` and `,wt` (artist, album, track) answer "who in this server played this, and how much". Without an argument they use the user's current or last track. With one they take `Artist` or `Artist - Name`. The bot fetches the user's newest listens first, so their own count is current, then reads the top 15 from the counter table, joined with `guild_members` for server lists. Before awarding a server crown, the bot checks the two leaders and the incumbent, reusing refreshes for up to 30 seconds. If any check is incomplete the ranking is still shown and the crown stays unchanged. Imports revalidate held crowns without awarding new ones. The footer shows listener count, total plays and the average. If the asking user has played it but isn't in the top 15, their row is added at the bottom.
 
 When the current listen has a known conflicting artist or recording identity, WhoKnows uses its exact counters. A typed name matching multiple identities asks the user to query a linked current listen instead of combining those artists or recordings. When a current listen has an identity that is not stored locally yet, the bot reports unverified counts rather than saying nobody has listened. Existing extended history is used to build recording counters once at startup after upgrading.
 

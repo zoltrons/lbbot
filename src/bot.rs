@@ -101,6 +101,7 @@ pub struct CachedPopularity {
 enum Cmd {
     Login,
     Update,
+    FullUpdate,
     /// `lb`: a ListenBrainz username for someone who isn't on the bot.
     Np { target: Option<i64>, lb: Option<String> },
     Wk { kind: Kind, global: bool, query: Option<String> },
@@ -291,7 +292,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "unlinked" | "unmapped" => hist(Hc::Unlinked, Kind::Track),
         "timezone" | "tz" | "settimezone" => Some(Cmd::Timezone(query.clone())),
         "login" | "set" | "setusername" | "connect" => Some(Cmd::Login),
-        "update" | "u" => Some(Cmd::Update),
+        "update" | "u" => Some(if rest.trim().eq_ignore_ascii_case("full") { Cmd::FullUpdate } else { Cmd::Update }),
         "np" | "nowplaying" => {
             let (target, rest) = crate::hist::extract_mention(rest);
             Some(Cmd::Np { target, lb: crate::hist::lb_user(&rest) })
@@ -356,7 +357,7 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
     let lb_user = || StringBuilder::new("lb-user", "A ListenBrainz username, also for people not on the bot").required(false);
     let mut out = vec![
         cmd("login", "Connect your ListenBrainz account").build(),
-        cmd("update", "Fetch your latest listens").build(),
+        cmd("update", "Fetch your latest listens").option(BooleanBuilder::new("full", "Rebuild from public listening history").required(false)).build(),
         cmd("np", "Current or last played track").option(target_user()).option(lb_user()).build(),
         cmd("recent", "Most recent tracks").option(target_user()).option(lb_user()).build(),
         cmd("top", "Your top artists, albums or tracks as a list")
@@ -585,7 +586,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
     let wk = |kind, global| Some(Cmd::Wk { kind, global, query: string("query") });
     match data.name.as_str() {
         "login" => Some(Cmd::Login),
-        "update" => Some(Cmd::Update),
+        "update" => Some(if bool_in(&data.options, "full") == Some(true) { Cmd::FullUpdate } else { Cmd::Update }),
         "np" => Some(Cmd::Np { target: user_opt("user"), lb: string("lb-user") }),
         "recent" => Some(Cmd::Recent { arg: user_and_lb(&data.options) }),
         "top" => {
@@ -1301,7 +1302,12 @@ impl Bot {
         let Some(lb_name) = self.ingest.lb.validate_token(token).await? else {
             return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
         };
-        let user_id = self.db().upsert_user(ctx.discord_id, &lb_name, token).await?;
+        let user_id = match self.db().upsert_user(ctx.discord_id, &lb_name, token).await {
+            Err(e) if e.is::<crate::db::AlreadyLinked>() => {
+                return Ok(reply("This ListenBrainz account is already linked. Remove the link from the other Discord account first."));
+            }
+            result => result?,
+        };
         self.forget_suggestions(user_id);
         self.forget_member_cache(ctx.discord_id).await;
         if let Some(g) = ctx.guild
@@ -1619,7 +1625,7 @@ impl Bot {
                     Ok(reply(format!("I don't know that time zone. {hint}")))
                 }
             },
-            Cmd::Update => {
+            Cmd::Update | Cmd::FullUpdate => {
                 if !user.indexed {
                     // The previous index stopped on an error; its token is kept until an index finishes.
                     if user.lb_token.is_none() {
@@ -1641,15 +1647,22 @@ impl Bot {
                 if self.ingest.is_busy(user.discord_hash) {
                     return Ok(reply("Your history is downloading now. It will be up to date when it finishes."));
                 }
+                if matches!(cmd, Cmd::FullUpdate) {
+                    return Ok(reply(match self.ingest.full_sync(&user).await? {
+                        Some(n) => format!("Rebuilt your history with **{}** counted listens.", num(n as i64)),
+                        None => "Could not verify the full history. No replacement was made. Retry or use /login for a fresh export.".to_owned(),
+                    }));
+                }
                 use crate::ingest::SyncStatus;
                 let (n, status) = self.ingest.sync(&user).await?;
                 let status = match status {
-                    SyncStatus::Current => "Every listen on ListenBrainz is stored.".to_owned(),
-                    SyncStatus::MissingRows => "ListenBrainz has more listens than are stored: a backdated import or an incomplete sync. Run `/login` again to download it fresh.".to_owned(),
+                    SyncStatus::Reconciled => "Reconciled recent edits with ListenBrainz.".to_owned(),
+                    SyncStatus::Current => "The stored row count matches ListenBrainz. Use `,update full` for older edits.".to_owned(),
+                    SyncStatus::MissingRows => "ListenBrainz has more listens than are stored: a backdated import or an incomplete sync. Try `,update full` or use `/login` for an export.".to_owned(),
                     SyncStatus::DeletedRows(n) => format!(
-                        "ListenBrainz's listen counter shows {n} fewer than the listens it returns. Its counter often runs a little behind; listens you deleted there also stay here until you run `/login` again."
+                        "ListenBrainz's listen counter shows {n} fewer than the listens it returns. The counter may be delayed. For older deletions use `,update full` or `/login`."
                     ),
-                    SyncStatus::NeedsExport => "A single second filled a ListenBrainz page. Run `/login` to import the missing history.".to_owned(),
+                    SyncStatus::NeedsExport => "The current history needs a fresh export. Run `/login` to import it.".to_owned(),
                     SyncStatus::Unverified => "The total could not be verified. Run the update again to check.".to_owned(),
                 };
                 let stored = self.db().user(user.id).await?;
@@ -1740,7 +1753,7 @@ impl Bot {
         let counts = async {
             if kind == Kind::Artist && !global && let Some(g) = guild {
                 let ((rows, crown), own) = tokio::try_join!(
-                    self.db().who_knows_and_reconcile_crown(g, id, crate::social::PAGE_SIZE as i64),
+                    self.checked_crown(g, id),
                     self.db().plays_in_scope(kind, id, user.id, guild, global),
                 )?;
                 Ok::<_, anyhow::Error>((rows, own, crown))
@@ -2955,6 +2968,9 @@ pub(crate) mod tests {
             resolved: None,
             target_id: None,
         };
+        assert!(matches!(parse_text("update", "full"), Some(Cmd::FullUpdate)));
+        assert!(matches!(parse_slash(&data("update", vec![("full", CommandOptionValue::Boolean(true))])), Some(Cmd::FullUpdate)));
+        assert!(matches!(parse_slash(&data("update", vec![])), Some(Cmd::Update)));
         // Every registered command reaches a handler; a command added to the list but not to the parser would do nothing.
         for command in slash_commands(true) {
             if command.kind == CommandType::User {

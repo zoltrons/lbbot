@@ -189,6 +189,35 @@ impl Bot {
         })
     }
 
+    /// Refresh the two leading listeners and incumbent before opening the crown transaction.
+    pub(crate) async fn checked_crown(&self, guild: i64, artist: i32)
+        -> Result<(Vec<crate::db::WkRow>, Option<crate::db::CrownStatus>)>
+    {
+        let rows = self.db().who_knows_page(Kind::Artist, artist, Some(guild), 0, PAGE_SIZE as i64).await?;
+        if !self.db().guild_settings(guild).await?.crowns_enabled {
+            return Ok((rows, None));
+        }
+        let mut candidates = self.db().crown_holder_ids(guild, artist).await?;
+        if candidates.is_empty() && rows.len() < 2 {
+            return Ok((rows, None));
+        }
+        candidates.extend(rows.iter().take(2).map(|r| r.user_id));
+        candidates.sort_unstable();
+        candidates.dedup();
+        let checks = candidates.iter().copied().map(|id| async move {
+            let u = self.db().user(id).await.ok()?;
+            if !u.indexed { return None; }
+            self.ingest.refresh_for_command(&u).await.ok().flatten().map(|_| id)
+        });
+        let verified: Vec<_> = futures_util::future::join_all(checks).await.into_iter().flatten().collect();
+        if verified.len() != candidates.len() {
+            // A quick card must be redrawn even when a deferred refresh added zero listens.
+            crate::later::defer(async { true });
+            return Ok((rows, None));
+        }
+        self.db().who_knows_and_reconcile_crown(guild, artist, PAGE_SIZE as i64, &verified).await
+    }
+
     /// Renders a paginated WhoKnows page for a known entity ID (used by buttons, namesake picker, and `np` WhoKnows button).
     pub(crate) async fn wk_by_id(
         &self, ctx: &Ctx, user: &User, kind: Kind, global: bool, entity_id: i32, page: usize,
@@ -201,7 +230,7 @@ impl Bot {
         let counts = async {
             if kind == Kind::Artist && !global && page == 0 && let Some(g) = guild {
                 let ((rows, crown), own) = tokio::try_join!(
-                    self.db().who_knows_and_reconcile_crown(g, entity_id, PAGE_SIZE as i64),
+                    self.checked_crown(g, entity_id),
                     self.db().plays_in_scope(kind, entity_id, user.id, guild, global),
                 )?;
                 Ok::<_, anyhow::Error>((rows, own, crown))
@@ -1154,6 +1183,13 @@ mod tests {
         let ctx = Ctx { received: Instant::now(), discord_id: d1, guild: Some(guild), name: "Alice".into() };
         let artist_id = db.find(Kind::Artist, &a_name, None).await?.unwrap().0;
 
+        // An unfinished import must not claim a crown.
+        assert!(bot.checked_crown(guild, artist_id).await?.1.is_none());
+        assert_eq!(db.user_crown_count(guild, u1_id).await?, 0);
+        for id in [u1_id, u2_id] {
+            db.finish_index(id).await?;
+            bot.ingest.mark_recent(id);
+        }
         // Enabled crowns: Alice claims the crown and sees 👑.
         let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
         assert!(wk_on.embed.description.as_deref().unwrap_or_default().contains("👑"));

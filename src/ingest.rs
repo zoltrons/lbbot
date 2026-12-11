@@ -88,6 +88,7 @@ pub enum SyncStatus {
     Current,
     /// ListenBrainz reports more rows than are stored: a backdated import, or listens behind the cursor.
     MissingRows,
+    Reconciled,
     /// ListenBrainz's counter reports this many fewer rows. On every account checked it ran a little behind the
     /// listens LB returns (0.05–0.25%); deletions there, which the stored history keeps, also lower it.
     DeletedRows(i64),
@@ -367,10 +368,19 @@ impl Ingest {
                     None => return Err(e),
                 },
             }
+            let local = self.db.user(user.id).await?;
+            let page = if local.stored_rows() != 0 || before != 0 {
+                self.lb.newest_listen_page(&fresh.lb_name, Prio::Command, &mut None).await?
+            } else {
+                Vec::new()
+            };
             let after = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
             if before == after {
+                if let Some(status) = self.check_recent(&local, after, page).await? {
+                    return Ok((added, status));
+                }
                 self.mark_recent(fresh.id);
-                let stored = self.db.user(user.id).await?.stored_rows();
+                let stored = local.stored_rows();
                 let status = match after.cmp(&stored) {
                     std::cmp::Ordering::Equal => SyncStatus::Current,
                     std::cmp::Ordering::Greater => SyncStatus::MissingRows,
@@ -380,6 +390,73 @@ impl Ingest {
             }
         }
         Ok((added, SyncStatus::Unverified))
+    }
+
+    // A full newest page can cut through a second. Only compare complete seconds.
+    async fn check_recent(&self, user: &User, count: i64, page: Vec<Listen>) -> Result<Option<SyncStatus>> {
+        let from = if page.len() == PAGE {
+            page.iter().map(|l| l.listened_at as i64).min().unwrap().saturating_add(1)
+        } else { 0 };
+        if from > 0 && user.counting_version < crate::db::COUNTING_VERSION {
+            return Ok(Some(SyncStatus::NeedsExport));
+        }
+        let mut recent = self.db.intern(&page).await?;
+        recent.retain(|e| e.ts >= from);
+        if from > 0 && recent.is_empty() {
+            return Ok(Some(SyncStatus::NeedsExport));
+        }
+        let mut stored = self.db.raw_since(user.id, from).await?;
+        let key = |e: &Entry| (e.ts, e.track, e.album, e.artist, e.recording, e.started_before, e.half_length, e.heard, e.uncounted == Some(crate::history::Uncounted::Skip));
+        stored.sort_by_key(key);
+        recent.sort_by_key(key);
+        if stored.iter().map(key).eq(recent.iter().map(key)) {
+            return Ok(None);
+        }
+        // Do not replace data on a partial page, stale counter, or ambiguous boundary.
+        if user.stored_rows() - stored.len() as i64 + recent.len() as i64 != count {
+            return Ok(Some(SyncStatus::Unverified));
+        }
+        let _permit = self.heavy.acquire().await?;
+        let mut entries = if from == 0 { Vec::new() } else {
+            let mut prefix = self.db.raw_since(user.id, 0).await?;
+            prefix.retain(|e| e.ts < from);
+            prefix
+        };
+        entries.extend(recent);
+        if entries.len() as i64 != count {
+            return Ok(Some(SyncStatus::Unverified));
+        }
+        self.replace_checked(user, entries).await?;
+        Ok(Some(SyncStatus::Reconciled))
+    }
+
+    async fn replace_checked(&self, user: &User, entries: Vec<Entry>) -> Result<usize> {
+        let mut tx = self.db.begin_import(user.id).await?;
+        let counted = Db::write_listens(&mut tx, user.id, entries, false).await?;
+        Db::complete_import(&mut tx, user.id, false).await?;
+        tx.commit().await?;
+        self.mark_recent(user.id);
+        Ok(counted)
+    }
+
+    pub async fn full_sync(self: &Arc<Self>, user: &User) -> Result<Option<usize>> {
+        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
+        let Some(user) = self.db.indexed_account(user).await? else { return Ok(None) };
+        let _permit = self.heavy.acquire().await?;
+        let before = self.lb.listen_count(&user.lb_name, Prio::Command).await?;
+        let (entries, complete) = self.read_pages(&user.lb_name, 0, false, Prio::Command,
+            Some(tokio::time::Instant::now() + EXPORT_VERIFICATION_BUDGET), &mut None, usize::MAX).await;
+        match complete {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) if e.is::<PagingLimit>() => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let after = self.lb.listen_count(&user.lb_name, Prio::Command).await?;
+        if before != after || entries.len() as i64 != after {
+            return Ok(None);
+        }
+        Ok(Some(self.replace_checked(&user, entries).await?))
     }
 
     async fn update(self: &Arc<Self>, user: &User, prio: Prio) -> Result<Refresh> {
@@ -415,7 +492,7 @@ impl Ingest {
         }
     }
 
-    fn mark_recent(&self, user_id: i32) {
+    pub(crate) fn mark_recent(&self, user_id: i32) {
         self.recent.insert(user_id, ());
     }
 
@@ -820,8 +897,10 @@ impl Ingest {
 pub async fn refresh_loop(ingest: Arc<Ingest>) {
     loop {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        tokio::time::sleep(Duration::from_secs(secs_until_refresh(now))).await;
-        let users = match ingest.db.active_users().await {
+        let wait = secs_until_refresh(now);
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let morning = (now + wait) % 86_400 == 6 * 3600;
+        let users = match ingest.db.scheduled_users(morning).await {
             Ok(users) => users,
             Err(e) => {
                 tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "refresh: listing users failed");
@@ -1354,6 +1433,57 @@ mod tests {
         let _guard = ingest.claim(user.discord_hash).expect("account deletion can acquire the lock");
         db.delete_user(id).await?;
         assert!(db.user_by_discord(discord).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_update_checks_counts_before_replacement() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(91371, "full-check", "tok").await?;
+        db.store(id, db.intern(&[listen(50, 1)]).await?, true).await?;
+        db.finish_index(id).await?;
+        const ONE: &str = r#"{"payload":{"count":1}}"#;
+        const TWO: &str = r#"{"payload":{"count":2}}"#;
+        const PAGE_ONE: &str = r#"{"payload":{"listens":[{"listened_at":100,"track_metadata":{"artist_name":"A","track_name":"Changed"}}]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[
+            (200, 20, ONE), (200, 19, PAGE_ONE), (200, 18, TWO),
+            (200, 17, ONE), (200, 16, PAGE_ONE), (200, 15, ONE),
+        ]).await;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let user = db.user(id).await?;
+        assert_eq!(ingest.full_sync(&user).await?, None);
+        assert_eq!(db.user(id).await?.last_ts, 50);
+        assert_eq!(ingest.full_sync(&user).await?, Some(1));
+        assert_eq!(db.user(id).await?.last_ts, 100);
+        assert_eq!(server.await?.len(), 6);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edited_recent_history_and_dormant_accounts() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(91370, "edited-recent", "tok").await?;
+        db.store(id, db.intern(&[listen(100, 1), listen(200, 2)]).await?, true).await?;
+        db.finish_index(id).await?;
+        let user = db.user(id).await?;
+        assert!(db.scheduled_users(true).await?.iter().any(|u| u.id == id));
+        assert!(!db.scheduled_users(false).await?.iter().any(|u| u.id == id));
+        let minute = crate::hist::now() / 60;
+        assert!(!db.warm_users(minute, &[]).await?.iter().any(|u| u.id == id));
+        assert!(db.warm_users(minute, &[id]).await?.iter().any(|u| u.id == id));
+        let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
+        let edit = vec![listen(200, 2), listen(120, 3)];
+        assert_eq!(ingest.check_recent(&user, 2, edit).await?, Some(super::SyncStatus::Reconciled));
+        let rows = db.raw_since(id, 0).await?;
+        assert_eq!(rows[0].ts, 120);
+        assert_eq!(ingest.check_recent(&user, 2, vec![listen(120, 3)]).await?, Some(super::SyncStatus::Unverified));
+        assert_eq!(db.raw_since(id, 0).await?, rows);
+        assert_eq!(ingest.check_recent(&user, 1, vec![listen(120, 3)]).await?, Some(super::SyncStatus::Reconciled));
+        assert_eq!(db.user(id).await?.listens, 1);
+        db.delete_user(id).await?;
         Ok(())
     }
 

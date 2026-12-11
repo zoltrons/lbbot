@@ -40,7 +40,8 @@ Personal and global commands also work in direct messages with the bot.
 | `,lt` | Listening time, from track lengths |
 | `,unlinked` | Your top tracks without a verified MusicBrainz recording ID |
 | `/timezone` | The time zone your days and hours are counted in; suggests the one for your Discord language |
-| `,update` | Fetch your latest listens |
+| `,update` | Fetch new listens and check the newest page for edits and deletions |
+| `,update full` | Rebuild from public listens (slash command `/update full:true`). Use `/login` for an export if verification fails. |
 | `,privacy` | Show or hide yourself in global lists |
 | `,remove` | Delete your account and data |
 | `/prefix` | Change the server's prefix (needs Manage Server) |
@@ -48,7 +49,7 @@ Personal and global commands also work in direct messages with the bot.
 
 Without an argument, `,w`, `,wa` and `,wt` use the track you are playing. With one, they take `Artist` or `Artist - Name`. The same goes for `,dd`, `,ll` and `,apc`. Commands over a period take `week`, `month`, `quarter`, `half`, `year`, `alltime` or a number of days like `90d`; `,streaks`, `,gaps`, `,discoveries`, `,od`, `,comebacks` and `,movers` also take `artists`, `albums` or `tracks`.
 
-After you log in, the bot imports your ListenBrainz export and deletes your token once the import is verified. If the import fails, the encrypted token is retained for `,update` to retry. After a successful import, `,update` fetches recent listens and compares what is stored with ListenBrainz's count. Counts follow Last.fm's rules: skips (under 30 seconds or half the track) and one play sent twice (two scrobblers, or overlapping Last.fm and Spotify imports) are stored but not counted, and `,update` says how many. Run `/login` for a fresh export after changing older listens.
+After you log in, the bot imports your ListenBrainz export and deletes your token once the import is verified. If the import fails, the encrypted token is retained for `,update` to retry. After a successful import, `,update` fetches recent listens and compares what is stored with ListenBrainz's count. Counts follow Last.fm's rules: skips (under 30 seconds or half the track) and one play sent twice (two scrobblers, or overlapping Last.fm and Spotify imports) are stored but not counted, and `,update` says how many. Use `,update full` after changing older listens. A ListenBrainz account can only be linked to one Discord account at a time.
 
 ## Running it
 

@@ -91,7 +91,7 @@
   <h3>Your imported history and settings</h3>
   <p>After login, the bot downloads your ListenBrainz history. It saves the following in your account.</p>
   <ul>
-    <li>The time, track and album for each listen. The bot uses internal IDs for the track and album and compresses the listens in chunks.</li>
+    <li>The time, track and album for each listen. To recognize duplicate plays, the bot also saves playback timing and fingerprints of the submitted artist and title and the latest recording identifiers. The bot uses internal IDs for the track and album and compresses the listens in chunks.</li>
     <li>How many times you've played each artist, album and track.</li>
     <li>The time of your latest listen and the number of listens stored. The bot also records whether the download finished.</li>
     <li>Your <code>/privacy</code> setting.</li>
@@ -131,7 +131,7 @@
 
   <h2 id="delete">How to delete your data</h2>
   <p>Run <code>/remove confirm:True</code> or <code>,remove confirm</code>. The bot immediately deletes your account, listening history, play counts and server memberships. It also deletes your token if it still has it. If the bot is linking your account or updating your history, it asks you to try again once that finishes.</p>
-  <p>If you log in with another ListenBrainz account, the bot clears the old account's history and <code>,obscurity</code> score.</p>
+  <p>If you log in with another ListenBrainz account, the bot clears the old account's history, crowns and <code>,obscurity</code> score.</p>
   <p><code>/remove</code> leaves the logs in place. Ask the person running the bot to delete them.</p>
   <p>You can revoke or regenerate your token at <a href="https://listenbrainz.org/settings/">listenbrainz.org/settings</a> to stop the old token working anywhere. Once the bot has verified the import, it deletes its copy of the token and reads only your public listens.</p>
   <p>If you add older listens to ListenBrainz and want the bot to download your history again, run <code>/login</code>.</p>

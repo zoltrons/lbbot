@@ -1,5 +1,5 @@
 //! Warms what a card would otherwise resolve cold (like neon's stored covers, but ahead of the command): every
-//! minute each active listener's playing track gets its track and artist art resolved into the art cache, their
+//! minute each currently playing listener's playing track gets its track and artist art resolved into the art cache, their
 //! listens are fetched when the track changed (the previous one was scrobbled), and the pooled connections to
 //! ListenBrainz and Discord stay open. Only URLs are resolved: cards embed cover URLs, so nothing is
 //! downloaded.
@@ -26,13 +26,17 @@ pub async fn run(bot: Arc<Bot>) {
         if let Err(e) = bot.http.gateway().await {
             tracing::debug!(error = %crate::bot::redacted(&e), "discord warm request failed");
         }
-        let users = match bot.db().active_users().await {
+        let minute = crate::hist::now() / 60;
+        let active: Vec<i32> = playing.lock().unwrap().keys().copied().collect();
+        let users = match bot.db().warm_users(minute, &active).await {
             Ok(users) => users,
             Err(e) => {
                 tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "warm: listing users failed");
                 continue;
             }
         };
+        let live: std::collections::HashSet<_> = users.iter().map(|u| u.id).collect();
+        playing.lock().unwrap().retain(|id, _| live.contains(id));
         futures_util::stream::iter(users)
             .for_each_concurrent(WARM_CONCURRENCY, |user| {
                 let (bot, playing) = (&bot, &playing);
@@ -53,7 +57,12 @@ pub async fn run(bot: Arc<Bot>) {
                                 },
                             );
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            let stopped = playing.lock().unwrap().remove(&user.id).is_some();
+                            if stopped {
+                                bot.ingest.refresh_background(&user).await;
+                            }
+                        }
                         Err(e) => tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "warm: playing now failed"),
                     }
                 })
