@@ -386,7 +386,7 @@ impl Db {
     /// Also returns a random number 0..4 for the pick mode.
     pub async fn featured_user(&self) -> Result<Option<(String, i32)>> {
         Ok(sqlx::query_as(
-            "SELECT lb_name, floor(random() * 4)::int FROM users
+            "SELECT lb_name, floor(random() * 4)::int FROM ranked_users
              WHERE indexed AND NOT private AND last_ts > extract(epoch FROM now())::bigint - 30 * 86400
              ORDER BY random() LIMIT 1",
         )
@@ -823,13 +823,13 @@ impl Db {
         Ok(sqlx::query_as(
             "WITH exact AS (
                  SELECT c.artist_id, sum(c.plays)::bigint AS plays
-                 FROM guild_members gm JOIN artist_identity_plays c ON c.user_id = gm.user_id
+                 FROM ranked_members gm JOIN artist_identity_plays c ON c.user_id = gm.user_id
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
                  GROUP BY c.artist_id
              ), named AS (
                  SELECT c.artist_id, sum(c.plays)::bigint AS plays
-                 FROM guild_members gm JOIN artist_plays c ON c.user_id = gm.user_id
+                 FROM ranked_members gm JOIN artist_plays c ON c.user_id = gm.user_id
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
                  GROUP BY c.artist_id
@@ -869,7 +869,7 @@ impl Db {
     /// Server members who ran `,obscurity`, most underground first: (user id, name, score).
     pub async fn member_obscurity(&self, guild: i64) -> Result<Vec<(i32, String, i16)>> {
         Ok(sqlx::query_as(
-            "SELECT u.id, gm.name, u.obscurity FROM guild_members gm JOIN users u ON u.id = gm.user_id
+            "SELECT u.id, gm.name, u.obscurity FROM ranked_members gm JOIN users u ON u.id = gm.user_id
              WHERE gm.guild_hash = $1 AND u.obscurity IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
              ORDER BY u.obscurity DESC, u.id",
@@ -1193,11 +1193,11 @@ impl Db {
         };
         let (vis_join, vis_where) = if guild.is_some() {
             (
-                "JOIN guild_members gm ON gm.user_id = p.user_id AND gm.guild_hash = $2",
+                "JOIN ranked_members gm ON gm.user_id = p.user_id AND gm.guild_hash = $2",
                 "AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = gm.user_id)",
             )
         } else {
-            ("JOIN users u ON u.id = p.user_id AND NOT u.private", "")
+            ("JOIN ranked_users u ON u.id = p.user_id AND NOT u.private", "")
         };
         let sql = format!(
             "SELECT c.id,
@@ -1307,7 +1307,7 @@ impl Db {
                 Some(guild) => sqlx::query_as(AssertSqlSafe(format!(
                     "{cte}
                      SELECT u.id AS user_id, gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                     FROM c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $3
+                     FROM c JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $3
                      JOIN users u ON u.id = c.user_id
                      WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = u.id)
                      ORDER BY c.plays DESC, u.id LIMIT $4 OFFSET $5"
@@ -1316,7 +1316,7 @@ impl Db {
                 None => sqlx::query_as(AssertSqlSafe(format!(
                     "{cte}
                      SELECT u.id AS user_id, u.lb_name AS name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                     FROM c JOIN users u ON u.id = c.user_id
+                     FROM c JOIN ranked_users u ON u.id = c.user_id
                      WHERE NOT u.private
                      ORDER BY c.plays DESC, u.id LIMIT $3 OFFSET $4"
                 )))
@@ -1327,7 +1327,7 @@ impl Db {
         Ok(match guild {
             Some(guild) => sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT u.id AS user_id, gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                 FROM {table} c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $2
+                 FROM {table} c JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $2
                  JOIN users u ON u.id = c.user_id
                  WHERE c.{col} = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = u.id)
@@ -1336,7 +1336,7 @@ impl Db {
             .bind(id).bind(self.1.id(guild)).bind(limit).bind(offset).fetch_all(&self.0).await?,
             None => sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT u.id AS user_id, u.lb_name AS name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                 FROM {table} c JOIN users u ON u.id = c.user_id
+                 FROM {table} c JOIN ranked_users u ON u.id = c.user_id
                  WHERE c.{col} = $1 AND NOT u.private ORDER BY c.plays DESC, u.id LIMIT $2 OFFSET $3"
             )))
             .bind(id).bind(limit).bind(offset).fetch_all(&self.0).await?,
@@ -1348,7 +1348,7 @@ impl Db {
         if let Some(guild) = guild {
             let gh = self.1.id(guild);
             let eligible: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM guild_members gm WHERE gm.guild_hash = $1 AND gm.user_id = $2)
+                "SELECT EXISTS (SELECT 1 FROM ranked_members gm WHERE gm.guild_hash = $1 AND gm.user_id = $2)
                     AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = $2)",
             )
             .bind(gh)
@@ -1358,6 +1358,10 @@ impl Db {
             if !eligible {
                 return Ok(0);
             }
+        }
+        if global && !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM ranked_users WHERE id = $1)")
+            .bind(user_id).fetch_one(&self.0).await? {
+            return Ok(0);
         }
         self.plays(kind, id, user_id, global).await
     }
@@ -1559,7 +1563,7 @@ impl Db {
                  SELECT c.user_id, c.artist_id, a.base_id, c.plays::bigint,
                      EXISTS (SELECT 1 FROM artists v WHERE (v.base_id = a.base_id OR v.id = a.base_id) AND v.mbid <> a.mbid) AS ambiguous
                  FROM artist_identity_plays c JOIN artists a ON a.id = c.artist_id
-                 JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
+                 JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
                  WHERE a.base_id = ANY($2) OR c.artist_id = ANY($2)
              ), counts AS (
                  SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce((
@@ -1572,7 +1576,7 @@ impl Db {
                  WHERE user_id IN (SELECT DISTINCT user_id FROM counts) GROUP BY user_id
              )
              SELECT u.id, gm.name, u.listens::bigint + coalesce(cr.plays, 0), c.artist_id, c.plays
-             FROM counts c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
+             FROM counts c JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
              JOIN users u ON u.id = c.user_id LEFT JOIN credited cr ON cr.user_id = c.user_id
              WHERE c.plays > 0
                AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = u.id)",
@@ -1762,7 +1766,7 @@ impl Db {
                      ) x GROUP BY user_id
                  )
                  SELECT u.id AS user_id, gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                 FROM c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $3
+                 FROM c JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $3
                  JOIN users u ON u.id = c.user_id
                  WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = u.id)
                  ORDER BY c.plays DESC, u.id LIMIT $4",
@@ -1774,7 +1778,7 @@ impl Db {
             let table = if exact { "artist_identity_plays" } else { "artist_plays" };
             let rows: Vec<WkRow> = sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT u.id AS user_id, gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
-                 FROM {table} c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $2
+                 FROM {table} c JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $2
                  JOIN users u ON u.id = c.user_id
                  WHERE c.artist_id = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = u.id)
@@ -1802,7 +1806,7 @@ impl Db {
         let existing: Option<(i32, i32, String, i32)> = sqlx::query_as(
             "SELECT gc.artist_id, gc.user_id, coalesce(gm.name, u.lb_name), gc.plays
              FROM guild_crowns gc JOIN users u ON u.id = gc.user_id
-             LEFT JOIN guild_members gm ON gm.guild_hash = gc.guild_hash AND gm.user_id = gc.user_id
+             LEFT JOIN ranked_members gm ON gm.guild_hash = gc.guild_hash AND gm.user_id = gc.user_id
              WHERE gc.guild_hash = $1 AND gc.artist_id = ANY($2)
              ORDER BY (gc.artist_id = $3) DESC, gc.claimed_at DESC LIMIT 1",
         ).bind(gh).bind(&alias_ids).bind(canonical_id).fetch_optional(&mut **tx).await?;
@@ -1827,7 +1831,7 @@ impl Db {
                              UNION ALL
                              SELECT plays FROM artist_identity_plays WHERE user_id = $4 AND artist_id = ANY($2)
                          ) x
-                         WHERE EXISTS (SELECT 1 FROM guild_members gm WHERE gm.guild_hash = $3 AND gm.user_id = $4)
+                         WHERE EXISTS (SELECT 1 FROM ranked_members gm WHERE gm.guild_hash = $3 AND gm.user_id = $4)
                            AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = $4)",
                     ).bind(&bases).bind(&exact).bind(gh).bind(*incumbent_id).fetch_optional(&mut **tx).await?
                 } else {
@@ -1836,7 +1840,7 @@ impl Db {
                     let table = if exact { "artist_identity_plays" } else { "artist_plays" };
                     sqlx::query_scalar(AssertSqlSafe(format!(
                         "SELECT c.plays FROM {table} c
-                         JOIN guild_members gm ON gm.guild_hash = $2 AND gm.user_id = c.user_id
+                         JOIN ranked_members gm ON gm.guild_hash = $2 AND gm.user_id = c.user_id
                          WHERE c.artist_id = $1 AND c.user_id = $3
                            AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $2 AND gb.user_id = c.user_id)"
                     ))).bind(artist_id).bind(gh).bind(*incumbent_id).fetch_optional(&mut **tx).await?
@@ -1890,11 +1894,11 @@ impl Db {
 
     pub async fn user_crowns(&self, guild: i64, user_id: i32, offset: i64, limit: i64) -> Result<(Vec<(i32, String, i32)>, i64)> {
         let gh = self.1.id(guild);
-        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM guild_crowns WHERE guild_hash = $1 AND user_id = $2")
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM ranked_crowns WHERE guild_hash = $1 AND user_id = $2")
             .bind(gh).bind(user_id).fetch_one(&self.0).await?;
         let rows = sqlx::query_as(
             "SELECT gc.artist_id, a.name, gc.plays
-             FROM guild_crowns gc JOIN artists a ON a.id = gc.artist_id
+             FROM ranked_crowns gc JOIN artists a ON a.id = gc.artist_id
              WHERE gc.guild_hash = $1 AND gc.user_id = $2
              ORDER BY gc.plays DESC, gc.artist_id LIMIT $3 OFFSET $4",
         ).bind(gh).bind(user_id).bind(limit).bind(offset).fetch_all(&self.0).await?;
@@ -1905,7 +1909,7 @@ impl Db {
         Ok(sqlx::query_as(
             "SELECT gc.user_id, gm.name, u.lb_name, count(*)::bigint AS crowns
              FROM guild_crowns gc
-             JOIN guild_members gm ON gm.guild_hash = gc.guild_hash AND gm.user_id = gc.user_id
+             JOIN ranked_members gm ON gm.guild_hash = gc.guild_hash AND gm.user_id = gc.user_id
              JOIN users u ON u.id = gc.user_id
              WHERE gc.guild_hash = $1
                AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gc.user_id)
@@ -1920,7 +1924,7 @@ impl Db {
         match kind {
             Kind::Artist => Ok(sqlx::query_as(
                 "WITH eligible AS (
-                     SELECT gm.user_id FROM guild_members gm
+                     SELECT gm.user_id FROM ranked_members gm
                      WHERE gm.guild_hash = $1
                        AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
                  ), ambiguous_bases AS (
@@ -1968,7 +1972,7 @@ impl Db {
             ).bind(gh).bind(limit).fetch_all(&self.0).await?),
             Kind::Album => Ok(sqlx::query_as(
                 "SELECT al.id, a.name || ' - ' || al.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
-                 FROM guild_members gm JOIN user_albums c ON c.user_id = gm.user_id
+                 FROM ranked_members gm JOIN user_albums c ON c.user_id = gm.user_id
                  JOIN albums al ON al.id = c.album_id JOIN artists a ON a.id = al.artist_id
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
@@ -1976,7 +1980,7 @@ impl Db {
             ).bind(gh).bind(limit).fetch_all(&self.0).await?),
             Kind::Track => Ok(sqlx::query_as(
                 "SELECT t.id, a.name || ' - ' || t.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
-                 FROM guild_members gm JOIN user_tracks c ON c.user_id = gm.user_id
+                 FROM ranked_members gm JOIN user_tracks c ON c.user_id = gm.user_id
                  JOIN tracks t ON t.id = c.track_id JOIN artists a ON a.id = t.artist_id
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
@@ -1989,7 +1993,7 @@ impl Db {
     pub async fn server_members(&self, guild: i64, limit: i64) -> Result<Vec<(i32, String, String, i32)>> {
         Ok(sqlx::query_as(
             "SELECT u.id, gm.name, u.lb_name, u.listens
-             FROM guild_members gm JOIN users u ON u.id = gm.user_id
+             FROM ranked_members gm JOIN users u ON u.id = gm.user_id
              WHERE gm.guild_hash = $1
                AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
              ORDER BY u.listens DESC, u.id LIMIT $2",
@@ -2000,7 +2004,7 @@ impl Db {
     pub async fn guild_active_members(&self, guild: i64, since: i64) -> Result<Vec<(User, String)>> {
         let gh = self.1.id(guild);
         let rows: Vec<User> = sqlx::query_as(
-            "SELECT u.* FROM guild_members gm JOIN users u ON u.id = gm.user_id
+            "SELECT u.* FROM ranked_members gm JOIN users u ON u.id = gm.user_id
              WHERE gm.guild_hash = $1 AND u.last_ts >= $2
                AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
              ORDER BY u.last_ts DESC, u.id",
@@ -2023,7 +2027,7 @@ impl Db {
 
     /// The user's total crown count in a server.
     pub async fn user_crown_count(&self, guild: i64, user_id: i32) -> Result<i64> {
-        Ok(sqlx::query_scalar("SELECT count(*) FROM guild_crowns WHERE guild_hash = $1 AND user_id = $2")
+        Ok(sqlx::query_scalar("SELECT count(*) FROM ranked_crowns WHERE guild_hash = $1 AND user_id = $2")
             .bind(self.1.id(guild)).bind(user_id).fetch_one(&self.0).await?)
     }
 
@@ -2036,7 +2040,7 @@ impl Db {
     pub async fn server_eclectic_leader(&self, guild: i64) -> Result<Option<(i32, String, i64)>> {
         Ok(sqlx::query_as(
             "SELECT gm.user_id, gm.name, count(*)::bigint AS unique_artists
-             FROM guild_members gm JOIN user_artists ua ON ua.user_id = gm.user_id
+             FROM ranked_members gm JOIN user_artists ua ON ua.user_id = gm.user_id
              WHERE gm.guild_hash = $1
                AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
              GROUP BY gm.user_id, gm.name ORDER BY unique_artists DESC, gm.user_id LIMIT 1",
@@ -2048,7 +2052,7 @@ impl Db {
     pub async fn random_server_pick(&self, guild: i64, exclude_user: i32) -> Result<Option<(String, String, i32)>> {
         Ok(sqlx::query_as(
             "WITH sampled AS (
-                 SELECT gm.user_id, gm.name FROM guild_members gm
+                 SELECT gm.user_id, gm.name FROM ranked_members gm
                  WHERE gm.guild_hash = $1 AND gm.user_id <> $2
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
                  ORDER BY random() LIMIT 8
@@ -2416,6 +2420,32 @@ mod tests {
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM guild_members WHERE user_id = $1")
             .bind(id).fetch_one(&db.0).await?;
         assert_eq!(remaining, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_profile_links_count_once_per_scope() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let mut tx = db.0.begin().await?;
+        // Isolate a pre-0021 installation from concurrent tests and the unique index.
+        sqlx::raw_sql("CREATE TEMP TABLE users(id int, lb_name text);
+            CREATE TEMP TABLE guild_members(guild_hash bigint, user_id int);
+            CREATE TEMP TABLE guild_crowns(guild_hash bigint, user_id int);
+            INSERT INTO users VALUES (1,'Ana'),(2,'ANA'),(3,'Bob');
+            INSERT INTO guild_members VALUES (10,1),(10,2),(10,3),(20,2);
+            INSERT INTO guild_crowns VALUES (10,2),(20,2);").execute(&mut *tx).await?;
+        sqlx::raw_sql(AssertSqlSafe(include_str!("../migrations/0022_ranked_listeners.sql").replace("CREATE VIEW", "CREATE TEMP VIEW")))
+            .execute(&mut *tx).await?;
+        let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM ranked_users ORDER BY id").fetch_all(&mut *tx).await?;
+        assert_eq!(ids, [1, 3]);
+        let memberships: Vec<(i64, i32)> = sqlx::query_as("SELECT * FROM ranked_members ORDER BY 1,2").fetch_all(&mut *tx).await?;
+        assert_eq!(memberships, [(10, 1), (10, 3), (20, 2)]);
+        let crowns: Vec<i64> = sqlx::query_scalar("SELECT guild_hash FROM ranked_crowns").fetch_all(&mut *tx).await?;
+        assert_eq!(crowns, [20]);
+        sqlx::query("DELETE FROM users WHERE id = 1").execute(&mut *tx).await?;
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ranked_users").fetch_one(&mut *tx).await?, 2);
+        tx.rollback().await?;
         Ok(())
     }
 

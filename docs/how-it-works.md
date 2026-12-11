@@ -6,7 +6,7 @@ lbbot is a Discord bot in the style of fmbot, built on ListenBrainz (LB) instead
 
 A user runs `/login` and pastes their LB user token into a Discord modal. The bot checks the token with LB, takes the username from LB's answer, and stores the token encrypted with XChaCha20-Poly1305, bound to the user (`src/crypto.rs`), until the full index it starts is done. Then the token is deleted. Discord user and server ids are stored only as keyed BLAKE3 hashes. Both use subkeys of `TOKEN_KEY`. If that key is lost, the hashed ids no longer match anyone and users have to log in again. Card images need LB's metadata lookups, which require a token; they use the operator's own `LB_TOKEN`. The text command `,login` doesn't accept a token. It points to `/login` instead, so nobody pastes a token into a public channel.
 
-Logging in with a different LB account clears the old history and crowns and indexes the new account from scratch. Linking a name already held by another Discord account is refused. Migration 0021 preserves any existing conflicting links for manual resolution.
+Logging in with a different LB account clears the old history and crowns and indexes the new account from scratch. Linking a name already held by another Discord account is refused. Existing conflicting links keep their history. Rankings count only the oldest linked user row globally and the oldest member row for that profile in each server. If that member leaves, the next member with that profile becomes eligible.
 
 ## Fetching listening history
 
