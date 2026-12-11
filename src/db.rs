@@ -1674,8 +1674,16 @@ impl Db {
              RETURNING crown_min_plays, crowns_enabled",
         )
         .bind(gh).bind(min_plays).bind(enabled).fetch_one(&mut *tx).await?;
-        sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1 AND (NOT $2 OR plays < $3)")
-            .bind(gh).bind(settings.crowns_enabled).bind(settings.crown_min_plays).execute(&mut *tx).await?;
+        if !settings.crowns_enabled {
+            sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
+        } else if min_plays.is_some() {
+            // The saved play count can lag behind the member's current artist counters.
+            let held: Vec<i32> = sqlx::query_scalar("SELECT artist_id FROM guild_crowns WHERE guild_hash = $1")
+                .bind(gh).fetch_all(&mut *tx).await?;
+            for artist in held {
+                Self::reconcile_in_tx(&mut tx, gh, artist, 2, None).await?;
+            }
+        }
         tx.commit().await?;
         Ok(settings)
     }
@@ -1721,6 +1729,26 @@ impl Db {
             .bind(self.1.id(guild)).bind(aliases).fetch_all(&self.0).await?)
     }
 
+    /// Revisit existing competitions after the morning check. Never seed a new
+    /// competition or restore a crown removed while this batch was running.
+    pub async fn refresh_crowns(&self, verified: &HashSet<i32>) -> Result<()> {
+        if verified.len() < 2 { return Ok(()); }
+        let held: Vec<(i64, i32)> = sqlx::query_as(
+            "SELECT guild_hash, artist_id FROM guild_crowns ORDER BY guild_hash, artist_id",
+        ).fetch_all(&self.0).await?;
+        for (gh, artist) in held {
+            let mut tx = self.0.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut *tx).await?;
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM guild_crowns WHERE guild_hash = $1 AND artist_id = $2)",
+            ).bind(gh).bind(artist).fetch_one(&mut *tx).await? {
+                Self::reconcile_in_tx(&mut tx, gh, artist, 2, Some(verified)).await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
     /// Reads page 1 of server artist WhoKnows and reconciles the persistent crown inside one serialized transaction.
     /// Consolidates any existing crowns across MBID aliases and never writes from stale rankings after a block.
     pub async fn who_knows_and_reconcile_crown(
@@ -1728,13 +1756,14 @@ impl Db {
     ) -> Result<(Vec<WkRow>, Option<CrownStatus>)> {
         let gh = self.1.id(guild);
         let mut tx = self.0.begin().await?;
-        let result = Self::reconcile_in_tx(&mut tx, gh, artist_id, limit, Some(verified)).await?;
+        let checked = verified.iter().copied().collect();
+        let result = Self::reconcile_in_tx(&mut tx, gh, artist_id, limit, Some(&checked)).await?;
         tx.commit().await?;
         Ok(result)
     }
 
     async fn reconcile_in_tx(
-        tx: &mut Tx<'_>, gh: i64, artist_id: i32, limit: i64, verified: Option<&[i32]>,
+        tx: &mut Tx<'_>, gh: i64, artist_id: i32, limit: i64, verified: Option<&HashSet<i32>>,
     ) -> Result<(Vec<WkRow>, Option<CrownStatus>)> {
         // Same guild-level lock as `block_member`, so blocks and crown writes are strictly serialized.
         sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut **tx).await?;
@@ -1788,13 +1817,14 @@ impl Db {
         };
 
         // The leader or incumbent may have changed while remote checks were in flight.
-        if let Some(verified) = verified && settings.crowns_enabled && (rows.iter().take(2).any(|r| !verified.contains(&r.user_id))
-            || sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)
-                 AND NOT (user_id = ANY($3)))",
-            ).bind(gh).bind(&alias_ids).bind(verified).fetch_one(&mut **tx).await?)
-        {
-            return Ok((rows, None));
+        if let Some(verified) = verified && settings.crowns_enabled {
+            let holders: Vec<i32> = sqlx::query_scalar(
+                "SELECT user_id FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)",
+            ).bind(gh).bind(&alias_ids).fetch_all(&mut **tx).await?;
+            if rows.iter().take(2).any(|r| !verified.contains(&r.user_id))
+                || holders.iter().any(|id| !verified.contains(id)) {
+                return Ok((rows, None));
+            }
         }
         if !settings.crowns_enabled || rows.len() < 2 || rows[0].plays < settings.crown_min_plays {
             sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)")
@@ -2999,6 +3029,18 @@ mod tests {
         assert_eq!(db.user_crown_count(guild, u2).await?, 1);
         db.finish_index(u2).await?;
         assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        // A scheduled run skips an unchecked incumbent, then transfers to a verified leader.
+        db.append_listens(u1, spaced(vec![Entry { ts: 700_000, ..e1 }; 2])).await?;
+        db.refresh_crowns(&HashSet::from([u1, -1])).await?;
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        db.refresh_crowns(&HashSet::from([u1, u2])).await?;
+        assert_eq!(db.user_crown_count(guild, u1).await?, 1);
+        db.append_listens(u2, spaced(vec![Entry { ts: 800_000, ..e2 }; 2])).await?;
+        db.refresh_crowns(&HashSet::from([u1, u2])).await?;
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        db.append_listens(u2, vec![Entry { ts: 900_000, ..e2 }]).await?;
+        db.set_crown_settings(guild, Some(39), None).await?;
+        assert_eq!(db.user_crowns(guild, u2, 0, 10).await?.0[0].2, 39);
         // Blocking Bob removes his crowns and hides him from server WK and leaderboards.
         db.block_member(guild, u2, false).await?;
         assert_eq!(db.user_crown_count(guild, u2).await?, 0);

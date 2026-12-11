@@ -922,12 +922,17 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
 
 impl Ingest {
     async fn refresh_users(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize) {
+        let verified = Mutex::new(HashSet::new());
         let updates = stream::iter(users).map(|user: User| {
+            let verified = &verified;
             let ingest = self;
             async move {
                 let result = if check_edits {
                     match ingest.sync_with_priority(&user, Prio::Background).await {
-                        Ok((added, SyncStatus::Current | SyncStatus::Reconciled)) => Ok(Refresh::Complete(added)),
+                        Ok((added, SyncStatus::Current | SyncStatus::Reconciled)) => {
+                            verified.lock().unwrap().insert(user.id);
+                            Ok(Refresh::Complete(added))
+                        }
                         Ok((added, status)) => {
                             tracing::debug!(user_id = user.id, ?status, "daily history check incomplete");
                             Ok(Refresh::TimedOut { added, last_failure: None })
@@ -940,7 +945,11 @@ impl Ingest {
                 (user.id, result)
             }
         }).buffer_unordered(3);
-        finish_refreshes(updates).await
+        let totals = finish_refreshes(updates).await;
+        if check_edits && let Err(error) = self.db.refresh_crowns(&verified.into_inner().unwrap()).await {
+            tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "daily crown check failed");
+        }
+        totals
     }
 }
 
