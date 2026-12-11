@@ -74,13 +74,15 @@ pub fn repeat_since(new: &[Entry]) -> i64 {
 
 pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
     const MIN_WINDOW: i64 = 30;
-    // The latest play of each artist with that track or fingerprint: (start, window, artist).
+    // A late end timestamp can match a play before the latest replay. Keep only starts
+    // that can overlap a later row, including the largest offset in this batch.
+    let lookback = 240 + i64::from(new.iter().map(|e| e.started_before).max().unwrap_or(0));
     type Plays = foldhash::HashMap<u32, Vec<(i64, i64, i32)>>;
-    fn remember(plays: &mut Plays, key: u32, play: (i64, i64, i32)) {
+    let remember = |plays: &mut Plays, key: u32, play: (i64, i64, i32), ts: i64| {
         let known = plays.entry(key).or_default();
-        known.retain(|p| p.2 != play.2);
+        known.retain(|p| p.0 >= ts.saturating_sub(lookback));
         known.push(play);
-    }
+    };
     let repeats = |plays: &Plays, key: u32, (start, window, artist): (i64, i64, i32)| {
         plays.get(&key).is_some_and(|known| known.iter().any(|&(s, w, a)| {
             (start - s).abs() < window.max(w) && (a == artist || a == 0 || artist == 0)
@@ -91,9 +93,9 @@ pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
     for slice in stored {
         for e in slice.iter().filter(|e| e.counted() && e.ts >= since) {
             let play = (e.start(), i64::from(e.half_length).max(MIN_WINDOW), e.artist);
-            remember(&mut by_track, e.track as u32, play);
+            remember(&mut by_track, e.track as u32, play, e.ts);
             if e.heard != 0 {
-                remember(&mut by_heard, e.heard, play);
+                remember(&mut by_heard, e.heard, play, e.ts);
             }
         }
     }
@@ -103,9 +105,9 @@ pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
             e.uncounted = Some(Uncounted::Duplicate);
             continue;
         }
-        remember(&mut by_track, e.track as u32, play);
+        remember(&mut by_track, e.track as u32, play, e.ts);
         if e.heard != 0 {
-            remember(&mut by_heard, e.heard, play);
+            remember(&mut by_heard, e.heard, play, e.ts);
         }
     }
 }
@@ -312,6 +314,19 @@ mod tests {
             assert_eq!(both, [stored[0], later[0]]);
             assert_eq!(decode(&encode(&both)).unwrap(), both);
         }
+    }
+
+    #[test]
+    fn late_end_time_can_match_a_play_before_the_latest_one() {
+        let first = Entry { ts: 1000, track: 1, half_length: 100, ..Entry::default() };
+        let second = Entry { ts: 1200, ..first };
+        let delayed = Entry { ts: 1201, started_before: 201, ..first };
+        let mut rows = [first, second, delayed];
+        mark_repeats(&[], &mut rows);
+        assert_eq!(rows[2].uncounted, Some(Uncounted::Duplicate));
+        let mut tail = [delayed];
+        mark_repeats(&decode(&encode(&rows[..2])).unwrap(), &mut tail);
+        assert_eq!(tail[0], rows[2]);
     }
 
     #[test]
