@@ -4,11 +4,19 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    # Docs and the site don't reach the image (pages.yml deploys the site). Tag pushes ignore path filters.
+    paths-ignore: &docs ["docs/**", "site/**", "**.md", "LICENSE", ".github/workflows/pages.yml", ".github/site-tools/**"]
   pull_request:
+    paths-ignore: *docs
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer push to the same PR cancels the older run; main and tags always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -28,8 +36,31 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
 
+  # The release binary, built where rust-cache keeps dependencies between runs (BuildKit cache mounts don't
+  # survive CI). Bookworm so its glibc matches the distroless runtime.
+  bin:
+    runs-on: ubuntu-24.04-arm
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      # The same sources were built before (e.g. a Dockerfile- or workflow-only push): reuse that binary.
+      - id: bin-cache
+        uses: actions/cache@v4
+        with:
+          path: lbbot
+          key: lbbot-${{ hashFiles('src/**', 'migrations/**', 'assets/**', 'Cargo.toml', 'Cargo.lock') }}
+      - if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.bin-cache.outputs.cache-hit != 'true'
+        run: cargo build --release --locked && cp target/release/lbbot lbbot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lbbot
+          path: lbbot
+          retention-days: 1
+
   image:
-    needs: test
+    needs: [test, bin]
     permissions:
       contents: read
       packages: write
@@ -37,6 +68,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lbbot
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request'
@@ -56,6 +90,7 @@ jobs:
         with:
           context: .
           platforms: linux/arm64
+          build-args: BIN=prebuilt
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
