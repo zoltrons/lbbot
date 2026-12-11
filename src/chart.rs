@@ -894,13 +894,9 @@ fn persist_album_cover(ingest: &crate::ingest::Ingest, album_id: Option<i32>, ur
 }
 
 impl ChartCache {
-    /// fmbot's card accent: the cover's average colour, from the charts' cover cache (a download a card stops
-    /// waiting for still lands there for the next card).
-    pub(crate) async fn accent(&self, lb: &crate::lb::Lb, url: String) -> Option<u32> {
-        match self.covers.get(lb, url, 300).await {
-            CoverResult::Image(image) => accent_rgb(image.color),
-            _ => None,
-        }
+    /// fmbot's card accent: the average colour of a cover a chart already downloaded; cards download nothing.
+    pub(crate) fn cached_accent(&self, url: &str) -> Option<u32> {
+        self.covers.cached_color(url).and_then(accent_rgb)
     }
 }
 

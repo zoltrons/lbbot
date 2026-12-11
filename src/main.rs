@@ -14,6 +14,7 @@ mod hist;
 mod iceberg;
 mod history;
 mod ingest;
+mod later;
 mod lb;
 mod mcp;
 mod meta;
@@ -24,6 +25,7 @@ mod stats;
 mod suggest;
 mod telemetry;
 mod tz;
+mod warm;
 
 use std::{env, sync::Arc};
 
@@ -143,6 +145,7 @@ async fn main() -> Result<()> {
     fonts.await.context("loading chart fonts")?;
     let shards: Vec<Shard> = (0..total).map(|i| Shard::with_config(ShardId::new(i, total), config.clone())).collect();
     tokio::spawn(presence_loop(shards.iter().map(Shard::sender).collect(), bot.clone()));
+    tokio::spawn(warm::run(bot.clone()));
     let mut tasks = tokio::task::JoinSet::new();
     for shard in shards {
         tasks.spawn(run_shard(shard, bot.clone()));

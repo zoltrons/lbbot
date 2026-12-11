@@ -130,6 +130,15 @@ impl Default for CoverCache {
 }
 
 impl CoverCache {
+    /// The average colour of `url` when its image is already held; never downloads (cards embed cover URLs and
+    /// Discord fetches them).
+    pub(crate) fn cached_color(&self, url: &str) -> Option<[f32; 3]> {
+        let cell = self.0.lock().unwrap().get(url)?.clone();
+        let (_, CoverResult::Image(source)) = cell.result.get()? else { return None };
+        let color = source.tile.lock().unwrap().as_ref()?.1.color;
+        Some(color)
+    }
+
     pub(crate) async fn get(&self, lb: &crate::lb::Lb, url: String, px: u32) -> CoverResult {
         let cell = {
             let mut cache = self.0.lock().unwrap();

@@ -56,6 +56,8 @@ struct InvalidExport;
 #[derive(Debug)]
 enum Refresh {
     Skipped,
+    /// Another refresh or import holds the user's claim.
+    Busy,
     Complete(usize),
     TimedOut { added: usize, last_failure: Option<RequestFailure> },
     Failed { added: usize, error: anyhow::Error },
@@ -97,19 +99,24 @@ impl Ingest {
 
     pub(crate) async fn wait_for_index(&self, user_id: i32) -> Result<Option<i32>> {
         let user = self.db.user(user_id).await?;
+        self.wait_until_idle(user.discord_hash).await;
+        let user = self.db.user(user_id).await?;
+        anyhow::ensure!(user.indexed, "history import did not complete");
+        Ok(Some(user.listens))
+    }
+
+    /// Waits until no refresh or import holds the user's claim.
+    async fn wait_until_idle(&self, discord_hash: i64) {
         loop {
             // Create the waiter before checking the claim so completion cannot be missed.
             let idle = self.idle.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
-            if !self.is_busy(user.discord_hash) {
-                break;
+            if !self.is_busy(discord_hash) {
+                return;
             }
             idle.await;
         }
-        let user = self.db.user(user_id).await?;
-        anyhow::ensure!(user.indexed, "history import did not complete");
-        Ok(Some(user.listens))
     }
 
     /// Indexes the whole history from scratch. Runs in the background.
@@ -265,7 +272,7 @@ impl Ingest {
         if !user.indexed {
             return Ok(Refresh::Skipped);
         }
-        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(Refresh::Skipped) };
+        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(Refresh::Busy) };
         if self.recent.contains_key(&user.id) {
             return Ok(Refresh::Skipped);
         }
@@ -305,8 +312,12 @@ impl Ingest {
         self.db.append_listens(user_id, entries).await
     }
 
-    /// Wait briefly for fresh counts and let an already-started refresh finish in the background.
+    /// Wait briefly for fresh counts and let an already-started refresh finish in the background. A quick pass
+    /// (`later`) doesn't wait at all: the card goes out with the stored counts and the enrichment brings new ones.
     pub async fn refresh_for_command(self: &Arc<Self>, user: &User) -> Result<Option<usize>> {
+        if self.recent.contains_key(&user.id) {
+            return Ok(Some(0));
+        }
         let ingest = self.clone();
         let user = user.clone();
         let mut task = tokio::spawn(async move {
@@ -314,6 +325,11 @@ impl Ingest {
                 Ok(Refresh::Failed { error, .. }) | Err(error) => Err(error),
                 Ok(Refresh::Complete(added)) => Ok(Some(added)),
                 Ok(Refresh::Skipped) => Ok(ingest.recent.contains_key(&user.id).then_some(0)),
+                // Another refresh (warm's, say) is storing these listens and won't say how many: wait for it.
+                Ok(Refresh::Busy) => {
+                    ingest.wait_until_idle(user.discord_hash).await;
+                    Ok(None)
+                }
                 Ok(Refresh::TimedOut { .. }) => Ok(None),
             };
             if let Err(error) = &result {
@@ -321,9 +337,21 @@ impl Ingest {
             }
             result
         });
-        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        match tokio::time::timeout(crate::later::quick_wait(Duration::from_secs(2), Duration::ZERO), &mut task).await {
             Ok(result) => result?,
-            Err(_) => Ok(None),
+            Err(_) => {
+                // Rerun unless the refresh surely added nothing: a timed-out or failed one may have stored listens
+                // before it stopped, and doesn't say how many.
+                crate::later::defer(async move { !matches!(task.await, Ok(Ok(Some(0)))) });
+                Ok(None)
+            }
+        }
+    }
+
+    /// A background refresh (`warm`), so the next command finds the counts already stored.
+    pub async fn refresh_background(self: &Arc<Self>, user: &User) {
+        if let Err(e) = self.update(user, Prio::Background).await {
+            tracing::debug!(user_id = user.id, error = %crate::bot::redacted(e.as_ref()), "warm refresh failed");
         }
     }
 
@@ -726,7 +754,7 @@ async fn finish_refreshes(updates: impl futures_util::Stream<Item = (i32, Result
                 tracing::warn!(user_id, ?failure, added = n, "refresh reached its fetch budget while ListenBrainz was failing");
                 true
             }
-            Ok(Refresh::Skipped) => false,
+            Ok(Refresh::Skipped | Refresh::Busy) => false,
             Ok(Refresh::Failed { added: n, error }) if error.is::<PagingLimit>() => {
                 added += n;
                 // The service answered normally. Only this account hit a paging boundary.

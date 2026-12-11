@@ -567,21 +567,19 @@ impl Bot {
         self.overview(owner_discord, ctx, &h, target_uid, today, page, note).await
     }
 
-    /// Genres of an artist from MusicBrainz tags: the card cache first, else one search, cached for a day under its own key.
-    /// `None` when MusicBrainz is busy or has no tags; a busy answer isn't cached.
+    /// Genres of an artist from ListenBrainz's tags: the card cache first, else its record by the stored id, cached for
+    /// a day under its own key. `None` without a stored id or tags; a failed answer isn't cached.
     async fn artist_tags(&self, artist: &str) -> Option<String> {
         let name = artist.to_lowercase();
         let (card, own) = ((Kind::Artist, name.clone(), String::new()), (Kind::Artist, name, "tags".to_owned()));
         if let Some(art) = [&card, &own].into_iter().find_map(|k| self.art_cache.get(k)) {
             return art.tags;
         }
-        // The stored id reads the right artist's record; a name search can pick a namesake.
-        let found = match self.stored_artist_mbid(artist).await {
-            Some(mbid) => self.ingest.lb.mb_artist(&mbid).await.map(Some),
-            None => self.ingest.lb.mb_search("artist", &format!("artist:{}", crate::lb::phrase(artist))).await,
-        };
+        // The stored id reads the right artist's record; a name search could pick a namesake.
+        let mbid = self.stored_artist_mbid(artist).await?;
+        let found = self.ingest.lb.artist_meta(&mbid).await;
         let found = found.inspect_err(|e| tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "genre lookup skipped")).ok()?;
-        let tags = found.as_ref().and_then(crate::lb::tags);
+        let tags = crate::lb::tags(&found["tag"]["artist"]);
         let art = Art { tags: tags.clone(), ..Art::default() };
         self.art_cache.insert(own, art);
         tags

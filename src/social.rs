@@ -220,7 +220,7 @@ impl Bot {
                 None => Default::default(),
             },
         };
-        let accent = self.accent_color(&art).await;
+        let accent = self.accent_color(&art);
         let tags = art.tags.take();
         let listeners = rows.first().map_or(0, |r| r.listeners) as usize;
         let pages = listeners.div_ceil(PAGE_SIZE).max(1);
@@ -522,7 +522,7 @@ impl Bot {
         if kind == Kind::Artist && art.cover.is_none() {
             art.cover = crate::lb::cover_url(&now_meta.1);
         }
-        let accent = self.accent_color(&art).await;
+        let accent = self.accent_color(&art);
         let kind_label = match kind { Kind::Artist => "Artist", Kind::Album => "Album", Kind::Track => "Track" };
         let mut eb = EmbedBuilder::new()
             .color(accent)

@@ -47,10 +47,16 @@ impl Bot {
                     // MusicBrainz plus an Apple page often take more than the wait; the lookup still finishes and
                     // fills the cache, so the next card has it instead of timing out again.
                     let (artist, track, album) = (artist.to_owned(), track.map(str::to_owned), album.map(str::to_owned));
-                    let task = tokio::spawn(async move {
+                    let mut task = tokio::spawn(async move {
                         bot.fetch_art_cached(kind, &artist, track.as_deref(), album.as_deref(), mapping, key, name_key).await
                     });
-                    tokio::time::timeout(ART_WAIT, task).await.ok().and_then(Result::ok)
+                    match tokio::time::timeout(crate::later::quick_wait(ART_WAIT, crate::later::FAST_WAIT), &mut task).await {
+                        Ok(found) => found.ok(),
+                        Err(_) => {
+                            crate::later::defer(async move { task.await.is_ok() });
+                            None
+                        }
+                    }
                 } else {
                     tokio::time::timeout(ART_WAIT, self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key)).await.ok()
                 };
@@ -67,6 +73,19 @@ impl Bot {
             art.url = Some(crate::lb::search_url(search_type, term));
         }
         art
+    }
+
+    /// Fills the art cache ahead of a card (`warm`): waits for the whole lookup, which only resolves URLs.
+    pub(crate) async fn warm_art(&self, kind: Kind, artist: &str, track: Option<&str>, album: Option<&str>, mapping: Value) {
+        let name = match kind {
+            Kind::Artist => "",
+            Kind::Album => album.unwrap_or_default(),
+            Kind::Track => track.unwrap_or_default(),
+        };
+        let (key, name_key) = art_keys(kind, artist, name, &mapping);
+        if self.art_cache.get(&key).is_none() {
+            self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key).await;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -98,8 +117,10 @@ impl Bot {
         }
     }
 
-    /// Artist/album from MusicBrainz (artist image: the Apple Music photo, else the cover of their most popular album), track from the LB mapping.
-    /// When the playing track's mapping has the right artist/album id, it is used before a name search.
+    /// Artist and album from ListenBrainz's metadata (its copy of MusicBrainz, as its own pages use; artist image:
+    /// the Apple Music or Tidal photo, else the cover of their most popular album), track from the LB mapping.
+    /// Ids come from the playing track's mapping or the database: without one there is no name search, which could
+    /// pick a namesake.
     async fn fetch_art(
         &self,
         kind: Kind,
@@ -111,56 +132,42 @@ impl Bot {
         let lb = &self.ingest.lb;
         Ok(match kind {
             Kind::Artist => {
+                // The listen's own Spotify id; a lookup below can replace the mapping.
+                let listen_spotify = mapping["spotify_artist"].as_str().map(str::to_owned);
                 mapping = self.card_artist_mapping(artist, track, album, mapping).await;
-                // A search can pick the wrong one of two artists with the same name; the playing track's id is certain. Tags only come from the same artist.
                 let known = mapping["artist_mbids"].get(0).and_then(Value::as_str);
-                let (searched, photo) = match known {
-                    // With a known id, read the record directly: tags and the right Apple Music page (a name search can pick a namesake).
-                    Some(mbid) => {
-                        let info = lb.mb_artist(mbid).await;
-                        let pages = info.as_ref().map(crate::lb::photo_pages).unwrap_or_default();
-                        // Apple, else Tidal; if one fails, try the next.
-                        let mut photo = Ok(None);
-                        for page in &pages {
-                            photo = lb.page_photo(page).await;
-                            if matches!(photo, Ok(Some(_))) {
-                                break;
-                            }
-                        }
-                        // Many MusicBrainz artists have no Apple/Tidal URL relation; exact-name iTunes lookup fills them in.
-                        if pages.is_empty()
-                            && let Ok(Some(found)) = lb.itunes_artist_image(artist).await
-                        {
-                            photo = Ok(Some(found));
-                        }
-                        (info.map(Some), photo)
-                    }
-                    None => {
-                        let q = format!("artist:{}", crate::lb::phrase(artist));
-                        let (mut searched, mut photo) = tokio::join!(lb.mb_search("artist", &q), lb.itunes_artist_image(artist));
-                        // If "A & B" or "A feat. B" isn't found, try the main artist; names like "Simon & Garfunkel" are searched in full first.
-                        // If the full name exists on MusicBrainz it is one artist ("Florence and the Machine") and isn't split; otherwise
-                        // iTunes' different spelling ("+") could return someone else's photo, such as "Florence".
-                        let main = crate::names::main_artist(artist);
-                        if main != artist && matches!(searched, Ok(None)) {
-                            let q = format!("artist:{}", crate::lb::phrase(main));
-                            let retry_photo = async { if matches!(photo, Ok(None)) { Some(lb.itunes_artist_image(main).await) } else { None } };
-                            let (s2, p2) = tokio::join!(lb.mb_search("artist", &q), retry_photo);
-                            searched = s2;
-                            photo = p2.unwrap_or(photo);
-                        }
-                        (searched, photo)
-                    }
+                let meta = match known {
+                    Some(mbid) => lb.artist_meta(mbid).await,
+                    None => Ok(Value::Null),
                 };
+                let pages = meta.as_ref().map(crate::lb::photo_pages).unwrap_or_default();
+                // Spotify first, whose answer is tiny (an Apple page is ~600 KB): the listen's id, else LB's link.
+                let spotify = listen_spotify.or_else(|| meta.as_ref().ok().and_then(crate::lb::spotify_artist_link));
+                let mut photo = match &spotify {
+                    Some(id) => lb.spotify_artist_photo(id).await,
+                    None => Ok(None),
+                };
+                // Then Apple, else Tidal; if one fails, try the next.
+                for page in &pages {
+                    if matches!(photo, Ok(Some(_))) {
+                        break;
+                    }
+                    photo = lb.page_photo(page).await;
+                }
+                // Many artists have no Apple/Tidal link; an exact-name iTunes lookup fills them in.
+                if pages.is_empty()
+                    && !matches!(photo, Ok(Some(_)))
+                    && let Ok(Some(found)) = lb.itunes_artist_image(artist).await
+                {
+                    photo = Ok(Some(found));
+                }
                 // Without a photo, or when Apple/Tidal fail, fall back to the album cover. This error doesn't block caching:
                 // retrying on every command while blocked makes the block last longer; the photo arrives the next day.
                 let photo = photo.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist photo failed")).ok().flatten();
-                // If MusicBrainz is down, carry on with what we have (known id, iTunes photo); an incomplete result isn't cached.
-                let mut complete = searched.is_ok();
-                let a = searched.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz artist failed")).ok().flatten();
-                let a = a.filter(|a| known.is_none_or(|k| a["id"].as_str() == Some(k)));
-                let mbid = known.or(a.as_ref().and_then(|a| a["id"].as_str()));
-                let mut cover = match (photo, mbid) {
+                // If ListenBrainz fails, carry on with what we have (known id, iTunes photo); an incomplete result isn't cached.
+                let mut complete = meta.is_ok();
+                let meta = meta.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist metadata failed")).unwrap_or_default();
+                let mut cover = match (photo, known) {
                     (Some(photo), _) => Some(photo),
                     (None, Some(mbid)) => lb.artist_cover(mbid).await.unwrap_or_else(|e| {
                         tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist cover failed");
@@ -175,57 +182,56 @@ impl Bot {
                 if cover.is_none() {
                     cover = self.fallback_album_cover(artist, album, &mapping).await;
                 }
-                let url = mbid.map(|m| crate::lb::page_url("artist", m));
-                (Art { cover, tags: a.as_ref().and_then(crate::lb::tags), url }, complete)
+                let url = known.map(|m| crate::lb::page_url("artist", m));
+                (Art { cover, tags: crate::lb::tags(&meta["tag"]["artist"]), url }, complete)
             }
             Kind::Album => {
-                let q = format!("releasegroup:{} AND artist:{}", crate::lb::phrase(album.unwrap_or_default()), crate::lb::phrase(artist));
-                // If the name is spelled differently (Deluxe etc.) the search is empty; the playing track's cover is still this album's.
-                // Without a playing track (typed query) don't cache an empty result, or it blocks the listener's cover all day.
-                let (searched, (db_album, digital, pending, saved_cover, db_spotify)) = tokio::join!(lb.mb_search("release-group", &q), async {
-                    let Ok(Some((id, _))) = self.db().find(Kind::Album, artist, album).await else {
-                        return (None, None, false, None, None);
-                    };
-                    let ids = [id];
-                    let ((release, pending), stored) = tokio::join!(
-                        self.album_release(id),
-                        self.db().album_covers(&ids),
-                    );
-                    let info = stored.ok().and_then(|mut m| m.remove(&id));
-                    let digital = release.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
-                    (Some(id), digital, pending, info.as_ref().and_then(|i| i.cover_url.clone()), info.and_then(|i| i.spotify_album))
-                });
-                let mapping_cover = crate::lb::cover_url(&mapping);
-                let spotify = mapping["spotify_album"].as_str().or(db_spotify.as_deref());
-                let Some(rg) = searched.as_ref().ok().and_then(Option::as_ref) else {
-                    if let Err(e) = &searched {
-                        tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "musicbrainz album failed");
+                let (db_album, digital, pending, stored) = match self.db().find(Kind::Album, artist, album).await {
+                    Ok(Some((id, _))) => {
+                        let ids = [id];
+                        let ((release, pending), stored) = tokio::join!(self.album_release(id), self.db().album_covers(&ids));
+                        let digital = release.map(|r| format!("https://coverartarchive.org/release/{r}/front-1200"));
+                        (Some(id), digital, pending, stored.ok().and_then(|mut m| m.remove(&id)).unwrap_or_default())
                     }
-                    let mut cover = digital.or(mapping_cover).or(saved_cover);
-                    if cover.is_none() {
-                        cover = crate::chart::resolve_fallback_cover(
-                            &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, None,
-                        ).await;
-                    }
-                    let complete = searched.is_ok() && cover.is_some() && !pending;
-                    let url = mapping["release_group_mbid"].as_str().map(|m| crate::lb::page_url("album", m));
-                    return Ok((Art { cover, tags: None, url }, complete));
+                    _ => (None, None, false, Default::default()),
                 };
-                // The digital release's cover first; if the playing track is from this album its mapping's cover surely
-                // exists; otherwise saved/Spotify cover (fast & verified), and then the release-group front cover.
-                let same = rg["id"].as_str().is_some_and(|id| mapping["release_group_mbid"].as_str() == Some(id));
-                let mut cover = digital.or(same.then_some(mapping_cover).flatten()).or(saved_cover);
-                if cover.is_none() && spotify.is_some() {
-                    let zero = std::sync::atomic::AtomicUsize::new(0);
+                // The group the player sent (stored) is certain. The mapping's names the recording's usual album, not
+                // the one played (a single gets the album it later appeared on): it counts when LB names it like this one.
+                let (group, certain) = match stored.group {
+                    Some(g) => (Some(g), true),
+                    None => (mapping["release_group_mbid"].as_str().map(str::to_owned), false),
+                };
+                let meta = match &group {
+                    Some(g) => lb.release_group_meta(g).await,
+                    None => Ok(Value::Null),
+                };
+                let named_so = |m: &Value| {
+                    m["release_group"]["name"].as_str().zip(album).is_some_and(|(n, a)| crate::names::album_match_key(n) == crate::names::album_match_key(a))
+                };
+                let (group, meta) = match meta {
+                    Ok(m) if certain || named_so(&m) => (group, Ok(m)),
+                    Ok(_) => (None, Ok(Value::Null)),
+                    Err(e) => (group.filter(|_| certain), Err(e)),
+                };
+                // The digital release's cover first, then the playing track's (when its group is this album), the saved
+                // one, ListenBrainz's for the release group (as its pages show), and Spotify or iTunes last.
+                let mapping_is_album = group.is_some() && mapping["release_group_mbid"].as_str() == group.as_deref();
+                let mut cover = digital
+                    .or_else(|| crate::lb::cover_url(&mapping).filter(|_| mapping_is_album))
+                    .or(stored.cover_url)
+                    .or_else(|| meta.as_ref().ok().and_then(|m| crate::lb::cover_url(&m["release_group"])));
+                if cover.is_none() {
+                    let spotify = mapping["spotify_album"].as_str().or(stored.spotify_album.as_deref());
                     cover = crate::chart::resolve_fallback_cover(
-                        &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, Some(&zero),
+                        &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, None,
                     ).await;
                 }
-                if cover.is_none() {
-                    cover = rg["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"));
-                }
-                let url = rg["id"].as_str().map(|m| crate::lb::page_url("album", m));
-                (Art { cover, tags: crate::lb::tags(rg), url }, !pending)
+                // Cached under the album's name, for typed and playing cards alike: one without the group (a typed name
+                // the player never sent a group for) or without a cover would block the playing card's for a day.
+                let complete = group.is_some() && meta.is_ok() && cover.is_some() && !pending;
+                let meta = meta.inspect_err(|e| tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "album metadata failed")).unwrap_or_default();
+                let url = group.map(|m| crate::lb::page_url("album", &m));
+                (Art { cover, tags: crate::lb::tags(&meta["tag"]["release_group"]), url }, complete)
             }
             Kind::Track => {
                 let spotify_hint = mapping["spotify_album"].as_str().map(str::to_owned);
@@ -433,6 +439,116 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the finished lookup was not cached");
+    }
+
+    #[tokio::test]
+    async fn warmed_art_serves_the_card_without_waiting() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = Arc::new_cyclic(|me| crate::bot::Bot { me: me.clone(), ..crate::meta::tests::bot(db, lb) });
+        let (track, release) = ("e97f805a-ab48-4c52-855e-07049142113d", "e97f805a-ab48-4c52-855e-07049142113f");
+        let body = format!(r#"{{"{track}":{{"release":{{"caa_release_mbid":"{release}","caa_id":7}}}}}}"#);
+        // Slower than any card would wait: only the warm-up waits for it.
+        let server = tokio::spawn(async move {
+            reply_after(listener, async { tokio::time::sleep(ART_WAIT + Duration::from_millis(200)).await; Ok(()) }, &body).await
+        });
+        let mapping = serde_json::json!({"recording_mbid": track});
+        bot.warm_art(Kind::Track, "Artist", Some("Track"), None, mapping.clone()).await;
+        server.await??;
+        let started = std::time::Instant::now();
+        let (art, pending) = crate::later::quick(bot.art(Kind::Track, "Artist", Some("Track"), None, mapping)).await;
+        assert!(started.elapsed() < Duration::from_millis(50), "a warmed card waited");
+        assert!(pending.is_empty());
+        assert_eq!(art.cover, Some(format!("https://coverartarchive.org/release/{release}/7-1200.jpg")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_quick_pass_sends_without_the_art_and_hands_the_lookup_to_the_enrichment() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = Arc::new_cyclic(|me| crate::bot::Bot { me: me.clone(), ..crate::meta::tests::bot(db, lb) });
+        let (track, release) = ("e97f805a-ab48-4c52-855e-07049142113d", "e97f805a-ab48-4c52-855e-07049142113f");
+        let body = format!(r#"{{"{track}":{{"release":{{"caa_release_mbid":"{release}","caa_id":7}}}}}}"#);
+        // Slower than a quick pass waits, faster than a full one.
+        let slow = crate::later::FAST_WAIT + Duration::from_millis(400);
+        let server = tokio::spawn(async move { reply_after(listener, async move { tokio::time::sleep(slow).await; Ok(()) }, &body).await });
+        let mapping = serde_json::json!({"recording_mbid": track});
+        let started = std::time::Instant::now();
+        let (first, pending) = crate::later::quick(bot.art(Kind::Track, "Artist", Some("Track"), None, mapping.clone())).await;
+        assert!(started.elapsed() < slow, "the quick pass waited for the lookup");
+        assert_eq!(first.cover, None);
+        assert_eq!(pending.len(), 1);
+        assert!(crate::later::settle(pending).await);
+        server.await??;
+        let cached = format!("https://coverartarchive.org/release/{release}/7-1200.jpg");
+        assert_eq!(bot.art(Kind::Track, "Artist", Some("Track"), None, mapping).await.cover.as_deref(), Some(cached.as_str()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_album_card_takes_cover_and_tags_from_listenbrainz_for_its_own_group_only() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = Arc::new_cyclic(|me| crate::bot::Bot { me: me.clone(), ..crate::meta::tests::bot(db, lb) });
+        let (group, release) = ("e97f805a-ab48-4c52-855e-07049142115d", "e97f805a-ab48-4c52-855e-07049142115f");
+        let body = format!(
+            r#"{{"{group}":{{"release_group":{{"caa_id":9,"caa_release_mbid":"{release}","name":"Dummy"}},"tag":{{"release_group":[{{"tag":"electronic","count":3}},{{"tag":"trip-hop","count":4}}]}}}}}}"#
+        );
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 2048];
+                let n = socket.read(&mut request).await?;
+                paths.push(String::from_utf8_lossy(&request[..n]).split_whitespace().nth(1).unwrap_or_default().to_owned());
+                let response = format!("HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 10\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await?;
+            }
+            anyhow::Ok(paths)
+        });
+        let mapping = serde_json::json!({"release_group_mbid": group});
+        let art = bot.art(Kind::Album, "LB Only Artist", None, Some("Dummy (Deluxe Edition)"), mapping.clone()).await;
+        assert_eq!(art.cover, Some(format!("https://coverartarchive.org/release/{release}/9-1200.jpg")));
+        assert_eq!(art.tags.as_deref(), Some("trip-hop · electronic"));
+        assert_eq!(art.url, Some(crate::lb::page_url("album", group)));
+        // A single the mapping filed under the album it later appeared on: not that album's page, genres or cover.
+        bot.chart_cache.fallback_covers.insert("it:lb only artist:sour times".into(), None);
+        let album_cover = serde_json::json!({"release_group_mbid": group, "caa_id": 9, "caa_release_mbid": release});
+        let single = bot.art(Kind::Album, "LB Only Artist", None, Some("Sour Times"), album_cover).await;
+        assert_eq!(single.cover, None, "a single got its album's cover");
+        assert_eq!(single.url, Some(crate::lb::search_url("album", "Sour Times")), "a single got its album's page");
+        assert_eq!(single.tags, None, "a single got its album's genres");
+        let paths = server.await??;
+        assert!(paths.iter().all(|p| p.starts_with("/1/metadata/release_group/?release_group_mbids=")), "asked something other than ListenBrainz: {paths:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_typed_album_without_a_group_is_not_cached_over_the_playing_card() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let lb = crate::lb::Lb::with_base("http://127.0.0.1:9", String::new());
+        let bot = Arc::new_cyclic(|me| crate::bot::Bot { me: me.clone(), ..crate::meta::tests::bot(db, lb) });
+        let itunes = "https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg";
+        bot.chart_cache.fallback_covers.insert("it:typed artist:typed album".into(), Some(itunes.into()));
+        let art = bot.art(Kind::Album, "Typed Artist", None, Some("Typed Album"), Value::Null).await;
+        assert_eq!(art.cover.as_deref(), Some(itunes));
+        let (key, _) = art_keys(Kind::Album, "Typed Artist", "Typed Album", &Value::Null);
+        assert!(bot.art_cache.get(&key).is_none(), "a card without the album's group was cached for the playing one too");
+        Ok(())
     }
 
     #[test]

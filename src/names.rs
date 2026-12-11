@@ -73,7 +73,9 @@ impl From<RawMetadata> for TrackMetadata {
             recording_mbid,
             release_group_mbid: uuid(&info["release_group_mbid"]),
             release_mbid: uuid(&info["release_mbid"]),
-            spotify_album: info["spotify_album_id"].as_str().and_then(spotify_album),
+            spotify_album: info["spotify_album_id"].as_str().and_then(|u| spotify_id(u, "album")),
+            // LB's Spotify importer lists the credited artists' links, the main one first.
+            spotify_artist: info["spotify_artist_ids"][0].as_str().and_then(|u| spotify_id(u, "artist")),
             length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
             played_ms: ms("ms_played", "duration_played"),
             listened_at_is_end: ends,
@@ -125,9 +127,9 @@ fn heard(artist: &str, title: &str) -> u32 {
     u32::from_le_bytes(blake3::hash(key.as_bytes()).as_bytes()[..4].try_into().expect("4 bytes")).max(1)
 }
 
-/// The id in a Spotify album link, `https://open.spotify.com/album/<22 letters and digits>`.
-fn spotify_album(url: &str) -> Option<String> {
-    let id = url.strip_prefix("https://open.spotify.com/album/")?.split(['?', '/']).next()?;
+/// The id in a Spotify link of `kind` (album, artist): `https://open.spotify.com/<kind>/<22 letters and digits>`.
+pub(crate) fn spotify_id(url: &str, kind: &str) -> Option<String> {
+    let id = url.strip_prefix("https://open.spotify.com/")?.strip_prefix(kind)?.strip_prefix('/')?.split(['?', '/']).next()?;
     (id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
 }
 
@@ -399,7 +401,11 @@ mod tests {
         let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T", "additional_info": {
             "spotify_album_id": "https://open.spotify.com/album/7dUxfVqKIjBK0vqR1GxAjr", "release_mbid": "D0B24C41-8562-47fb-bfe7-5f03397c41c7"}}));
         assert_eq!((m.spotify_album.as_deref(), m.release_mbid.as_deref()), (Some("7dUxfVqKIjBK0vqR1GxAjr"), Some("d0b24c41-8562-47fb-bfe7-5f03397c41c7")));
-        assert_eq!(super::spotify_album("https://open.spotify.com/album/x'; DROP"), None);
+        assert_eq!(super::spotify_id("https://open.spotify.com/album/x'; DROP", "album"), None);
+        assert_eq!(super::spotify_id("https://open.spotify.com/album/7dUxfVqKIjBK0vqR1GxAjr", "artist"), None);
+        let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T", "additional_info": {"spotify_artist_ids": [
+            "https://open.spotify.com/artist/3YQKmKGau1PzlVlkL1iodx", "https://open.spotify.com/artist/6waa8mKu91GjzD4NlONlNJ"]}}));
+        assert_eq!(m.spotify_artist.as_deref(), Some("3YQKmKGau1PzlVlkL1iodx"), "the main artist is the first");
         assert_eq!(super::album_key("INDUSTRY BABY - Single"), "INDUSTRY BABY");
         assert_eq!(super::album_key("Lights Up - EP"), "Lights Up");
         assert_eq!(super::album_key("Single - EP"), "Single");

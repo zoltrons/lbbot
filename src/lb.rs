@@ -84,6 +84,8 @@ pub struct TrackMetadata {
     /// The release the player sent, and Spotify's album id: hints for the album's digital release.
     pub release_mbid: Option<String>,
     pub spotify_album: Option<String>,
+    /// Spotify's id of the main artist (Spotify listens): a fast photo for the artist card.
+    pub spotify_artist: Option<String>,
     /// Track length the player sent.
     pub length_ms: Option<i32>,
     /// How long it actually played, when the player says.
@@ -127,6 +129,15 @@ pub struct Export {
 pub enum Prio {
     Command,
     Background,
+}
+
+tokio::task_local! {
+    static BACKGROUND: ();
+}
+
+/// Runs `f` with all its ListenBrainz requests at `Prio::Background`, also those of lookups commands share (art).
+pub async fn in_background<T>(f: impl std::future::Future<Output = T>) -> T {
+    BACKGROUND.scope((), f).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +439,7 @@ impl Lb {
     async fn send_with_attempts(
         &self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>, attempts: u32,
     ) -> Result<Response> {
+        let prio = if BACKGROUND.try_with(|_| ()).is_ok() { Prio::Background } else { prio };
         for attempt in 0..attempts {
             let waiting = (prio == Prio::Command).then(|| {
                 self.commands_waiting.fetch_add(1, Ordering::AcqRel);
@@ -622,20 +634,18 @@ impl Lb {
     /// The track playing now (time `None`), or else the last listen with the time it was played.
     /// The third value is the listen's `mbid_mapping` (`Null` when missing; playing-now usually has none).
     pub async fn now_or_last(&self, user: &str) -> Result<Option<(TrackMetadata, Option<i64>, Value)>> {
-        let body = self.json(self.req(Method::GET, &["1", "user", user, "playing-now"], None), Prio::Command).await?;
-        let first = |b: &Value| {
-            b["payload"]["listens"].get(0).map(|l| {
-                serde_json::from_value::<Listen>(l.clone())
-                    .map(|x| (x.track_metadata, x.listened_at as i64, l["track_metadata"]["mbid_mapping"].clone()))
-            })
-        };
-        if let Some(l) = first(&body) {
-            let (t, _, m) = l?;
+        if let Some((t, m)) = self.playing_now(user, Prio::Command).await? {
             return Ok(Some((t, None, m)));
         }
         let req = self.req_query(Method::GET, &["1", "user", user, "listens"], &[("count", 1)], None);
         let body = self.json(req, Prio::Command).await?;
-        Ok(first(&body).transpose()?.map(|(t, at, m)| (t, Some(at), m)))
+        Ok(first_listen(&body).transpose()?.map(|(t, at, m)| (t, Some(at), m)))
+    }
+
+    /// The track the user is playing now, with its MusicBrainz mapping.
+    pub async fn playing_now(&self, user: &str, prio: Prio) -> Result<Option<(TrackMetadata, Value)>> {
+        let body = self.json(self.req(Method::GET, &["1", "user", user, "playing-now"], None), prio).await?;
+        Ok(first_listen(&body).transpose()?.map(|(t, _, m)| (t, m)))
     }
 
     /// MusicBrainz mapping from names (same fields as `mbid_mapping`); an empty or mismatched result becomes `Null`.
@@ -697,14 +707,6 @@ impl Lb {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// First reliable result of a MusicBrainz search (`entity`: artist, release-group…).
-    pub async fn mb_search(&self, entity: &str, query: &str) -> Result<Option<Value>> {
-        let body = self.mb_get(&[entity], &[("query", query), ("limit", "1")]).await?;
-        // Plural key: artists, release-groups.
-        let first = body[format!("{entity}s")].get(0).cloned();
-        Ok(first.filter(|v| v["score"].as_i64().unwrap_or(0) >= 90))
-    }
-
     /// The releases of a release group, with their formats, dates and whether the Cover Art Archive has a front.
     pub async fn mb_group_releases(&self, group: &str) -> Result<Value> {
         self.mb_get(&["release"], &[("release-group", group), ("inc", "media"), ("limit", "100")]).await
@@ -725,18 +727,42 @@ impl Lb {
         }
     }
 
-    /// Record of an artist with a known id: tags and links (including the Apple Music page).
-    pub async fn mb_artist(&self, mbid: &str) -> Result<Value> {
-        self.mb_get(&["artist", mbid], &[("inc", "url-rels tags")]).await
+    /// ListenBrainz's copy of a MusicBrainz artist (like its site, without asking MusicBrainz): `rels` (link
+    /// type → URL, Apple Music and Tidal pages among them) and `tag.artist`. `Null` when LB doesn't know the id.
+    pub async fn artist_meta(&self, mbid: &str) -> Result<Value> {
+        let body = self.json(self.metadata_req("artist", &[("artist_mbids", mbid), ("inc", "tag")]), Prio::Command).await?;
+        Ok(body.get(0).cloned().unwrap_or_default())
+    }
+
+    /// A release group's cover (`release_group`'s `caa_*`) and `tag.release_group`; `Null` when LB doesn't know it.
+    pub async fn release_group_meta(&self, mbid: &str) -> Result<Value> {
+        let mut body = self.json(self.metadata_req("release_group", &[("release_group_mbids", mbid), ("inc", "tag")]), Prio::Command).await?;
+        Ok(body[mbid].take())
+    }
+
+    fn metadata_req(&self, endpoint: &str, query: &[(&str, &str)]) -> RequestBuilder {
+        let mut url = self.url(&["1", "metadata", endpoint, ""], &[]);
+        url.query_pairs_mut().extend_pairs(query);
+        self.http.get(url).header("Authorization", format!("Token {}", self.service_token))
     }
 
     /// Official album cover from Spotify's public oEmbed endpoint (no credentials needed).
     pub async fn spotify_album_cover(&self, spotify_album: &str) -> Result<Option<String>> {
-        if spotify_album.is_empty() || spotify_album.len() > 32 || !spotify_album.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        self.spotify_oembed("album", spotify_album).await
+    }
+
+    /// An artist's Spotify photo at 640px (oEmbed gives 320px; the same image id comes in both sizes). Spotify's
+    /// answer is under 1 KB, where an Apple Music page is about 600 KB.
+    pub async fn spotify_artist_photo(&self, spotify_artist: &str) -> Result<Option<String>> {
+        Ok(self.spotify_oembed("artist", spotify_artist).await?.map(|img| img.replace("/ab67616100005174", "/ab6761610000e5eb")))
+    }
+
+    async fn spotify_oembed(&self, kind: &str, id: &str) -> Result<Option<String>> {
+        if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Ok(None);
         }
         let mut url = Url::parse("https://open.spotify.com/oembed").expect("static url");
-        url.query_pairs_mut().append_pair("url", &format!("https://open.spotify.com/album/{spotify_album}"));
+        url.query_pairs_mut().append_pair("url", &format!("https://open.spotify.com/{kind}/{id}"));
         let resp = timed(self.http.get(url)).await?;
         if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST) {
             return Ok(None);
@@ -815,15 +841,8 @@ impl Lb {
         if mbids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut url = self.url(&["1", "metadata", endpoint, ""], &[]);
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair(param, &mbids.join(","));
-            if let Some((k, v)) = extra {
-                q.append_pair(k, v);
-            }
-        }
-        let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
+        let ids = mbids.join(",");
+        let req = self.metadata_req(endpoint, &[(param, ids.as_str())].into_iter().chain(extra).collect::<Vec<_>>());
         let body = self.json(req, Prio::Command).await?;
         Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.clone(), v[field].clone())).collect())
     }
@@ -1058,6 +1077,15 @@ fn is_mzstatic_url(url: &Url) -> bool {
         && url.host_str().is_some_and(|h| h == "mzstatic.com" || h.ends_with(".mzstatic.com"))
 }
 
+/// The first listen of a `playing-now` or `listens` payload, with its time and mapping.
+fn first_listen(body: &Value) -> Option<Result<(TrackMetadata, i64, Value)>> {
+    body["payload"]["listens"].get(0).map(|l| {
+        serde_json::from_value::<Listen>(l.clone())
+            .map(|x| (x.track_metadata, x.listened_at as i64, l["track_metadata"]["mbid_mapping"].clone()))
+            .map_err(Into::into)
+    })
+}
+
 fn is_spotify_image_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
@@ -1096,9 +1124,14 @@ pub(crate) fn pick_itunes_album_cover(body: &Value, artist: &str, album: &str) -
     None
 }
 
-/// Pages with photos in a MusicBrainz artist record, in order of preference: Apple Music (1200px), Tidal (750px).
+/// The Spotify id among an artist's links (`Lb::artist_meta`), when LB kept that link.
+pub fn spotify_artist_link(artist: &Value) -> Option<String> {
+    artist["rels"].as_object()?.values().find_map(|url| crate::names::spotify_id(url.as_str()?, "artist"))
+}
+
+/// Pages with photos in an artist's links (`Lb::artist_meta`), in order of preference: Apple Music (1200px), Tidal (750px).
 pub fn photo_pages(artist: &Value) -> Vec<String> {
-    let urls: Vec<&str> = artist["relations"].as_array().into_iter().flatten().filter_map(|r| r["url"]["resource"].as_str()).collect();
+    let urls: Vec<&str> = artist["rels"].as_object().into_iter().flatten().filter_map(|(_, url)| url.as_str()).collect();
     let pick = |prefix: &str| urls.iter().find(|u| u.starts_with(prefix) && u.contains("/artist/")).map(|u| u.to_string());
     pick("https://music.apple.com/").into_iter().chain(pick("https://tidal.com/")).collect()
 }
@@ -1130,16 +1163,11 @@ pub fn search_url(search_type: &str, term: &str) -> String {
     url.into()
 }
 
-
-/// Quoted phrase for a Lucene query.
-pub fn phrase(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// The 4 most voted tags of a MusicBrainz result, joined with ` · ` like the bot's other lists.
-pub fn tags(v: &Value) -> Option<String> {
+/// The 4 most voted of ListenBrainz's tags (`tag.artist` or `tag.release_group`), joined with ` · ` like the bot's
+/// other lists.
+pub fn tags(list: &Value) -> Option<String> {
     let mut tags: Vec<(i64, &str)> =
-        v["tags"].as_array()?.iter().filter_map(|t| Some((t["count"].as_i64()?, t["name"].as_str()?))).collect();
+        list.as_array()?.iter().filter_map(|t| Some((t["count"].as_i64()?, t["tag"].as_str()?))).collect();
     tags.sort_by_key(|t| std::cmp::Reverse(t.0));
     let names: Vec<&str> = tags.iter().take(4).map(|t| t.1).collect();
     (!names.is_empty()).then(|| names.join(" · "))
@@ -1331,16 +1359,18 @@ pub(crate) mod tests {
             "https://[64:ff9b::7f00:1]/x", "https://[2002:a00:1::]/x", "https://[fe80::1]/x", "https://[fd00::1]/x"] {
             assert!(!super::is_public_url(&super::Url::parse(blocked).unwrap()), "{blocked}");
         }
-        let mb = serde_json::json!({"relations": [
-            {"url": {"resource": "https://tidal.com/artist/2"}},
-            {"url": {"resource": "https://itunes.apple.com/us/artist/id1"}},
-            {"url": {"resource": "https://music.apple.com/us/artist/1"}}]});
-        assert_eq!(super::photo_pages(&mb), ["https://music.apple.com/us/artist/1", "https://tidal.com/artist/2"]);
+        let meta = serde_json::json!({"rels": {
+            "streaming": "https://tidal.com/artist/2",
+            "official homepage": "https://itunes.apple.com/us/artist/id1",
+            "purchase for download": "https://music.apple.com/us/artist/1"}});
+        assert_eq!(super::photo_pages(&meta), ["https://music.apple.com/us/artist/1", "https://tidal.com/artist/2"]);
+        assert_eq!(super::spotify_artist_link(&meta), None);
+        let spotify = serde_json::json!({"rels": {"free streaming": "https://open.spotify.com/artist/3YQKmKGau1PzlVlkL1iodx"}});
+        assert_eq!(super::spotify_artist_link(&spotify).as_deref(), Some("3YQKmKGau1PzlVlkL1iodx"));
         assert_eq!(super::search_url("artist", "a b"), "https://listenbrainz.org/search/?search_term=a+b&search_type=artist");
         assert!(super::search_url("track", &"ä".repeat(500)).len() <= 1200);
         assert_eq!(super::page_url("track", "r1"), "https://listenbrainz.org/track/r1/");
-        assert_eq!(super::phrase(r#"a"b\c"#), r#""a\"b\\c""#);
-        let t = serde_json::json!({"tags": [{"count": 1, "name": "x"}, {"count": 5, "name": "rock"}]});
+        let t = serde_json::json!([{"count": 1, "tag": "x"}, {"count": 5, "tag": "rock"}]);
         assert_eq!(super::tags(&t).unwrap(), "rock · x");
     }
 
@@ -1384,17 +1414,17 @@ pub(crate) mod tests {
     #[ignore]
     async fn live_art() {
         let lb = super::Lb::new(std::env::var("LB_TOKEN").unwrap_or_default());
-        let a = lb.mb_search("artist", &format!("artist:{}", super::phrase("Twenty One Pilots"))).await.unwrap().expect("artist");
-        let mbid = a["id"].as_str().unwrap();
-        let info = lb.mb_artist(mbid).await.unwrap();
+        let mbid = "a6c6897a-7415-4f8d-b5a5-3a5e05f3be67"; // Twenty One Pilots
+        let info = lb.artist_meta(mbid).await.unwrap();
         let pages = super::photo_pages(&info);
         let page = &pages[0];
+        let spotify = lb.spotify_artist_photo("3YQKmKGau1PzlVlkL1iodx").await.unwrap().expect("spotify photo");
+        assert!(spotify.contains("/ab6761610000e5eb"), "{spotify}");
+        assert_eq!(reqwest::get(&spotify).await.unwrap().status(), 200, "the 640px photo exists");
+        // LB keeps one link per type, so the Apple page can give way to another shop's: Tidal is left here.
         let photo = lb.page_photo(page).await.unwrap().expect("photo");
-        let tidal = lb.page_photo(&pages[1]).await.unwrap().expect("tidal photo");
-        println!("tidal={tidal}");
         let by_name = lb.itunes_artist_image("Twenty One Pilots").await.unwrap().expect("itunes photo");
-        let rg = lb.mb_search("release-group", r#"releasegroup:"Blurryface" AND artist:"Twenty One Pilots""#).await.unwrap().expect("rg");
-        println!("mbid={mbid} tags={:?} page={page}\nphoto={photo}\nby_name={by_name}\nrg={}", super::tags(&info), rg["id"]);
+        println!("mbid={mbid} tags={:?} page={page}\nphoto={photo}\nby_name={by_name}", super::tags(&info["tag"]["artist"]));
     }
 
     /// Hits the real API: `cargo test -- --ignored live_api`
