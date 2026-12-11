@@ -1360,6 +1360,11 @@ pub fn page_url(kind: &str, mbid: &str) -> String {
 }
 
 /// The user's ListenBrainz profile URL.
+/// Whether a ListenBrainz call failed because the user (or thing) doesn't exist: LB answers 404 "Cannot find user".
+pub fn not_found(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(StatusCode::NOT_FOUND))
+}
+
 pub fn profile_url(user: &str) -> String {
     let mut url = Url::parse("https://listenbrainz.org").expect("static url");
     url.path_segments_mut().expect("has path").extend(["user", user, ""]);
@@ -1566,6 +1571,21 @@ pub(crate) mod tests {
     }
 
     const COUNT: &str = r#"{"payload":{"count":5}}"#;
+
+    #[tokio::test]
+    async fn missing_user_is_told_apart_from_other_failures() -> anyhow::Result<()> {
+        let (addr, server) = fake_lb(&[
+            (404, 20, r#"{"code":404,"error":"Cannot find user: nobody"}"#),
+            (200, 20, r#"{"payload":{"count":7}}"#),
+        ]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let missing = lb.listen_count("nobody", super::Prio::Command).await.unwrap_err();
+        assert!(super::not_found(&missing));
+        assert_eq!(lb.listen_count("rob", super::Prio::Command).await?, 7);
+        assert!(!super::not_found(&anyhow::anyhow!("listenbrainz 502")));
+        server.await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn top_stats_reads_listenbrainz_stats_and_their_absence() -> anyhow::Result<()> {

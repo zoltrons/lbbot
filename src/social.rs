@@ -16,7 +16,7 @@ use crate::{
     bot::{Bot, COLOR, Ctx, Out, bold_count, count, escape, link_text, num, reply},
     db::{IdentityMatch, Kind, User},
     hist::{
-        account_changed, ago, date, embed, extract_mention, kind_word, member_missing,
+        account_changed, ago, date, embed, extract_mention, kind_word, lb_user, member_missing,
         now, numbered, opts, roster_pending, since, with_note,
     },
     stats::{self, DAY},
@@ -24,6 +24,9 @@ use crate::{
 
 pub(crate) const PAGE_SIZE: usize = 15;
 const LIVE_NOTE: &str = "Straight from ListenBrainz while the history imports.";
+const OUTSIDER_NOTE: &str = "Not on the bot: straight from ListenBrainz.";
+const STATS_NOTE: &str = "From ListenBrainz's stats, which it updates daily, while the history imports.";
+const OUTSIDER_STATS_NOTE: &str = "Not on the bot: from ListenBrainz's stats, which it updates daily.";
 
 fn now_playing_line(t: &crate::lb::TrackMetadata) -> String {
     format!("▶ **{}** — {} *(now playing)*", escape(&t.track_name), escape(&t.artist_name))
@@ -249,13 +252,21 @@ impl Bot {
 
     /// `,recent` / `,r` — shows the user's most recent 10 listens (plus now playing if active).
     pub(crate) async fn recent(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
-        let (target_id, _) = extract_mention(arg);
+        let (target_id, rest) = extract_mention(arg);
+        if let (None, Some(lb_name)) = (target_id, lb_user(&rest)) {
+            let down = reply("ListenBrainz can't be reached right now.");
+            let (found, out) = tokio::join!(self.outsider(&lb_name), self.recent_live(&lb_name, &lb_name, down, OUTSIDER_NOTE));
+            if let Err(e) = found? {
+                return Ok(e.into());
+            }
+            return out;
+        }
         let (user, name, target_guild) = match self.resolve_target(ctx, caller, target_id).await? {
             Ok(r) => r,
             Err(e) => return Ok(e.into()),
         };
         if let Some(card) = self.first_import(&user, &name).await {
-            return self.recent_live(&user, &name, card).await;
+            return self.recent_live(&user.lb_name, &name, card, LIVE_NOTE).await;
         }
         let (now_playing, refreshed) = tokio::join!(
             self.ingest.lb.now_or_last(&user.lb_name),
@@ -314,8 +325,8 @@ impl Bot {
 
     /// `,recent` while the first import runs: the listens straight from ListenBrainz, or the import's status
     /// when ListenBrainz can't be read either.
-    async fn recent_live(&self, user: &User, name: &str, status: Embed) -> Result<Out> {
-        let (playing, listens) = tokio::join!(self.ingest.lb.playing_now(&user.lb_name, crate::lb::Prio::Command), self.ingest.lb.recent_listens(&user.lb_name, 10));
+    async fn recent_live(&self, lb_name: &str, name: &str, status: Embed, note: &str) -> Result<Out> {
+        let (playing, listens) = tokio::join!(self.ingest.lb.playing_now(lb_name, crate::lb::Prio::Command), self.ingest.lb.recent_listens(lb_name, 10));
         let Ok(listens) = listens else { return Ok(status.into()) };
         let mut lines = Vec::new();
         if let Ok(Some((t, _))) = playing {
@@ -327,14 +338,14 @@ impl Bot {
         }
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Recent tracks for {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .author(EmbedAuthorBuilder::new(format!("Recent tracks for {name}")).url(crate::lb::profile_url(lb_name)))
             .description(lines.join("\n"))
             .build();
-        Ok(with_note(e, Some(LIVE_NOTE)).into())
+        Ok(with_note(e, Some(note)).into())
     }
 
     /// `,top` while the first import runs: ListenBrainz's own daily stats for the nearest period it has.
-    async fn top_live(&self, user: &User, name: &str, kind: Kind, days: Option<i64>, status: Embed) -> Result<Out> {
+    async fn top_live(&self, lb_name: &str, name: &str, kind: Kind, days: Option<i64>, status: Embed, note: &str) -> Result<Out> {
         let (range, label) = match days {
             Some(..=7) => ("week", "last week"),
             Some(..=30) => ("month", "last month"),
@@ -344,7 +355,7 @@ impl Bot {
             _ => ("all_time", "all time"),
         };
         let endpoint = match kind { Kind::Artist => "artists", Kind::Album => "release-groups", Kind::Track => "recordings" };
-        let rows = match self.ingest.lb.top_stats(&user.lb_name, endpoint, range, PAGE_SIZE as i64).await {
+        let rows = match self.ingest.lb.top_stats(lb_name, endpoint, range, PAGE_SIZE as i64).await {
             Ok(rows) if !rows.is_empty() => rows,
             // No stats yet (a new ListenBrainz account) or ListenBrainz can't be read: the import's status says more.
             _ => return Ok(status.into()),
@@ -355,27 +366,35 @@ impl Bot {
         }).collect();
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label})", kind_word(kind))).url(crate::lb::profile_url(&user.lb_name)))
+            .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label})", kind_word(kind))).url(crate::lb::profile_url(lb_name)))
             .description(lines.join("\n"))
             .build();
-        Ok(with_note(e, Some("From ListenBrainz's stats, which it updates daily, while the history imports.")).into())
+        Ok(with_note(e, Some(note)).into())
     }
 
     /// `,topartists` / `,topalbums` / `,toptracks` — paginated text top list with period & `@user`.
     pub(crate) async fn top_list(&self, ctx: &Ctx, caller: &User, kind: Kind, arg: &str) -> Result<Out> {
         let (target_id, rest) = extract_mention(arg);
+        let o = opts(&rest);
+        let days = o.period.as_ref().and_then(|p| p.0);
+        if let (None, Some(lb_name)) = (target_id, lb_user(&rest)) {
+            let none = reply(format!("ListenBrainz has no stats for **{}** for that period yet.", escape(&lb_name)));
+            let (found, out) = tokio::join!(self.outsider(&lb_name), self.top_live(&lb_name, &lb_name, kind, days, none, OUTSIDER_STATS_NOTE));
+            if let Err(e) = found? {
+                return Ok(e.into());
+            }
+            return out;
+        }
         let (user, name, target_guild) = match self.resolve_target(ctx, caller, target_id).await? {
             Ok(r) => r,
             Err(e) => return Ok(e.into()),
         };
-        let o = opts(&rest);
         if let Some(card) = self.first_import(&user, &name).await {
-            return self.top_live(&user, &name, kind, o.period.as_ref().and_then(|p| p.0), card).await;
+            return self.top_live(&user.lb_name, &name, kind, days, card, STATS_NOTE).await;
         }
         if let Err(e) = self.ingest.refresh_for_command(&user).await {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during top list failed");
         }
-        let days = o.period.as_ref().and_then(|p| p.0);
         let label = o.period.as_ref().map_or("all time".to_owned(), |p| p.1.clone());
         self.render_top_page(ctx.discord_id, &user, &name, target_guild, kind, days, &label, 0).await
     }
@@ -626,7 +645,10 @@ impl Bot {
 
     /// `,profile` / `,user` / `,stats` — user summary card with `@user` support.
     pub(crate) async fn profile(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
-        let (target_id, _) = extract_mention(arg);
+        let (target_id, rest) = extract_mention(arg);
+        if let (None, Some(lb_name)) = (target_id, lb_user(&rest)) {
+            return self.profile_live(&lb_name).await;
+        }
         let (user, name, target_guild) = match self.resolve_target(ctx, caller, target_id).await? {
             Ok(r) => r,
             Err(e) => return Ok(e.into()),
@@ -697,6 +719,39 @@ impl Bot {
             .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {} · {}", user.lb_name, h.tz_note())))
             .build();
         Ok(with_note(e, user.indexing_note()).into())
+    }
+
+    /// `,profile rob` for someone who isn't on the bot: their ListenBrainz count and all-time top artists.
+    async fn profile_live(&self, lb_name: &str) -> Result<Out> {
+        let (total, top) = tokio::join!(self.outsider(lb_name), self.ingest.lb.top_stats(lb_name, "artists", "all_time", 3));
+        let total = match total? {
+            Ok(n) => n,
+            Err(e) => return Ok(e.into()),
+        };
+        let mut lines = vec![bold_count(total, "play")];
+        if let Ok(top) = top.inspect_err(|e| tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "outsider top artists skipped"))
+            && !top.is_empty()
+        {
+            let list: Vec<String> = top.iter().map(|(_, artist, n)| format!("**{}** ({})", escape(artist), count(*n, "play"))).collect();
+            lines.push(format!("\n**Top artists**\n{}", list.join(", ")));
+        }
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Profile · {lb_name}")).url(crate::lb::profile_url(lb_name)))
+            .description(lines.join("\n"))
+            .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {lb_name}")))
+            .build();
+        Ok(with_note(e, Some(OUTSIDER_STATS_NOTE)).into())
+    }
+
+    /// A ListenBrainz user who may not be on the bot (`,np rob`): their listen count, or the reply when no such
+    /// user exists. Other failures stay errors.
+    pub(crate) async fn outsider(&self, lb_name: &str) -> Result<Result<i64, Embed>> {
+        match self.ingest.lb.listen_count(lb_name, crate::lb::Prio::Command).await {
+            Ok(n) => Ok(Ok(n)),
+            Err(e) if crate::lb::not_found(&e) => Ok(Err(reply(format!("There's no ListenBrainz user named **{}**.", escape(lb_name))))),
+            Err(e) => Err(e),
+        }
     }
 
     /// `,crowns` — paginated list of a user's crowns in this server.

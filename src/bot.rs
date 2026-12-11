@@ -101,7 +101,8 @@ pub struct CachedPopularity {
 enum Cmd {
     Login,
     Update,
-    Np { target: Option<i64> },
+    /// `lb`: a ListenBrainz username for someone who isn't on the bot.
+    Np { target: Option<i64>, lb: Option<String> },
     Wk { kind: Kind, global: bool, query: Option<String> },
     Recent { arg: String },
     Top { kind: Kind, arg: String },
@@ -291,7 +292,10 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "timezone" | "tz" | "settimezone" => Some(Cmd::Timezone(query.clone())),
         "login" | "set" | "setusername" | "connect" => Some(Cmd::Login),
         "update" | "u" => Some(Cmd::Update),
-        "np" | "nowplaying" => Some(Cmd::Np { target: crate::hist::extract_mention(rest).0 }),
+        "np" | "nowplaying" => {
+            let (target, rest) = crate::hist::extract_mention(rest);
+            Some(Cmd::Np { target, lb: crate::hist::lb_user(&rest) })
+        }
         "recent" | "r" | "recents" => Some(Cmd::Recent { arg: rest.to_owned() }),
         "topartists" | "ta" => Some(Cmd::Top { kind: Kind::Artist, arg: rest.to_owned() }),
         "topalbums" | "tab" | "talb" => Some(Cmd::Top { kind: Kind::Album, arg: rest.to_owned() }),
@@ -349,15 +353,16 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
     let bounded_period = || StringBuilder::new("time-period", "Time period").required(false).choices(BOUNDED_PERIOD_CHOICES);
     let kind = || StringBuilder::new("type", "Artists, albums or tracks (default: artists)").required(false).choices(KIND_CHOICES);
     let target_user = || UserBuilder::new("user", "Another server member to show (default: you)").required(false);
+    let lb_user = || StringBuilder::new("lb-user", "A ListenBrainz username, also for people not on the bot").required(false);
     let mut out = vec![
         cmd("login", "Connect your ListenBrainz account").build(),
         cmd("update", "Fetch your latest listens").build(),
-        cmd("np", "Current or last played track").option(target_user()).build(),
-        cmd("recent", "Most recent tracks").option(target_user()).build(),
+        cmd("np", "Current or last played track").option(target_user()).option(lb_user()).build(),
+        cmd("recent", "Most recent tracks").option(target_user()).option(lb_user()).build(),
         cmd("top", "Your top artists, albums or tracks as a list")
-            .option(SubCommandBuilder::new("artists", "Top artists as a list").option(period()).option(target_user()))
-            .option(SubCommandBuilder::new("albums", "Top albums as a list").option(period()).option(target_user()))
-            .option(SubCommandBuilder::new("tracks", "Top tracks as a list").option(period()).option(target_user()))
+            .option(SubCommandBuilder::new("artists", "Top artists as a list").option(period()).option(target_user()).option(lb_user()))
+            .option(SubCommandBuilder::new("albums", "Top albums as a list").option(period()).option(target_user()).option(lb_user()))
+            .option(SubCommandBuilder::new("tracks", "Top tracks as a list").option(period()).option(target_user()).option(lb_user()))
             .build(),
         cmd("artist", "Detailed stats for an artist").option(query("Artist")).build(),
         cmd("album", "Detailed stats for an album").option(query("Artist - Album")).build(),
@@ -367,7 +372,7 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .option(SubCommandBuilder::new("artist", "Your play count for an artist").option(query("Artist")))
             .option(SubCommandBuilder::new("album", "Your play count for an album").option(query("Artist - Album")))
             .build(),
-        cmd("profile", "Overview of a listening profile").option(target_user()).build(),
+        cmd("profile", "Overview of a listening profile").option(target_user()).option(lb_user()).build(),
         cmd("wk", "Who listens to an artist in this server").option(query("Artist")).build(),
         cmd("wkalbum", "Who listens to an album in this server").option(query("Artist - Album")).build(),
         cmd("wktrack", "Who listens to a track in this server").option(query("Artist - Track")).build(),
@@ -526,7 +531,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
     if data.kind == CommandType::User {
         let target = data.target_id?.get() as i64;
         return match data.name.as_str() {
-            "Now Playing" => Some(Cmd::Np { target: Some(target) }),
+            "Now Playing" => Some(Cmd::Np { target: Some(target), lb: None }),
             "Listening Profile" => Some(Cmd::Profile { arg: format!("<@{target}>") }),
             "Compare Taste" => Some(Cmd::Hist { cmd: Hc::Taste, kind: Kind::Artist, arg: format!("<@{target}>") }),
             _ => None,
@@ -558,15 +563,19 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
     };
     let string = |name: &str| string_in(&data.options, name);
     let user_opt = |name: &str| user_in(&data.options, name);
-    let period_and_user_in = |opts: &[twilight_model::application::interaction::application_command::CommandDataOption]| {
-        let mut parts = Vec::new();
-        if let Some(u) = user_in(opts, "user") {
-            parts.push(format!("<@{u}>"));
+    // A ListenBrainz username in the arg, where the commands read it (`lb_user`); a member wins over it.
+    let user_and_lb = |opts: &[twilight_model::application::interaction::application_command::CommandDataOption]| {
+        match (user_in(opts, "user"), string_in(opts, "lb-user")) {
+            (Some(u), _) => format!("<@{u}>"),
+            (None, lb) => lb.unwrap_or_default(),
         }
+    };
+    let period_and_user_in = |opts: &[twilight_model::application::interaction::application_command::CommandDataOption]| {
+        let mut parts = vec![user_and_lb(opts)];
         if let Some(p) = string_in(opts, "time-period") {
             parts.push(p);
         }
-        parts.join(" ")
+        parts.join(" ").trim().to_owned()
     };
     let subcmd = || {
         let sub = data.options.first()?;
@@ -577,8 +586,8 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
     match data.name.as_str() {
         "login" => Some(Cmd::Login),
         "update" => Some(Cmd::Update),
-        "np" => Some(Cmd::Np { target: user_opt("user") }),
-        "recent" => Some(Cmd::Recent { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "np" => Some(Cmd::Np { target: user_opt("user"), lb: string("lb-user") }),
+        "recent" => Some(Cmd::Recent { arg: user_and_lb(&data.options) }),
         "top" => {
             let (sub, opts) = subcmd()?;
             let kind = match sub {
@@ -602,7 +611,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
             };
             Some(Cmd::Plays { kind, query: string_in(opts, "query") })
         }
-        "profile" => Some(Cmd::Profile { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "profile" => Some(Cmd::Profile { arg: user_and_lb(&data.options) }),
         "crowns" => Some(Cmd::Crowns { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
         "crownleaderboard" => Some(Cmd::CrownLeaderboard),
         "server" => {
@@ -748,7 +757,7 @@ impl Cmd {
     /// Only cheap, read-only cards with no files: the enrichment reruns the command.
     fn enrichable(&self) -> Option<Cmd> {
         Some(match self {
-            Cmd::Np { target } => Cmd::Np { target: *target },
+            Cmd::Np { target, lb } => Cmd::Np { target: *target, lb: lb.clone() },
             Cmd::Wk { kind, global, query } => Cmd::Wk { kind: *kind, global: *global, query: query.clone() },
             Cmd::Info { kind, query } => Cmd::Info { kind: *kind, query: query.clone() },
             Cmd::Plays { kind, query } => Cmd::Plays { kind: *kind, query: query.clone() },
@@ -1381,8 +1390,8 @@ impl Bot {
                 }
                 self.chart(ctx, &chart).await
             }
-            Cmd::Np { target } => match self.registered(ctx).await? {
-                Some(user) => self.np(ctx, &user, target).await,
+            Cmd::Np { target, lb } => match self.registered(ctx).await? {
+                Some(user) => self.np(ctx, &user, target, lb).await,
                 None => Ok(login_first()),
             },
             Cmd::Wk { kind, global, query } => match self.registered(ctx).await? {
@@ -1492,18 +1501,38 @@ impl Bot {
     }
 
     /// fmbot's `fm`: the track beside its cover in the cover's colour, and the artist, album and track plays.
-    async fn np(&self, ctx: &Ctx, caller: &crate::db::User, target: Option<i64>) -> Result<Out> {
-        let (user, name, _) = match self.resolve_target(ctx, caller, target).await? {
-            Ok(r) => r,
-            Err(e) => return Ok(e.into()),
+    /// `lb` is a ListenBrainz username for someone who isn't on the bot: their card has no play counts.
+    async fn np(&self, ctx: &Ctx, caller: &crate::db::User, target: Option<i64>, lb: Option<String>) -> Result<Out> {
+        let (user, name) = match (target, lb) {
+            (None, Some(lb)) => (None, lb),
+            (target, _) => match self.resolve_target(ctx, caller, target).await? {
+                Ok((user, name, _)) => (Some(user), name),
+                Err(e) => return Ok(e.into()),
+            },
         };
-        let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(&user));
-        if let Err(e) = updated {
-            tracing::warn!(error = %redacted(e.as_ref()), "update during np failed");
-        }
+        let lb_name = user.as_ref().map_or(name.as_str(), |u| u.lb_name.as_str());
+        let updated = async {
+            match &user {
+                Some(u) => self.ingest.refresh_for_command(u).await.map(|_| None),
+                None => self.outsider(lb_name).await.map(Some),
+            }
+        };
+        let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(lb_name), updated);
+        // The outsider's listen count, which is also how a missing user is noticed.
+        let total = match updated {
+            Ok(None) => None,
+            Ok(Some(Ok(n))) => Some(n),
+            Ok(Some(Err(missing))) => return Ok(missing.into()),
+            Err(e) if user.is_none() => return Err(e),
+            Err(e) => {
+                tracing::warn!(error = %redacted(e.as_ref()), "update during np failed");
+                None
+            }
+        };
         let Some((t, played_at, mapping)) = now? else { return Ok(reply("No listens yet.").into()) };
         let album = t.release_name.as_deref().filter(|a| !a.is_empty());
         let plays = async {
+            let Some(user) = &user else { return Ok([None; 3]) };
             // Like fmbot's default footer: the artist, album and track plays.
             let plays = |kind, name| self.np_plays(user.id, kind, &t.artist_name, name, &mapping);
             let (a, b, c) = tokio::try_join!(plays(Kind::Artist, None), plays(Kind::Album, album), plays(Kind::Track, Some(&t.track_name)))?;
@@ -1529,12 +1558,12 @@ impl Bot {
         let author = format!("{} · {name}", if played_at.is_none() { "Now playing" } else { "Last played" });
         let embed = EmbedBuilder::new()
             .color(accent)
-            .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(&user.lb_name)))
+            .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(lb_name)))
             .description(desc)
-            .footer(EmbedFooterBuilder::new(if !user.indexed && user.stored_rows() == 0 {
-                "Play counts appear once the history import finishes.".to_owned()
-            } else {
-                np_footer(plays?)
+            .footer(EmbedFooterBuilder::new(match (&user, total) {
+                (None, total) => format!("{} on ListenBrainz · not on the bot", count(total.unwrap_or(0), "listen")),
+                (Some(user), _) if !user.indexed && user.stored_rows() == 0 => "Play counts appear once the history import finishes.".to_owned(),
+                (Some(_), _) => np_footer(plays?),
             }));
         let components = artist_id.ok().flatten().map(|id| vec![crate::social::np_wk_button(id)]).unwrap_or_default();
         Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
@@ -2255,7 +2284,7 @@ pub(crate) mod tests {
         let cover = format!("archive.org/download/mbid-{release}/mbid-{release}-7_thumb1200.jpg");
         let card = |out: &Out| serde_json::to_string(&out.card()).unwrap();
 
-        let (first, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None }).await;
+        let (first, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
         let first = first?;
         assert!(!card(&first).contains(&cover), "the quick card waited for the slow cover");
         let enriched = tokio::time::timeout(Duration::from_secs(10), enrich.expect("the cut-short lookup has an enrichment")).await?;
@@ -2266,7 +2295,7 @@ pub(crate) mod tests {
         // The cover is cached now and the (now indexed) user's refresh brings no listens: the second card is
         // complete at once, and its enrichment neither edits it nor runs the command again.
         sqlx::query("UPDATE users SET indexed = true WHERE id = $1").bind(user).execute(&db.0).await?;
-        let (second, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None }).await;
+        let (second, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
         assert!(card(&second?).contains(&cover));
         let enrich = enrich.expect("the refresh the quick pass didn't wait for");
         assert!(tokio::time::timeout(Duration::from_secs(10), enrich).await?.is_none(), "an unchanged card was edited");
@@ -2276,7 +2305,7 @@ pub(crate) mod tests {
         let failing = db.upsert_user(9151, "quick-enrich-failing", "token").await?;
         sqlx::query("UPDATE users SET indexed = true WHERE id = $1").bind(failing).execute(&db.0).await?;
         let ctx = Ctx { discord_id: 9151, ..ctx };
-        let (_, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None }).await;
+        let (_, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
         tokio::time::timeout(Duration::from_secs(10), enrich.expect("the failing refresh")).await?;
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 5, "a failed refresh didn't rerun the command");
         db.delete_user(failing).await?;
@@ -2290,7 +2319,7 @@ pub(crate) mod tests {
             drop(guard);
         });
         let ctx = Ctx { discord_id: 9152, ..ctx };
-        let (_, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None }).await;
+        let (_, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
         tokio::time::timeout(Duration::from_secs(10), enrich.expect("the busy refresh")).await?;
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 7, "a card sent during another refresh wasn't checked again");
         db.delete_user(busy).await?;
@@ -2878,8 +2907,9 @@ pub(crate) mod tests {
         assert_eq!(parse_text("featured", "block"), Some(Cmd::FeaturedBlock));
         assert_eq!(parse_text("featured", ""), None);
         assert_eq!(parse_text("fm", ""), None, "renamed to np");
-        assert_eq!(parse_text("np", ""), Some(Cmd::Np { target: None }));
-        assert_eq!(parse_text("np", "<@42>"), Some(Cmd::Np { target: Some(42) }));
+        assert_eq!(parse_text("np", ""), Some(Cmd::Np { target: None, lb: None }));
+        assert_eq!(parse_text("np", "<@42>"), Some(Cmd::Np { target: Some(42), lb: None }));
+        assert_eq!(parse_text("np", "zoltirik"), Some(Cmd::Np { target: None, lb: Some("zoltirik".into()) }));
         assert_eq!(parse_text("r", ""), Some(Cmd::Recent { arg: String::new() }));
         assert_eq!(parse_text("ta", "month"), Some(Cmd::Top { kind: Kind::Artist, arg: "month".into() }));
         assert_eq!(parse_text("tab", ""), Some(Cmd::Top { kind: Kind::Album, arg: String::new() }));
@@ -2960,6 +2990,19 @@ pub(crate) mod tests {
             parse_slash(&data("top", vec![("tracks", CommandOptionValue::SubCommand(vec![CommandDataOption { name: "time-period".into(), value: s("week") }]))])),
             Some(Cmd::Top { kind: Kind::Track, arg: "week".into() })
         );
+        let lb_and_week = vec![
+            CommandDataOption { name: "time-period".into(), value: s("week") },
+            CommandDataOption { name: "lb-user".into(), value: s(" rob ") },
+        ];
+        assert_eq!(
+            parse_slash(&data("top", vec![("tracks", CommandOptionValue::SubCommand(lb_and_week))])),
+            Some(Cmd::Top { kind: Kind::Track, arg: "rob week".into() })
+        );
+        assert_eq!(parse_slash(&data("np", vec![("lb-user", s("rob"))])), Some(Cmd::Np { target: None, lb: Some("rob".into()) }));
+        assert_eq!(parse_slash(&data("recent", vec![("lb-user", s("rob"))])), Some(Cmd::Recent { arg: "rob".into() }));
+        // A member picked as well wins over the typed name.
+        let both = vec![("user", CommandOptionValue::User(Id::new(5))), ("lb-user", s("rob"))];
+        assert_eq!(parse_slash(&data("profile", both)), Some(Cmd::Profile { arg: "<@5>".into() }));
         assert_eq!(
             parse_slash(&data("plays", vec![("album", CommandOptionValue::SubCommand(vec![CommandDataOption { name: "query".into(), value: s("A - B") }]))])),
             Some(Cmd::Plays { kind: Kind::Album, query: Some("A - B".into()) })
@@ -3051,7 +3094,7 @@ pub(crate) mod tests {
             let cmd = parse_slash(&data).unwrap_or_else(|| panic!("/admin {} not parsed", sub.name));
             assert!(cmd.requires_manage_guild(), "/admin {} must require MANAGE_GUILD", sub.name);
         }
-        assert!(!Cmd::Np { target: None }.requires_manage_guild());
+        assert!(!Cmd::Np { target: None, lb: None }.requires_manage_guild());
         let make = |perms: Option<&str>| -> Result<Interaction> {
             let mut value = serde_json::json!({
                 "id": "1", "application_id": "2", "type": 2, "token": "fixture",

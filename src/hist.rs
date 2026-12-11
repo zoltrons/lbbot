@@ -179,6 +179,14 @@ pub(crate) fn extract_mention(arg: &str) -> (Option<i64>, String) {
     (None, arg.to_owned())
 }
 
+/// A ListenBrainz username typed after a command (`,np rob`, `,ta week rob`), for people who aren't on the bot:
+/// the words that aren't a time period, without a leading `@`.
+pub(crate) fn lb_user(rest: &str) -> Option<String> {
+    let name = rest.split_whitespace().filter(|w| stats::period(w).is_none()).collect::<Vec<_>>().join(" ");
+    let name = name.trim_start_matches('@');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// The overview covers this many days, `PER_PAGE` days with listens per page.
 const OVERVIEW_DAYS: i64 = 28;
 const PER_PAGE: usize = 4;
@@ -1020,6 +1028,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn listenbrainz_names_skip_periods() {
+        assert_eq!(lb_user("week zoltirik").as_deref(), Some("zoltirik"));
+        assert_eq!(lb_user("@rob 30d").as_deref(), Some("rob"));
+        assert_eq!(lb_user(" month "), None);
+        assert_eq!(lb_user(""), None);
+    }
 
     #[test]
     fn options_and_mentions() {
