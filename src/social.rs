@@ -709,6 +709,14 @@ impl Bot {
         let mut body = format!("{} · {label}", bold_count(total, "play"));
         if let Some(list) = list {
             let rows = stats::top(&matching, h.key(list));
+            if rows.is_empty() {
+                body.push_str(if total == 0 {
+                    "\nNo plays in this period. Try a longer time period."
+                } else {
+                    "\nNone of these plays have album metadata."
+                });
+                return Ok(with_note(embed(title, body).build(), user.indexing_note()).into());
+            }
             let names = self.names_of(list, rows.iter().take(PAGE_SIZE).map(|r| r.0)).await?;
             let lines = rows.iter().take(PAGE_SIZE).map(|(key, n)| {
                 format!("{} · {} ({:.1}%)", names[key], count(*n, "play"), 100.0 * f64::from(*n) / total as f64)

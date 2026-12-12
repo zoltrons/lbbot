@@ -3133,6 +3133,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn library_aliases_preserve_names_and_explicit_periods() {
+        for alias in ["search", "sr", "find"] {
+            assert_eq!(parse_text(alias, "Radiohead OK"), Some(Cmd::Search("Radiohead OK".into())));
+        }
+        assert_eq!(parse_text("co", ""), Some(Cmd::Cover(None)));
+        assert_eq!(parse_text("at", "Week"), Some(Cmd::Breakdown {
+            kind: Kind::Artist, list: Some(Kind::Track), query: Some("Week".into()), period: "all".into(),
+        }));
+        assert_eq!(parse_text("abt", "period:14d A - B"), Some(Cmd::Breakdown {
+            kind: Kind::Album, list: Some(Kind::Track), query: Some("A - B".into()), period: "14d".into(),
+        }));
+    }
+
+    #[test]
     fn slash_list_and_escape() {
         let cmds = slash_commands(false);
         assert_eq!(cmds.len(), 69);

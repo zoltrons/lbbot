@@ -287,6 +287,16 @@ mod tests {
     }
 
     #[test]
+    fn library_commands_suggest_the_subject_not_the_result_type() {
+        for command in ["artisttracks", "artistalbums"] {
+            assert_eq!(query_kind(command, None, None), Kind::Artist);
+        }
+        for command in ["albumtracks", "cover"] {
+            assert_eq!(query_kind(command, None, None), Kind::Album);
+        }
+    }
+
+    #[test]
     fn suggestion_lists() {
         assert_eq!(milestones(25_000), [20_000, 10_000, 5000, 1000, 100, 10, 1]);
         assert_eq!(goals(1234, false)[..2], [2000, 3000]);
