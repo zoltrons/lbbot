@@ -109,6 +109,7 @@ enum Cmd {
     Top { kind: Kind, arg: String },
     Info { kind: Kind, query: Option<String> },
     Plays { kind: Kind, query: Option<String> },
+    Breakdown { kind: Kind, list: Option<Kind>, query: Option<String>, period: String },
     Profile { arg: String },
     Crowns { arg: String },
     CrownLeaderboard,
@@ -245,6 +246,12 @@ pub(crate) fn reply(text: impl Into<String>) -> Embed {
 /// fmbot's text aliases.
 fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
     let query = (!rest.is_empty()).then(|| rest.to_owned());
+    let breakdown = |kind, list| {
+        // Prefix periods are explicit so names such as "Week" remain searchable.
+        let (period, name) = rest.split_once(' ').filter(|(p, _)| p.starts_with("period:") && crate::stats::period(&p[7..]).is_some())
+            .map_or(("all", rest), |(p, n)| (&p[7..], n.trim()));
+        Some(Cmd::Breakdown { kind, list: Some(list), query: (!name.is_empty()).then(|| name.to_owned()), period: period.into() })
+    };
     let wk = |kind, global| Some(Cmd::Wk { kind, global, query: query.clone() });
     let hist = |cmd, kind| Some(Cmd::Hist { cmd, kind, arg: rest.to_owned() });
     let chart = |kind, arg: &str| {
@@ -301,12 +308,15 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "topartists" | "ta" => Some(Cmd::Top { kind: Kind::Artist, arg: rest.to_owned() }),
         "topalbums" | "tab" | "talb" => Some(Cmd::Top { kind: Kind::Album, arg: rest.to_owned() }),
         "toptracks" | "tt" => Some(Cmd::Top { kind: Kind::Track, arg: rest.to_owned() }),
+        "artisttracks" | "at" => breakdown(Kind::Artist, Kind::Track),
+        "artistalbums" | "aa" => breakdown(Kind::Artist, Kind::Album),
+        "albumtracks" | "abt" => breakdown(Kind::Album, Kind::Track),
         "artist" | "a" => Some(Cmd::Info { kind: Kind::Artist, query }),
-        "album" | "al" => Some(Cmd::Info { kind: Kind::Album, query }),
+        "album" | "al" | "ab" => Some(Cmd::Info { kind: Kind::Album, query }),
         "track" | "tr" => Some(Cmd::Info { kind: Kind::Track, query }),
         "plays" | "p" | "trackplays" | "tp" => Some(Cmd::Plays { kind: Kind::Track, query }),
         "artistplays" | "ap" => Some(Cmd::Plays { kind: Kind::Artist, query }),
-        "albumplays" | "alp" => Some(Cmd::Plays { kind: Kind::Album, query }),
+        "albumplays" | "alp" | "abp" => Some(Cmd::Plays { kind: Kind::Album, query }),
         "profile" | "user" | "stats" => Some(Cmd::Profile { arg: rest.to_owned() }),
         "crowns" | "cw" => Some(Cmd::Crowns { arg: rest.to_owned() }),
         "crownleaderboard" | "clb" | "crownlb" => Some(Cmd::CrownLeaderboard),
@@ -368,10 +378,13 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("artist", "Detailed stats for an artist").option(query("Artist")).build(),
         cmd("album", "Detailed stats for an album").option(query("Artist - Album")).build(),
         cmd("track", "Detailed stats for a track").option(query("Artist - Track")).build(),
+        cmd("artisttracks", "Your most played tracks by an artist").option(query("Artist")).option(period()).build(),
+        cmd("artistalbums", "Your most played albums by an artist").option(query("Artist")).option(period()).build(),
+        cmd("albumtracks", "Your most played tracks on an album").option(query("Artist - Album")).option(period()).build(),
         cmd("plays", "Your play count for a track, artist or album")
-            .option(SubCommandBuilder::new("track", "Your play count for a track").option(query("Artist - Track")))
-            .option(SubCommandBuilder::new("artist", "Your play count for an artist").option(query("Artist")))
-            .option(SubCommandBuilder::new("album", "Your play count for an album").option(query("Artist - Album")))
+            .option(SubCommandBuilder::new("track", "Your play count for a track").option(query("Artist - Track")).option(period()))
+            .option(SubCommandBuilder::new("artist", "Your play count for an artist").option(query("Artist")).option(period()))
+            .option(SubCommandBuilder::new("album", "Your play count for an album").option(query("Artist - Album")).option(period()))
             .build(),
         cmd("profile", "Overview of a listening profile").option(target_user()).option(lb_user()).build(),
         cmd("wk", "Who listens to an artist in this server").option(query("Artist")).build(),
@@ -602,6 +615,12 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
         "artist" => Some(Cmd::Info { kind: Kind::Artist, query: string("query") }),
         "album" => Some(Cmd::Info { kind: Kind::Album, query: string("query") }),
         "track" => Some(Cmd::Info { kind: Kind::Track, query: string("query") }),
+        "artisttracks" | "artistalbums" | "albumtracks" => Some(Cmd::Breakdown {
+            kind: if data.name == "albumtracks" { Kind::Album } else { Kind::Artist },
+            list: Some(if data.name == "artistalbums" { Kind::Album } else { Kind::Track }),
+            query: string("query"),
+            period: string("time-period").unwrap_or_else(|| "all".into()),
+        }),
         "plays" => {
             let (sub, opts) = subcmd()?;
             let kind = match sub {
@@ -610,7 +629,11 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                 "album" => Kind::Album,
                 _ => return None,
             };
-            Some(Cmd::Plays { kind, query: string_in(opts, "query") })
+            let query = string_in(opts, "query");
+            match string_in(opts, "time-period") {
+                Some(period) if period != "all" => Some(Cmd::Breakdown { kind, list: None, query, period }),
+                _ => Some(Cmd::Plays { kind, query }),
+            }
         }
         "profile" => Some(Cmd::Profile { arg: user_and_lb(&data.options) }),
         "crowns" => Some(Cmd::Crowns { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
@@ -1416,6 +1439,10 @@ impl Bot {
                 Some(user) => self.entity_info(ctx, &user, kind, query).await,
                 None => Ok(login_first()),
             },
+            Cmd::Breakdown { kind, list, query, period } => match self.registered(ctx).await? {
+                Some(user) => self.breakdown(ctx, &user, kind, list, query.as_deref().unwrap_or_default(), &period).await,
+                None => Ok(login_first()),
+            },
             Cmd::Plays { kind, query } => match self.registered(ctx).await? {
                 Some(user) => self.plays_cmd(ctx, &user, kind, query).await,
                 None => Ok(login_first()),
@@ -1681,7 +1708,7 @@ impl Bot {
                 Ok(reply("Your account and all your data were deleted."))
             }
             Cmd::Wk { kind, global, query } => Ok(self.wk_cmd(ctx, &user, kind, global, query).await?.embed),
-            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. }
+            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Breakdown { .. }
             | Cmd::Profile { .. } | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
@@ -2136,11 +2163,13 @@ impl Bot {
                  {} · {} · {}: now playing, recent tracks & profile\n\
                  {} · {} · {}: paginated top lists\n\
                  {} · {} · {}: detailed artist / album / track info\n\
+                 {} · {} · {}: tracks and albums by artist or album\n\
                  {} · {} · {}: quick play counts\n\
                  -# Tip: Right-click any member → Apps → **Now Playing**, **Listening Profile**, or **Compare Taste**.",
                 m("np"), m("recent"), m("profile"),
                 m("top artists"), m("top albums"), m("top tracks"),
                 m("artist"), m("album"), m("track"),
+                m("artisttracks"), m("artistalbums"), m("albumtracks"),
                 m("plays track"), m("plays artist"), m("plays album"),
             ),
             "social" => format!(
@@ -2995,8 +3024,12 @@ pub(crate) mod tests {
             };
             assert!(parse_slash(&data(&command.name, options)).is_some(), "/{} is registered but not parsed", command.name);
         }
-        let hist = |d| match parse_slash(&d) { Some(Cmd::Hist { arg, .. }) => arg, c => panic!("{c:?}") };
         let s = |v: &str| CommandOptionValue::String(v.into());
+        for (command, alias) in [("artisttracks", "at"), ("artistalbums", "aa"), ("albumtracks", "abt")] {
+            assert_eq!(parse_slash(&data(command, vec![("query", s("1975")), ("time-period", s("week"))])),
+                parse_text(alias, "period:week 1975"));
+        }
+        let hist = |d| match parse_slash(&d) { Some(Cmd::Hist { arg, .. }) => arg, c => panic!("{c:?}") };
         assert_eq!(hist(data("artistpace", vec![("artist", s("Radiohead")), ("goal", CommandOptionValue::Integer(1000))])), "1000 Radiohead");
         assert_eq!(hist(data("artistpace", vec![("artist", s("50 Cent"))])), "0 50 Cent");
         assert_eq!(hist(data("artistpace", vec![("goal", CommandOptionValue::Integer(500))])), "500 ");
@@ -3059,8 +3092,8 @@ pub(crate) mod tests {
     #[test]
     fn slash_list_and_escape() {
         let cmds = slash_commands(false);
-        assert_eq!(cmds.len(), 63);
-        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 60);
+        assert_eq!(cmds.len(), 66);
+        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 63);
         assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::User).count(), 3);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
@@ -3071,7 +3104,7 @@ pub(crate) mod tests {
     fn slash_command_contexts_and_integrations() {
         for user_install in [false, true] {
             let commands = slash_commands(user_install);
-            assert_eq!(commands.len(), 63);
+            assert_eq!(commands.len(), 66);
             let expected_dm_contexts = if user_install {
                 vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
             } else {

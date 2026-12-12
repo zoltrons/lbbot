@@ -83,7 +83,7 @@ fn query_kind(command: &str, sub: Option<&str>, kind: Option<&str>) -> Kind {
         Some("track" | "tracks") => Kind::Track,
         Some("artist" | "artists") => Kind::Artist,
         Some(_) => Kind::Artist,
-        None if command.ends_with("album") || command == "albumplays" => Kind::Album,
+        None if command.ends_with("album") || matches!(command, "albumplays" | "albumtracks") => Kind::Album,
         None if command.ends_with("track") || command == "trackplays" || command == "plays" => Kind::Track,
         None => Kind::Artist,
     }

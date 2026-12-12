@@ -537,17 +537,7 @@ impl Bot {
             }
         };
         let Some(h) = self.load_window(user, i64::MIN, true).await? else { return Ok(account_changed().into()) };
-        let alias_ids: Vec<i32> = if kind == Kind::Artist {
-            self.db().artist_alias_ids(id).await?
-        } else {
-            vec![id]
-        };
-        let matching: Vec<_> = if kind == Kind::Artist && alias_ids.len() > 1 {
-            h.entries.iter().filter(|e| alias_ids.iter().any(|&aid| h.counts_for(kind, aid)(e))).copied().collect()
-        } else {
-            let of_id = h.counts_for(kind, id);
-            h.entries.iter().filter(|e| of_id(e)).copied().collect()
-        };
+        let matching = self.matching_entries(&h, kind, id).await?;
         let total_plays = matching.len();
         let month_cut = now() - 30 * DAY;
         let month_plays = matching.iter().filter(|e| e.ts >= month_cut).count();
@@ -649,6 +639,45 @@ impl Bot {
             eb = eb.footer(EmbedFooterBuilder::new(footer_lines.join("\n")));
         }
         Ok(with_art(eb, art).into())
+    }
+
+    async fn matching_entries(&self, h: &crate::hist::Hist, kind: Kind, id: i32) -> Result<Vec<crate::history::Entry>> {
+        let ids = if kind == Kind::Artist { self.db().artist_alias_ids(id).await? } else { vec![id] };
+        let key = h.key(kind);
+        Ok(h.entries.iter().filter(|e| key(e).any(|k| ids.contains(&k))).copied().collect())
+    }
+
+    pub(crate) async fn breakdown(&self, ctx: &Ctx, user: &User, kind: Kind, list: Option<Kind>, query: &str, period: &str) -> Result<Out> {
+        if let Some(card) = self.first_import(user, &ctx.name).await {
+            return Ok(card.into());
+        }
+        if let Err(e) = self.ingest.refresh_for_command(user).await {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during breakdown failed");
+        }
+        let (title, id) = match self.find_in(user, kind, query).await? {
+            Ok(found) => found,
+            Err(e) => return Ok(e.into()),
+        };
+        let (from, label) = since(&opts(period), None, "all time");
+        let Some(h) = self.load_window(user, from, kind == Kind::Artist).await? else { return Ok(account_changed().into()) };
+        let matching = self.matching_entries(&h, kind, id).await?;
+        let total = matching.len();
+        let mut body = format!("{} · {label}", bold_count(total, "play"));
+        if let Some(list) = list {
+            let rows = stats::top(&matching, h.key(list));
+            let names = self.names_of(list, rows.iter().take(PAGE_SIZE).map(|r| r.0)).await?;
+            let lines = rows.iter().take(PAGE_SIZE).map(|(key, n)| {
+                format!("{} · {} ({:.1}%)", names[key], count(*n, "play"), 100.0 * f64::from(*n) / total as f64)
+            });
+            body.push_str(&format!("\nTop {} of {} {}\n{}", names.len(), rows.len(), kind_word(list), numbered(lines)));
+            if list == Kind::Album {
+                let missing = matching.iter().filter(|e| e.album == 0).count();
+                if missing > 0 {
+                    body.push_str(&format!("\n{} without album metadata.", count(missing, "play")));
+                }
+            }
+        }
+        Ok(with_note(embed(title, body).build(), user.indexing_note()).into())
     }
 
     /// `,plays` / `,ap` / `,alp` / `,tp` — quick play count check.
@@ -1193,6 +1222,15 @@ mod tests {
         for id in [u1_id, u2_id] {
             db.finish_index(id).await?;
             bot.ingest.mark_recent(id);
+        }
+        for (kind, list, query, expected) in [
+            (Kind::Artist, Some(Kind::Album), a_name.clone(), "LP"),
+            (Kind::Artist, Some(Kind::Track), a_name.clone(), "Hit Song"),
+            (Kind::Album, Some(Kind::Track), format!("{a_name} - LP"), "Hit Song"),
+            (Kind::Track, None, format!("{a_name} - Hit Song"), "week"),
+        ] {
+            let text = bot.breakdown(&ctx, &u1, kind, list, &query, "week").await?.embed.description.unwrap();
+            assert!(text.contains(expected) && text.contains("35") && !text.contains("Other Song"), "{text}");
         }
         // Enabled crowns: Alice claims the crown and sees 👑.
         let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
