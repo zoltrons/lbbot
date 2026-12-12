@@ -367,6 +367,14 @@
       <tr><td><button class="key" disabled data-run=",gw" data-desc="Rank bot users by artist plays">,gw</button><button class="key" disabled data-run=",gwa" data-desc="Rank bot users by album plays">,gwa</button><button class="key" disabled data-run=",gwt" data-desc="Rank bot users by track plays">,gwt</button></td><td>Ranks listeners across the bot. People who hide their account from global lists are left out.</td></tr>
       <tr><td><button class="key" disabled data-run=",taste @houseofwater">,taste</button></td><td>Compares your listening with another member's and shows the artists you have in common.</td></tr>
       <tr><td><button class="key" disabled data-run=",aff">,aff</button></td><td>Ranks server members by how much their listening overlaps with your top 50 artists.</td></tr>
+      <tr class="grp"><td colspan="2">Your library</td></tr>
+      <tr><td><button class="key" disabled data-run="/search radiohead">/search</button></td><td>Searches your stored artists, albums and tracks.</td></tr>
+      <tr><td><button class="key" disabled data-run="/artisttracks">/artisttracks</button></td><td>Shows your top tracks by an artist and their share of plays.</td></tr>
+      <tr><td><button class="key" disabled data-run="/artistalbums">/artistalbums</button></td><td>Shows your top albums by an artist and their share of plays.</td></tr>
+      <tr><td><button class="key" disabled data-run="/albumtracks">/albumtracks</button></td><td>Ranks the tracks you played on an album.</td></tr>
+      <tr><td><button class="key" disabled data-run="/cover">/cover</button></td><td>Shows the album cover.</td></tr>
+      <tr><td><button class="key" disabled data-run="/plays total">/plays total</button></td><td>Counts plays and active days in a period.</td></tr>
+      <tr><td><button class="key" disabled data-run="/topdays">/topdays</button></td><td>Ranks your busiest listening days in your time zone.</td></tr>
       <tr class="grp"><td colspan="2">Charts and pictures</td></tr>
       <tr><td><button class="key" disabled data-run=",c 3x3 week">,c</button></td><td>Makes a grid of your top albums. Text charts fit up to 100 tiles, and you can redraw the chart with the Edit button.</td></tr>
       <tr><td><button class="key" disabled data-run=",ac" data-desc="Make a grid of your most played artists">,ac</button><button class="key" disabled data-run=",tc" data-desc="Make a grid of your most played tracks">,tc</button></td><td>Makes a grid of your most played artists or tracks.</td></tr>
@@ -398,8 +406,8 @@
       <tr><td><button class="key" disabled data-run=",update">,update</button></td><td>Checks ListenBrainz for new plays and retries a failed import if your token is still saved.</td></tr>
       <tr><td><button class="key" disabled data-run=",privacy">,privacy</button></td><td>Toggles whether you appear in global WhoKnows rankings.</td></tr>
       <tr><td><button class="key" disabled data-run=",remove">,remove</button></td><td>Deletes your bot account and its data. Run <code>,remove confirm</code> to go ahead.</td></tr>
-      <tr><td><button class="key" disabled data-run="/prefix">/prefix</button></td><td>Sets the text command prefix for this server. Requires Manage Server.</td></tr>
-      <tr><td><button class="key" disabled data-run="/refreshmembers">/refreshmembers</button></td><td>Refreshes the server's member list from Discord. Requires Manage Server.</td></tr>
+      <tr><td><button class="key" disabled data-run="/admin prefix">/admin prefix</button></td><td>Sets the text command prefix for this server. Requires Manage Server.</td></tr>
+      <tr><td><button class="key" disabled data-run="/admin refreshmembers">/admin refreshmembers</button></td><td>Refreshes the server's member list from Discord. Requires Manage Server.</td></tr>
     </tbody></table>
   </section>
 
@@ -512,6 +520,24 @@ const COMMANDS = [
   { names: ["aff"],
     reply: () => ({ title: `Taste neighbours of ${ME} in ${SERVER}`, desc: "1\\. **houseofwater** · 74%\n2\\. **mukti** · 61%\n3\\. **jannae** · 48%\n4\\. **mnw** · 37%\n5\\. **powellc** · 22%", footer: "Matched on all-time top artists" }) },
 
+  // Sample library
+  { names: ["search", "sr", "find"], usage: "search radiohead",
+    reply: arg => {
+      const terms = arg.toLowerCase().split(/\s+/);
+      const matches = ["Radiohead · 1,204 plays", "Radiohead - OK Computer · 402 plays", "Radiohead - Paranoid Android · 77 plays", "Björk - Homogenic · 201 plays"]
+        .filter(row => terms.every(term => row.toLowerCase().includes(term)));
+      return { title: "Library search", desc: matches.join("\n") || "No matches in the sample library." };
+    } },
+  { names: ["artisttracks", "at"],
+    reply: () => ({ title: "Radiohead", desc: "**1,204** plays · all time\n1. Paranoid Android · 77 plays (6.4%)\n2. Airbag · 62 plays (5.1%)" }) },
+  { names: ["artistalbums", "aa"],
+    reply: () => ({ title: "Radiohead", desc: "**1,204** plays · all time\n1. OK Computer · 402 plays (33.4%)\n2. In Rainbows · 251 plays (20.8%)" }) },
+  { names: ["albumtracks", "abt"],
+    reply: () => ({ title: "Radiohead — OK Computer", desc: "**402** plays · all time\n1. Paranoid Android · 77 plays (19.2%)\n2. Airbag · 62 plays (15.4%)" }) },
+  { names: ["cover", "co"], reply: () => ({ title: "Radiohead — OK Computer", image: COVER.okc }) },
+  { names: ["plays total", "total"], reply: () => ({ title: ME + "'s plays · month", desc: "**870** plays across 29 active days · **30.0** plays per active day", footer: TZ }) },
+  { names: ["topdays", "bestdays"], reply: () => ({ title: ME + "'s busiest days", desc: "1. Fri 6 Mar 2026 · **131** plays\n2. Sun 1 Mar 2026 · **102** plays", footer: TZ }) },
+
   // Charts and pictures
   { names: ["c"], usage: "c 3x3 week", reply: chart("album") },
   { names: ["ac", "tc"], reply: (arg, name) => chart(name === "ac" ? "artist" : "track")(arg) },
@@ -581,10 +607,10 @@ const COMMANDS = [
   { names: ["remove", "delete"],
     reply: arg => ({ desc: /^confirm(:true)?$/i.test(arg.trim())
       ? "Preview only, so nothing was deleted. In Discord this deletes your lbbot account and all the data the bot keeps for you. Your ListenBrainz account stays as it is."
-      : "All your data will be deleted. To confirm, run `/remove confirm:True` or `,remove confirm`." }) },
-  { names: ["prefix"], slash: true,
+      : "All your data will be deleted. Use the confirmation button in Discord or run `,remove confirm`." }) },
+  { names: ["admin prefix"], slash: true,
     reply: () => ({ desc: "The prefix here is `,`." }) },
-  { names: ["refreshmembers"], slash: true,
+  { names: ["admin refreshmembers"], slash: true,
     reply: () => ({ desc: "Reloaded **10** members of " + SERVER + "." }) },
 ];
 const BY_NAME = new Map(COMMANDS.flatMap(c => c.names.map(name => [name, c])));
@@ -693,7 +719,9 @@ function run(text) {
   busy = busy.then(() => new Promise(done => {
     const slash = text.startsWith("/");
     const m = text.match(/^[,/](\S+)\s*(.*)$/);
-    const name = m && m[1].toLowerCase(), arg = m ? m[2] : "";
+    const group = m && (m[1] + " " + m[2].split(/\s+/)[0]).toLowerCase();
+    const name = m && (BY_NAME.has(group) ? group : m[1].toLowerCase());
+    const arg = m ? text.slice(1 + name.length).trim() : "";
     const cmd = m && BY_NAME.get(name);
     if (!slash) post(ME, esc(text));
     if (!m) return done();

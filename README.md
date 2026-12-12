@@ -6,12 +6,20 @@ lbbot is a Discord bot for [ListenBrainz](https://listenbrainz.org), modeled on 
 
 ## Commands
 
-The default prefix is `,` (so it doesn't clash with fmbot's `.`), and every command also exists as a slash command.
+The default prefix is `,` (so it doesn't clash with fmbot's `.`). Use `/help` for clickable slash commands.
 Personal and global commands also work in direct messages with the bot.
 
 | Command | What it does |
 |---|---|
 | `/login` | Connect your ListenBrainz account with your user token. Slash only, so the token stays private. |
+| `/search` · `,sr radiohead creep` | Search your stored artists, albums and tracks. All words must match. Up to five results per category, ordered by plays. |
+| `/artisttracks` · `,at Radiohead` | Your most played tracks by this artist |
+| `/artistalbums` · `,aa Radiohead` | Your most played albums by this artist |
+| `/albumtracks` · `,abt Radiohead - OK Computer` | Your most played tracks on this album |
+| `/cover` · `,co Radiohead - OK Computer` | Show the album artwork |
+| `/plays total` · `,total month` | Play count, active days and average plays per active day |
+| `/plays artist`, `/plays album`, `/plays track` | Counts for one artist, album or track, optionally filtered by period |
+| `/topdays` · `,topdays year` | Your ten busiest listening days, in your time zone |
 | `,np` | Your current or last played track |
 | `,np name` `,r name` `,ta week name` `,profile name` | The same for any ListenBrainz user, also people not on the bot (slash: `lb-user`). Straight from ListenBrainz: now playing, recent listens, its daily top stats and listen count |
 | `,w` `,wa` `,wt` | Who in this server listens to an artist, album or track |
@@ -19,7 +27,7 @@ Personal and global commands also work in direct messages with the bot.
 | `,o` | Your last four weeks day by day: plays, genres and top artist, album and track, with page buttons |
 | `,streak` `,streaks` | Your current streak, and your longest ones |
 | `,gaps` | What you came back to after the longest break |
-| `,discoveries` | Artists you discovered recently |
+| `,discoveries` | Artists, albums or tracks you discovered recently |
 | `,dd` `,ll` | When you first / last listened to an artist (`,dda` `,ddt` `,lla` `,llt` for albums and tracks) |
 | `,pace` `,apc` | When you'll reach a play count, overall or for an artist (`,pace 50000`, `,apc 1000 Radiohead`) |
 | `,ms` | Your nth listen (`,ms 10000`) |
@@ -44,8 +52,10 @@ Personal and global commands also work in direct messages with the bot.
 | `,update full` | Rebuild from public listens (slash command `/update full:true`). Use `/login` for an export if verification fails. |
 | `,privacy` | Show or hide yourself in global lists |
 | `,remove` | Delete your account and data |
-| `/prefix` | Change the server's prefix (needs Manage Server) |
-| `/refreshmembers` | Reload the server's member list (needs Manage Server) |
+| `/admin prefix` | Change the server's prefix (needs Manage Server) |
+| `/admin refreshmembers` | Reload the server's member list (needs Manage Server) |
+
+The three breakdowns show up to 15 items and their share of all matching plays. They and the individual play counts default to all time. Pick `time-period` on Discord or start a text query with `period:`, e.g. `,at period:month Radiohead` or `,ap period:14d Radiohead`. Omit the name to use the current or last track. For total plays use `,total`. The existing `,p` still counts a single track.
 
 Without an argument, `,w`, `,wa` and `,wt` use the track you are playing. With one, they take `Artist` or `Artist - Name`. The same goes for `,dd`, `,ll` and `,apc`. Commands over a period take `week`, `month`, `quarter`, `half`, `year`, `alltime` or a number of days like `90d`; `,streaks`, `,gaps`, `,discoveries`, `,od`, `,comebacks` and `,movers` also take `artists`, `albums` or `tracks`.
 
