@@ -641,6 +641,30 @@ impl Bot {
         Ok(with_art(eb, art).into())
     }
 
+    pub(crate) async fn library_search(&self, ctx: &Ctx, user: &User, query: &str) -> Result<Out> {
+        let terms: Vec<_> = query.split_whitespace().map(str::to_owned).collect();
+        if terms.is_empty() || query.chars().count() > 100 {
+            return Ok(reply("Enter 1–100 characters to search your library.").into());
+        }
+        if let Some(card) = self.first_import(user, &ctx.name).await {
+            return Ok(card.into());
+        }
+        let search = |kind| self.db().search_library(user, kind, &terms, 5);
+        let (artists, albums, tracks) = tokio::try_join!(search(Kind::Artist), search(Kind::Album), search(Kind::Track))?;
+        let mut sections = Vec::new();
+        for (label, rows) in [("Artists", artists), ("Albums", albums), ("Tracks", tracks)] {
+            if !rows.is_empty() {
+                let lines = rows.iter().map(|(name, n)| format!("{} · {}", escape(name), count(*n, "play")));
+                sections.push(format!("**{label}**\n{}", numbered(lines)));
+            }
+        }
+        if sections.is_empty() {
+            sections.push("No matches in your stored library. Try fewer words or run /update.".into());
+        }
+        let result = embed(format!("Library search · {query}"), sections.join("\n\n")).build();
+        Ok(with_note(result, user.indexing_note()).into())
+    }
+
     async fn matching_entries(&self, h: &crate::hist::Hist, kind: Kind, id: i32) -> Result<Vec<crate::history::Entry>> {
         let ids = if kind == Kind::Artist { self.db().artist_alias_ids(id).await? } else { vec![id] };
         let key = h.key(kind);
@@ -1231,6 +1255,11 @@ mod tests {
         ] {
             let text = bot.breakdown(&ctx, &u1, kind, list, &query, "week").await?.embed.description.unwrap();
             assert!(text.contains(expected) && text.contains("35") && !text.contains("Other Song"), "{text}");
+        }
+        let search = bot.library_search(&ctx, &u1, "hit SMOKE").await?.embed.description.unwrap();
+        assert!(search.contains("Hit Song") && !search.contains("Other Song"), "{search}");
+        for query in ["Other Song", "%", "_"] {
+            assert!(bot.library_search(&ctx, &u1, query).await?.embed.description.unwrap().contains("No matches"));
         }
         // Enabled crowns: Alice claims the crown and sees 👑.
         let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;

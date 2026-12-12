@@ -1516,13 +1516,32 @@ impl Db {
         Ok(Some((total, n, entry)))
     }
 
-    pub async fn top_names(&self, user: &User, kind: Kind, limit: i64) -> Result<Vec<(String, u32)>> {
-        let (counters, id) = counter_table(kind);
-        let (table, title, artist) = match kind {
+    fn name_sql(kind: Kind) -> (&'static str, &'static str, &'static str) {
+        match kind {
             Kind::Artist => ("artists", "item.name", ""),
             Kind::Album => ("albums", "a.name || ' - ' || item.name", "JOIN artists a ON a.id = item.artist_id"),
             Kind::Track => ("tracks", "a.name || ' - ' || item.name", "JOIN artists a ON a.id = item.artist_id"),
-        };
+        }
+    }
+
+    /// Search the caller's complete name counters, including items below the autocomplete cutoff.
+    pub async fn search_library(&self, user: &User, kind: Kind, terms: &[String], limit: i64) -> Result<Vec<(String, i32)>> {
+        let (counters, id) = counter_table(kind);
+        let (table, title, artist) = Self::name_sql(kind);
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {title}, c.plays FROM users u
+             JOIN {counters} c ON c.user_id = u.id
+             JOIN {table} item ON item.id = c.{id} {artist}
+             WHERE u.id = $1 AND u.lb_name = $2 AND c.plays > 0
+               AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) AS q(term)
+                               WHERE strpos(lower({title}), lower(q.term)) = 0)
+             ORDER BY c.plays DESC, item.id LIMIT $4"
+        ))).bind(user.id).bind(&user.lb_name).bind(terms).bind(limit).fetch_all(&self.0).await?)
+    }
+
+    pub async fn top_names(&self, user: &User, kind: Kind, limit: i64) -> Result<Vec<(String, u32)>> {
+        let (counters, id) = counter_table(kind);
+        let (table, title, artist) = Self::name_sql(kind);
         let rows: Vec<(String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {title}, top.plays FROM users u
              CROSS JOIN LATERAL (

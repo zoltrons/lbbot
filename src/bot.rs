@@ -106,6 +106,7 @@ enum Cmd {
     Np { target: Option<i64>, lb: Option<String> },
     Wk { kind: Kind, global: bool, query: Option<String> },
     Recent { arg: String },
+    Search(String),
     Top { kind: Kind, arg: String },
     Info { kind: Kind, query: Option<String> },
     Plays { kind: Kind, query: Option<String> },
@@ -304,6 +305,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
             let (target, rest) = crate::hist::extract_mention(rest);
             Some(Cmd::Np { target, lb: crate::hist::lb_user(&rest) })
         }
+        "search" | "sr" | "find" => Some(Cmd::Search(rest.to_owned())),
         "recent" | "r" | "recents" => Some(Cmd::Recent { arg: rest.to_owned() }),
         "topartists" | "ta" => Some(Cmd::Top { kind: Kind::Artist, arg: rest.to_owned() }),
         "topalbums" | "tab" | "talb" => Some(Cmd::Top { kind: Kind::Album, arg: rest.to_owned() }),
@@ -369,6 +371,8 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("login", "Connect your ListenBrainz account").build(),
         cmd("update", "Fetch your latest listens").option(BooleanBuilder::new("full", "Rebuild from public listening history").required(false)).build(),
         cmd("np", "Current or last played track").option(target_user()).option(lb_user()).build(),
+        cmd("search", "Search your stored artists, albums and tracks by name")
+            .option(StringBuilder::new("query", "Words in the artist, album or track name").min_length(1).max_length(100).required(true)).build(),
         cmd("recent", "Most recent tracks").option(target_user()).option(lb_user()).build(),
         cmd("top", "Your top artists, albums or tracks as a list")
             .option(SubCommandBuilder::new("artists", "Top artists as a list").option(period()).option(target_user()).option(lb_user()))
@@ -601,6 +605,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
         "login" => Some(Cmd::Login),
         "update" => Some(if bool_in(&data.options, "full") == Some(true) { Cmd::FullUpdate } else { Cmd::Update }),
         "np" => Some(Cmd::Np { target: user_opt("user"), lb: string("lb-user") }),
+        "search" => Some(Cmd::Search(string("query").unwrap_or_default())),
         "recent" => Some(Cmd::Recent { arg: user_and_lb(&data.options) }),
         "top" => {
             let (sub, opts) = subcmd()?;
@@ -1439,6 +1444,10 @@ impl Bot {
                 Some(user) => self.entity_info(ctx, &user, kind, query).await,
                 None => Ok(login_first()),
             },
+            Cmd::Search(query) => match self.registered(ctx).await? {
+                Some(user) => self.library_search(ctx, &user, &query).await,
+                None => Ok(login_first()),
+            },
             Cmd::Breakdown { kind, list, query, period } => match self.registered(ctx).await? {
                 Some(user) => self.breakdown(ctx, &user, kind, list, query.as_deref().unwrap_or_default(), &period).await,
                 None => Ok(login_first()),
@@ -1708,7 +1717,7 @@ impl Bot {
                 Ok(reply("Your account and all your data were deleted."))
             }
             Cmd::Wk { kind, global, query } => Ok(self.wk_cmd(ctx, &user, kind, global, query).await?.embed),
-            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Breakdown { .. }
+            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Breakdown { .. } | Cmd::Search(_)
             | Cmd::Profile { .. } | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
@@ -2161,13 +2170,13 @@ impl Bot {
             "stats" => format!(
                 "**Now Playing & Stats** (most accept `@user` in servers)\n\
                  {} · {} · {}: now playing, recent tracks & profile\n\
-                 {} · {} · {}: paginated top lists\n\
+                 {} · {} · {}: paginated top lists · {}: search your library\n\
                  {} · {} · {}: detailed artist / album / track info\n\
                  {} · {} · {}: tracks and albums by artist or album\n\
                  {} · {} · {}: quick play counts\n\
                  -# Tip: Right-click any member → Apps → **Now Playing**, **Listening Profile**, or **Compare Taste**.",
                 m("np"), m("recent"), m("profile"),
-                m("top artists"), m("top albums"), m("top tracks"),
+                m("top artists"), m("top albums"), m("top tracks"), m("search"),
                 m("artist"), m("album"), m("track"),
                 m("artisttracks"), m("artistalbums"), m("albumtracks"),
                 m("plays track"), m("plays artist"), m("plays album"),
@@ -3092,8 +3101,8 @@ pub(crate) mod tests {
     #[test]
     fn slash_list_and_escape() {
         let cmds = slash_commands(false);
-        assert_eq!(cmds.len(), 66);
-        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 63);
+        assert_eq!(cmds.len(), 67);
+        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 64);
         assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::User).count(), 3);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
@@ -3104,7 +3113,7 @@ pub(crate) mod tests {
     fn slash_command_contexts_and_integrations() {
         for user_install in [false, true] {
             let commands = slash_commands(user_install);
-            assert_eq!(commands.len(), 66);
+            assert_eq!(commands.len(), 67);
             let expected_dm_contexts = if user_install {
                 vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
             } else {
