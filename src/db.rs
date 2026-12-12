@@ -47,6 +47,10 @@ pub const COUNTING_VERSION: i16 = 2;
 #[error("This ListenBrainz account is already linked to another Discord account.")]
 pub struct AlreadyLinked;
 
+// A legacy link may renew its token, but no new owner may join that profile.
+const LINK_CONFLICT: &str = "SELECT EXISTS (SELECT 1 FROM users WHERE lower(lb_name) = lower($1))
+    AND NOT EXISTS (SELECT 1 FROM users WHERE discord_hash = $2 AND lower(lb_name) = lower($1))";
+
 impl User {
     /// Rows ListenBrainz holds for this account, counted or not; what its listen count compares with.
     pub fn stored_rows(&self) -> i64 {
@@ -321,9 +325,7 @@ impl Db {
         // Serialize claims even on upgraded installations with pre-existing duplicate links.
         sqlx::query("SELECT pg_advisory_xact_lock(23142, hashtext(lower($1)))")
             .bind(lb_name).execute(&mut *tx).await?;
-        let linked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM users WHERE lower(lb_name) = lower($1) AND discord_hash <> $2)",
-        ).bind(lb_name).bind(hash).fetch_one(&mut *tx).await?;
+        let linked: bool = sqlx::query_scalar(LINK_CONFLICT).bind(lb_name).bind(hash).fetch_one(&mut *tx).await?;
         if linked {
             return Err(AlreadyLinked.into());
         }
@@ -2470,14 +2472,18 @@ mod tests {
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let mut tx = db.0.begin().await?;
         // Isolate a pre-0021 installation from concurrent tests and the unique index.
-        sqlx::raw_sql("CREATE TEMP TABLE users(id int, lb_name text);
+        sqlx::raw_sql("CREATE TEMP TABLE users(id int, lb_name text, discord_hash bigint);
             CREATE TEMP TABLE guild_members(guild_hash bigint, user_id int);
             CREATE TEMP TABLE guild_crowns(guild_hash bigint, user_id int);
-            INSERT INTO users VALUES (1,'Ana'),(2,'ANA'),(3,'Bob');
+            INSERT INTO users VALUES (1,'Ana',11),(2,'ANA',22),(3,'Bob',33);
             INSERT INTO guild_members VALUES (10,1),(10,2),(10,3),(20,2);
             INSERT INTO guild_crowns VALUES (10,2),(20,2);").execute(&mut *tx).await?;
         sqlx::raw_sql(AssertSqlSafe(include_str!("../migrations/0022_ranked_listeners.sql").replace("CREATE VIEW", "CREATE TEMP VIEW")))
             .execute(&mut *tx).await?;
+        for (hash, conflict) in [(11_i64, false), (22, false), (33, true), (44, true)] {
+            assert_eq!(sqlx::query_scalar::<_, bool>(LINK_CONFLICT).bind("ana").bind(hash)
+                .fetch_one(&mut *tx).await?, conflict);
+        }
         let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM ranked_users ORDER BY id").fetch_all(&mut *tx).await?;
         assert_eq!(ids, [1, 3]);
         let memberships: Vec<(i64, i32)> = sqlx::query_as("SELECT * FROM ranked_members ORDER BY 1,2").fetch_all(&mut *tx).await?;
