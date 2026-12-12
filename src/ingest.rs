@@ -922,7 +922,7 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
 
 impl Ingest {
     async fn refresh_users(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize) {
-        let verified = Mutex::new(HashSet::new());
+        let verified = Mutex::new(HashMap::new());
         let updates = stream::iter(users).map(|user: User| {
             let verified = &verified;
             let ingest = self;
@@ -930,7 +930,7 @@ impl Ingest {
                 let result = if check_edits {
                     match ingest.sync_with_priority(&user, Prio::Background).await {
                         Ok((added, SyncStatus::Current | SyncStatus::Reconciled)) => {
-                            verified.lock().unwrap().insert(user.id);
+                            verified.lock().unwrap().insert(user.id, user.lb_name);
                             Ok(Refresh::Complete(added))
                         }
                         Ok((added, status)) => {

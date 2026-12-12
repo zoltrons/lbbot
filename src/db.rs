@@ -1734,7 +1734,7 @@ impl Db {
 
     /// Revisit existing competitions after the morning check. Never seed a new
     /// competition or restore a crown removed while this batch was running.
-    pub async fn refresh_crowns(&self, verified: &HashSet<i32>) -> Result<()> {
+    pub async fn refresh_crowns(&self, verified: &HashMap<i32, String>) -> Result<()> {
         if verified.len() < 2 { return Ok(()); }
         let held: Vec<(i64, i32)> = sqlx::query_as(
             "SELECT guild_hash, artist_id FROM guild_crowns ORDER BY guild_hash, artist_id",
@@ -1755,18 +1755,17 @@ impl Db {
     /// Reads page 1 of server artist WhoKnows and reconciles the persistent crown inside one serialized transaction.
     /// Consolidates any existing crowns across MBID aliases and never writes from stale rankings after a block.
     pub async fn who_knows_and_reconcile_crown(
-        &self, guild: i64, artist_id: i32, limit: i64, verified: &[i32],
+        &self, guild: i64, artist_id: i32, limit: i64, verified: &HashMap<i32, String>,
     ) -> Result<(Vec<WkRow>, Option<CrownStatus>)> {
         let gh = self.1.id(guild);
         let mut tx = self.0.begin().await?;
-        let checked = verified.iter().copied().collect();
-        let result = Self::reconcile_in_tx(&mut tx, gh, artist_id, limit, Some(&checked)).await?;
+        let result = Self::reconcile_in_tx(&mut tx, gh, artist_id, limit, Some(verified)).await?;
         tx.commit().await?;
         Ok(result)
     }
 
     async fn reconcile_in_tx(
-        tx: &mut Tx<'_>, gh: i64, artist_id: i32, limit: i64, verified: Option<&HashSet<i32>>,
+        tx: &mut Tx<'_>, gh: i64, artist_id: i32, limit: i64, verified: Option<&HashMap<i32, String>>,
     ) -> Result<(Vec<WkRow>, Option<CrownStatus>)> {
         // Same guild-level lock as `block_member`, so blocks and crown writes are strictly serialized.
         sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut **tx).await?;
@@ -1824,8 +1823,17 @@ impl Db {
             let holders: Vec<i32> = sqlx::query_scalar(
                 "SELECT user_id FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)",
             ).bind(gh).bind(&alias_ids).fetch_all(&mut **tx).await?;
-            if rows.iter().take(2).any(|r| !verified.contains(&r.user_id))
-                || holders.iter().any(|id| !verified.contains(id)) {
+            // A Discord user can switch profiles while a daily pass is still running.
+            // Skip a busy profile instead of waiting on an import that needs this guild lock.
+            let mut ids = holders;
+            ids.extend(rows.iter().take(2).map(|r| r.user_id));
+            ids.sort_unstable();
+            ids.dedup();
+            let locked: Vec<(i32, String)> = sqlx::query_as(
+                "SELECT id, lb_name FROM users WHERE indexed AND id = ANY($1) FOR SHARE SKIP LOCKED",
+            ).bind(&ids).fetch_all(&mut **tx).await?;
+            if locked.len() != ids.len() || locked.iter().any(|(id, name)| verified.get(id) != Some(name))
+                || rows.iter().take(2).any(|r| verified.get(&r.user_id) != Some(&r.lb_name)) {
                 return Ok((rows, None));
             }
         }
@@ -1920,8 +1928,8 @@ impl Db {
     }
 
     #[cfg(test)]
-    pub async fn reconcile_crown(&self, guild: i64, artist_id: i32, _rows: &[WkRow]) -> Result<Option<CrownStatus>> {
-        let ids: Vec<_> = _rows.iter().map(|r| r.user_id).collect();
+    pub async fn reconcile_crown(&self, guild: i64, artist_id: i32, rows: &[WkRow]) -> Result<Option<CrownStatus>> {
+        let ids = rows.iter().map(|r| (r.user_id, r.lb_name.clone())).collect();
         Ok(self.who_knows_and_reconcile_crown(guild, artist_id, 15, &ids).await?.1)
     }
 
@@ -2995,6 +3003,9 @@ mod tests {
         assert_eq!((wk[0].user_id, wk[0].plays), (u1, 35));
         assert_eq!((wk[1].user_id, wk[1].plays), (u2, 30));
 
+        db.finish_index(u1).await?;
+        db.finish_index(u2).await?;
+        let verified = HashMap::from([(u1, db.user(u1).await?.lb_name), (u2, db.user(u2).await?.lb_name)]);
         // Alice claims the crown.
         let claimed = db.reconcile_crown(guild, artist_id, &wk).await?.expect("crown claimed");
         assert_eq!(claimed.holder_id, u1);
@@ -3027,19 +3038,25 @@ mod tests {
         assert!(db.random_server_pick(guild, u2).await?.is_some(), "u1 has Track A with 20 plays, unheard by u2");
 
         // A refresh cannot transfer the crown if the holder was not checked.
-        let (_, deferred) = db.who_knows_and_reconcile_crown(guild, artist_id, 15, &[u1]).await?;
+        let (_, deferred) = db.who_knows_and_reconcile_crown(guild, artist_id, 15, &HashMap::from([(u1, verified[&u1].clone())])).await?;
         assert!(deferred.is_none());
         assert_eq!(db.user_crown_count(guild, u2).await?, 1);
         db.finish_index(u2).await?;
         assert_eq!(db.user_crown_count(guild, u2).await?, 1);
         // A scheduled run skips an unchecked incumbent, then transfers to a verified leader.
         db.append_listens(u1, spaced(vec![Entry { ts: 700_000, ..e1 }; 2])).await?;
-        db.refresh_crowns(&HashSet::from([u1, -1])).await?;
+        let mut stale = verified.clone();
+        stale.insert(u2, "previous-profile".to_owned());
+        db.refresh_crowns(&stale).await?;
         assert_eq!(db.user_crown_count(guild, u2).await?, 1);
-        db.refresh_crowns(&HashSet::from([u1, u2])).await?;
+        let pending = db.begin_import(u1).await?;
+        db.refresh_crowns(&verified).await?;
+        pending.rollback().await?;
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        db.refresh_crowns(&verified).await?;
         assert_eq!(db.user_crown_count(guild, u1).await?, 1);
         db.append_listens(u2, spaced(vec![Entry { ts: 800_000, ..e2 }; 2])).await?;
-        db.refresh_crowns(&HashSet::from([u1, u2])).await?;
+        db.refresh_crowns(&verified).await?;
         assert_eq!(db.user_crown_count(guild, u2).await?, 1);
         db.append_listens(u2, vec![Entry { ts: 900_000, ..e2 }]).await?;
         db.set_crown_settings(guild, Some(39), None).await?;

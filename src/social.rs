@@ -207,9 +207,9 @@ impl Bot {
         let checks = candidates.iter().copied().map(|id| async move {
             let u = self.db().user(id).await.ok()?;
             if !u.indexed { return None; }
-            self.ingest.refresh_for_command(&u).await.ok().flatten().map(|_| id)
+            self.ingest.refresh_for_command(&u).await.ok().flatten().map(|_| (id, u.lb_name))
         });
-        let verified: Vec<_> = futures_util::future::join_all(checks).await.into_iter().flatten().collect();
+        let verified: HashMap<_, _> = futures_util::future::join_all(checks).await.into_iter().flatten().collect();
         if verified.len() != candidates.len() {
             // A quick card must be redrawn even when a deferred refresh added zero listens.
             crate::later::defer(async { true });
