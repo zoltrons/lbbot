@@ -410,15 +410,22 @@ impl Ingest {
         if from > 0 && recent.is_empty() {
             return Ok(Some(SyncStatus::NeedsExport));
         }
-        let mut stored = self.db.raw_since(user.id, from).await?;
-        let key = |e: &Entry| (e.ts, e.track, e.album, e.artist, e.recording, e.started_before, e.half_length, e.heard, e.uncounted == Some(crate::history::Uncounted::Skip));
-        stored.sort_by_key(key);
-        recent.sort_by_key(key);
-        if stored.iter().map(key).eq(recent.iter().map(key)) {
-            return Ok(None);
+        // A short page with a different size already proves a mismatch. Do not
+        // decompress the entire old profile if the API returns a truncated page.
+        let mut prefix_len = 0;
+        if from > 0 || user.stored_rows() == recent.len() as i64 {
+            let mut stored = self.db.raw_since(user.id, from).await?;
+            let key = |e: &Entry| (e.ts, e.track, e.album, e.artist, e.recording, e.started_before,
+                e.half_length, e.heard, e.uncounted == Some(crate::history::Uncounted::Skip));
+            stored.sort_by_key(key);
+            recent.sort_by_key(key);
+            if stored.iter().map(key).eq(recent.iter().map(key)) {
+                return Ok(None);
+            }
+            prefix_len = user.stored_rows() - stored.len() as i64;
         }
         // Do not replace data on a partial page, stale counter, or ambiguous boundary.
-        if user.stored_rows() - stored.len() as i64 + recent.len() as i64 != count {
+        if prefix_len + recent.len() as i64 != count {
             return Ok(Some(SyncStatus::Unverified));
         }
         let _permit = self.heavy.acquire().await?;
@@ -892,12 +899,7 @@ impl Ingest {
         let (entries, complete) = self.read_pages(&user.lb_name, 0, false, Prio::Background, None, &mut None, usize::MAX).await;
         complete?;
         anyhow::ensure!(entries.len() as i64 >= before, "paging returned {} of {before} listens", entries.len());
-        let mut tx = self.db.begin_import(user_id).await?;
-        let counted = Db::write_listens(&mut tx, user_id, entries, false).await?;
-        Db::complete_import(&mut tx, user_id, false).await?;
-        tx.commit().await?;
-        self.mark_recent(user_id);
-        Ok(Some(counted))
+        Ok(Some(self.replace_checked(&user, entries).await?))
     }
 }
 
@@ -1509,6 +1511,28 @@ mod tests {
         assert_eq!(ingest.full_sync(&user).await?, Some(1));
         assert_eq!(db.user(id).await?.last_ts, 100);
         assert_eq!(server.await?.len(), 6);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recent_edit_keeps_every_row_in_the_cut_second() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(91373, "cut-second", "tok").await?;
+        let mut all = vec![listen(100, 1), listen(100, 2)];
+        all.extend((1..PAGE).map(|i| listen(100 + i as i64 * 60, 3)));
+        db.store(id, db.intern(&all).await?, true).await?;
+        db.finish_index(id).await?;
+        let user = db.user(id).await?;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
+        let mut page = all[1..].to_vec();
+        page[1] = listen(161, 4);
+        page.reverse();
+        assert_eq!(ingest.check_recent(&user, all.len() as i64, page).await?, Some(super::SyncStatus::Reconciled));
+        let saved = db.raw_since(id, 0).await?;
+        assert_eq!(saved.len(), all.len());
+        assert_eq!([saved[0].ts, saved[1].ts, saved[2].ts], [100, 100, 161]);
         db.delete_user(id).await?;
         Ok(())
     }
