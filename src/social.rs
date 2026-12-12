@@ -9,7 +9,7 @@ use twilight_model::channel::message::{
     Component, Embed,
     component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
 };
-use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder};
+use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder, ImageSource};
 
 use crate::{
     art::with_art,
@@ -641,6 +641,26 @@ impl Bot {
         Ok(with_art(eb, art).into())
     }
 
+    pub(crate) async fn album_cover(&self, user: &User, query: Option<String>) -> Result<Out> {
+        let (artist, album, (track, mapping)) = match self.subject(user, Kind::Album, query).await? {
+            Ok(subject) => subject,
+            Err(e) => return Ok(e.into()),
+        };
+        let album = album.unwrap_or_default();
+        let art = self.art(Kind::Album, &artist, track.as_deref(), Some(&album), mapping).await;
+        let mut card = EmbedBuilder::new().color(self.accent_color(&art))
+            .title(format!("{artist} — {album}").chars().take(256).collect::<String>());
+        if let Some(url) = art.url {
+            card = card.url(url);
+        }
+        if let Some(image) = art.cover.and_then(|url| ImageSource::url(url).ok()) {
+            card = card.image(image);
+        } else {
+            card = card.description("No cover available. Open the album title to look it up on ListenBrainz.");
+        }
+        Ok(card.build().into())
+    }
+
     pub(crate) async fn library_search(&self, ctx: &Ctx, user: &User, query: &str) -> Result<Out> {
         let terms: Vec<_> = query.split_whitespace().map(str::to_owned).collect();
         if terms.is_empty() || query.chars().count() > 100 {
@@ -1260,6 +1280,13 @@ mod tests {
         assert!(search.contains("Hit Song") && !search.contains("Other Song"), "{search}");
         for query in ["Other Song", "%", "_"] {
             assert!(bot.library_search(&ctx, &u1, query).await?.embed.description.unwrap().contains("No matches"));
+        }
+        let key = (Kind::Album, a_name.to_lowercase(), "lp".to_owned());
+        for cover in [None, Some("https://example.org/cover.jpg".to_owned())] {
+            bot.art_cache.insert(key.clone(), crate::art::Art { cover: cover.clone(), ..Default::default() });
+            let result = bot.album_cover(&u1, Some(format!("{a_name} - LP"))).await?.embed;
+            assert_eq!(result.image.map(|image| image.url), cover);
+            assert_eq!(result.description.is_some(), cover.is_none());
         }
         // Enabled crowns: Alice claims the crown and sees 👑.
         let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
