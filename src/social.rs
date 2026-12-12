@@ -691,18 +691,32 @@ impl Bot {
         Ok(h.entries.iter().filter(|e| key(e).any(|k| ids.contains(&k))).copied().collect())
     }
 
-    pub(crate) async fn breakdown(&self, ctx: &Ctx, user: &User, kind: Kind, list: Option<Kind>, query: &str, period: &str) -> Result<Out> {
+    pub(crate) async fn plays_cmd(&self, ctx: &Ctx, user: &User, kind: Kind, list: Option<Kind>, query: Option<String>, period: &str) -> Result<Out> {
         if let Some(card) = self.first_import(user, &ctx.name).await {
             return Ok(card.into());
         }
-        if let Err(e) = self.ingest.refresh_for_command(user).await {
-            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during breakdown failed");
+        let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
+        if let Err(e) = refreshed {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during plays failed");
         }
-        let (title, id) = match self.find_in(user, kind, query).await? {
-            Ok(found) => found,
+        let (artist, name, now_meta) = match subject? {
+            Ok(s) => s,
             Err(e) => return Ok(e.into()),
         };
         let (from, label) = since(&opts(period), None, "all time");
+        let (id, title) = match self.db().find_mapped(kind, &artist, name.as_deref(), &now_meta.1).await? {
+            IdentityMatch::Found(id, title) => (id, title),
+            IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved().into()),
+            IdentityMatch::Missing => {
+                let title = name.map_or_else(|| artist.clone(), |name| format!("{artist} - {name}"));
+                return Ok(with_note(embed(title, format!("**0** plays · {label}")).build(), user.indexing_note()).into());
+            }
+        };
+        if list.is_none() && from == i64::MIN {
+            let n = self.db().plays(kind, id, user.id, false).await?;
+            let text = format!("**{}** has {} for **{}**.", escape(&ctx.name), bold_count(n, "play"), escape(&title));
+            return Ok(with_note(reply(text), user.indexing_note()).into());
+        }
         let Some(h) = self.load_window(user, from, kind == Kind::Artist).await? else { return Ok(account_changed().into()) };
         let matching = self.matching_entries(&h, kind, id).await?;
         let total = matching.len();
@@ -730,31 +744,6 @@ impl Bot {
             }
         }
         Ok(with_note(embed(title, body).build(), user.indexing_note()).into())
-    }
-
-    /// `,plays` / `,ap` / `,alp` / `,tp` — quick play count check.
-    pub(crate) async fn plays_cmd(&self, ctx: &Ctx, user: &User, kind: Kind, query: Option<String>) -> Result<Out> {
-        if let Some(card) = self.first_import(user, &ctx.name).await {
-            return Ok(card.into());
-        }
-        let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
-        if let Err(e) = refreshed {
-            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during plays failed");
-        }
-        let (artist, name, now_meta) = match subject? {
-            Ok(s) => s,
-            Err(e) => return Ok(e.into()),
-        };
-        let (id, title) = match self.db().find_mapped(kind, &artist, name.as_deref(), &now_meta.1).await? {
-            IdentityMatch::Found(id, title) => (id, title),
-            IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved().into()),
-            IdentityMatch::Missing => {
-                return Ok(reply(format!("You have **0** plays for **{}**.", escape(name.as_deref().unwrap_or(&artist)))).into());
-            }
-        };
-        let n = self.db().plays(kind, id, user.id, false).await?;
-        let text = format!("**{}** has {} for **{}**.", escape(&ctx.name), bold_count(n, "play"), escape(&title));
-        Ok(with_note(reply(text), user.indexing_note()).into())
     }
 
     /// `,profile` / `,user` / `,stats` — user summary card with `@user` support.
@@ -1281,9 +1270,15 @@ mod tests {
             (Kind::Album, Some(Kind::Track), format!("{a_name} - LP"), "Hit Song"),
             (Kind::Track, None, format!("{a_name} - Hit Song"), "week"),
         ] {
-            let text = bot.breakdown(&ctx, &u1, kind, list, &query, "week").await?.embed.description.unwrap();
+            let text = bot.plays_cmd(&ctx, &u1, kind, list, Some(query), "week").await?.embed.description.unwrap();
             assert!(text.contains(expected) && text.contains("35") && !text.contains("Other Song"), "{text}");
         }
+        for period in ["week", "all"] {
+            let missing = bot.plays_cmd(&ctx, &u1, Kind::Track, None, Some(format!("{a_name} - Missing")), period).await?;
+            assert!(missing.embed.description.unwrap().contains("**0** plays"));
+        }
+        let bounded = bot.plays_cmd(&ctx, &u1, Kind::Track, None, Some(format!("{a_name} - Hit Song")), "1d").await?;
+        assert!(bounded.embed.description.unwrap().contains("**23** plays"));
         let search = bot.library_search(&ctx, &u1, "hit SMOKE").await?.embed.description.unwrap();
         assert!(search.contains("Hit Song") && !search.contains("Other Song"), "{search}");
         for query in ["Other Song", "%", "_"] {

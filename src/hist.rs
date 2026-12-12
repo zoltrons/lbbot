@@ -111,8 +111,28 @@ impl Hist {
 
     /// Footer line for commands that count by day or hour.
     pub(crate) fn tz_note(&self) -> String {
-        if self.tz.is_set() { format!("Days are {}", self.tz.name()) } else { "Days are UTC · set your time zone with /timezone".to_owned() }
+        tz_note(&self.tz)
     }
+}
+
+fn tz_note(tz: &Tz) -> String {
+    if tz.is_set() { format!("Days are {}", tz.name()) } else { "Days are UTC · set your time zone with /timezone".to_owned() }
+}
+
+fn day_report(entries: &[Entry], tz: &Tz, ranked: bool) -> String {
+    if entries.is_empty() {
+        return "No plays in this period.".to_owned();
+    }
+    let days = stats::buckets(entries, |ts| tz.day(ts));
+    if !ranked {
+        return format!("{} across {} · **{:.1}** plays per active day",
+            crate::bot::bold_count(entries.len(), "play"), crate::bot::count(days.len(), "active day"), entries.len() as f64 / days.len() as f64);
+    }
+    let mut days: Vec<_> = days.into_iter().collect();
+    days.sort_unstable_by_key(|&(day, plays)| std::cmp::Reverse((plays, day)));
+    numbered(days.iter().take(10).map(|&(day, plays)| {
+        format!("{} · {}", day_label(day), crate::bot::bold_count(plays, "play"))
+    }))
 }
 
 /// Words a command can take in any order: a period, a kind, a number.
@@ -409,8 +429,21 @@ impl Bot {
             let out = embed(format!("{}'s {} listen", target_ctx.name, ordinal(n)), format!("**{}**\n{} ({})", names[&entry.track], date(entry.ts), ago(entry.ts)));
             return Ok(with_note(out.build(), note).into());
         }
+        if matches!(cmd, Hc::Total | Hc::TopDays) {
+            // Only timestamps matter. Skip artist, credit and recording identity lookups.
+            let (from, label) = since(&o, None, "all time");
+            let read = self.db().history_since(user, target_guild, from);
+            let Some(history) = self.roster_read(target_guild, read).await? else { return Ok(roster_pending().into()) };
+            let Some((entries, _)) = history else {
+                return Ok(if target_guild.is_some() { member_missing() } else { account_changed() }.into());
+            };
+            let tz = Tz::new(user.tz.as_deref());
+            let title = if cmd == Hc::TopDays { "busiest days" } else { "plays" };
+            let out = embed(format!("{}'s {title} · {label}", target_ctx.name), day_report(&entries, &tz, cmd == Hc::TopDays))
+                .footer(EmbedFooterBuilder::new(tz_note(&tz)));
+            return Ok(with_note(out.build(), note).into());
+        }
         let (from, need_artists) = match cmd {
-            Hc::Total | Hc::TopDays => (since(&o, None, "all time").0, false),
             Hc::Pace | Hc::Hidden | Hc::Unlinked => (i64::MIN, false),
             Hc::Receipt => (since(&o, Some(30), "month").0, false),
             Hc::Decades | Hc::Clock => (since(&o, None, "all time").0, false),
@@ -435,26 +468,7 @@ impl Bot {
         };
         let ctx = &target_ctx;
         let out = match cmd {
-            Hc::Overview | Hc::Taste | Hc::Milestone | Hc::ServerIceberg => unreachable!("handled above"),
-            Hc::Total | Hc::TopDays => {
-                let label = o.period.as_ref().map_or("all time", |p| p.1.as_str());
-                let days = stats::buckets(&h.entries, |ts| h.tz.day(ts));
-                let total = h.entries.len();
-                let text = if cmd == Hc::TopDays {
-                    let mut ranked: Vec<_> = days.into_iter().collect();
-                    ranked.sort_unstable_by_key(|&(day, plays)| std::cmp::Reverse((plays, day)));
-                    numbered(ranked.iter().take(10).map(|&(day, plays)| {
-                        format!("{} · {}", day_label(day), crate::bot::bold_count(plays, "play"))
-                    }))
-                } else if days.is_empty() {
-                    "No plays in this period.".to_owned()
-                } else {
-                    format!("{} across {} · **{:.1}** plays per active day",
-                        crate::bot::bold_count(total, "play"), crate::bot::count(days.len(), "active day"), total as f64 / days.len() as f64)
-                };
-                let title = if cmd == Hc::TopDays { "busiest days" } else { "plays" };
-                embed(format!("{}'s {title} · {label}", ctx.name), text).footer(EmbedFooterBuilder::new(h.tz_note()))
-            }
+            Hc::Overview | Hc::Taste | Hc::Milestone | Hc::ServerIceberg | Hc::Total | Hc::TopDays => unreachable!("handled above"),
             Hc::Streak => self.streak(&h).await?,
             Hc::Streaks => {
                 let kind = o.kind.unwrap_or(Kind::Artist);
@@ -1042,6 +1056,26 @@ fn pace_text(total: i64, goal: i64, per_day: f64, label: &str, current: i64) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn day_reports_respect_local_midnight_empty_periods_and_ties() {
+        let tz = Tz::new(Some("Europe/Istanbul"));
+        let day = stats::days_from_civil(2026, 12, 12);
+        let at = |ts| Entry { ts, ..Default::default() };
+        let start = tz.start(day);
+        let entries = [at(start - 1), at(start), at(start + 1)];
+        assert!(day_report(&entries, &tz, false).contains("2 active days · **1.5**"));
+        assert!(day_report(&entries, &tz, true).lines().next().unwrap().contains("12 Dec 2026 · **2**"));
+        for ranked in [false, true] {
+            assert_eq!(day_report(&[], &tz, ranked), "No plays in this period.");
+        }
+        for n in [9, 10, 11] {
+            let entries: Vec<_> = (0..n).map(|i| at(tz.start(day + i))).collect();
+            let text = day_report(&entries, &tz, true);
+            assert_eq!(text.lines().count(), n.min(10) as usize);
+            assert!(text.lines().next().unwrap().contains(&day_label(day + n - 1)));
+        }
+    }
+
     #[test]
     fn overview_shares_tag_lookups_for_repeated_artists() {
         assert_eq!(super::unique_tag_names(&[Some("A"), Some("B"), Some("A"), None]), ["A", "B"]);

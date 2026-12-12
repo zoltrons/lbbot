@@ -110,8 +110,7 @@ enum Cmd {
     Cover(Option<String>),
     Top { kind: Kind, arg: String },
     Info { kind: Kind, query: Option<String> },
-    Plays { kind: Kind, query: Option<String> },
-    Breakdown { kind: Kind, list: Option<Kind>, query: Option<String>, period: String },
+    Plays { kind: Kind, list: Option<Kind>, query: Option<String>, period: String },
     Profile { arg: String },
     Crowns { arg: String },
     CrownLeaderboard,
@@ -256,11 +255,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         let (period, name) = first.strip_prefix("period:").filter(|p| crate::stats::period(p).is_some())
             .map_or(("all", rest), |p| (p, tail.trim()));
         let query = (!name.is_empty()).then(|| name.to_owned());
-        if list.is_none() && matches!(period, "all" | "alltime") {
-            Some(Cmd::Plays { kind, query })
-        } else {
-            Some(Cmd::Breakdown { kind, list, query, period: period.into() })
-        }
+        Some(Cmd::Plays { kind, list, query, period: period.into() })
     };
     let wk = |kind, global| Some(Cmd::Wk { kind, global, query: query.clone() });
     let hist = |cmd, kind| Some(Cmd::Hist { cmd, kind, arg: rest.to_owned() });
@@ -640,7 +635,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
         "artist" => Some(Cmd::Info { kind: Kind::Artist, query: string("query") }),
         "album" => Some(Cmd::Info { kind: Kind::Album, query: string("query") }),
         "track" => Some(Cmd::Info { kind: Kind::Track, query: string("query") }),
-        "artisttracks" | "artistalbums" | "albumtracks" => Some(Cmd::Breakdown {
+        "artisttracks" | "artistalbums" | "albumtracks" => Some(Cmd::Plays {
             kind: if data.name == "albumtracks" { Kind::Album } else { Kind::Artist },
             list: Some(if data.name == "artistalbums" { Kind::Album } else { Kind::Track }),
             query: string("query"),
@@ -656,10 +651,8 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                 _ => return None,
             };
             let query = string_in(opts, "query");
-            match string_in(opts, "time-period") {
-                Some(period) if period != "all" => Some(Cmd::Breakdown { kind, list: None, query, period }),
-                _ => Some(Cmd::Plays { kind, query }),
-            }
+            let period = string_in(opts, "time-period").unwrap_or_else(|| "all".into());
+            Some(Cmd::Plays { kind, list: None, query, period })
         }
         "profile" => Some(Cmd::Profile { arg: user_and_lb(&data.options) }),
         "crowns" => Some(Cmd::Crowns { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
@@ -811,7 +804,6 @@ impl Cmd {
             Cmd::Wk { kind, global, query } => Cmd::Wk { kind: *kind, global: *global, query: query.clone() },
             Cmd::Cover(query) => Cmd::Cover(query.clone()),
             Cmd::Info { kind, query } => Cmd::Info { kind: *kind, query: query.clone() },
-            Cmd::Plays { kind, query } => Cmd::Plays { kind: *kind, query: query.clone() },
             _ => return None,
         })
     }
@@ -1474,12 +1466,8 @@ impl Bot {
                 Some(user) => self.library_search(ctx, &user, &query).await,
                 None => Ok(login_first()),
             },
-            Cmd::Breakdown { kind, list, query, period } => match self.registered(ctx).await? {
-                Some(user) => self.breakdown(ctx, &user, kind, list, query.as_deref().unwrap_or_default(), &period).await,
-                None => Ok(login_first()),
-            },
-            Cmd::Plays { kind, query } => match self.registered(ctx).await? {
-                Some(user) => self.plays_cmd(ctx, &user, kind, query).await,
+            Cmd::Plays { kind, list, query, period } => match self.registered(ctx).await? {
+                Some(user) => self.plays_cmd(ctx, &user, kind, list, query, &period).await,
                 None => Ok(login_first()),
             },
             Cmd::Profile { arg } => match self.registered(ctx).await? {
@@ -1743,7 +1731,7 @@ impl Bot {
                 Ok(reply("Your account and all your data were deleted."))
             }
             Cmd::Wk { kind, global, query } => Ok(self.wk_cmd(ctx, &user, kind, global, query).await?.embed),
-            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Breakdown { .. } | Cmd::Search(_) | Cmd::Cover(_)
+            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Search(_) | Cmd::Cover(_)
             | Cmd::Profile { .. } | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
@@ -3000,7 +2988,7 @@ pub(crate) mod tests {
         assert_eq!(parse_text("a", "Björk"), Some(Cmd::Info { kind: Kind::Artist, query: Some("Björk".into()) }));
         assert_eq!(parse_text("al", ""), Some(Cmd::Info { kind: Kind::Album, query: None }));
         assert_eq!(parse_text("tr", ""), Some(Cmd::Info { kind: Kind::Track, query: None }));
-        assert_eq!(parse_text("ap", "Radiohead"), Some(Cmd::Plays { kind: Kind::Artist, query: Some("Radiohead".into()) }));
+        assert_eq!(parse_text("ap", "Radiohead"), Some(Cmd::Plays { kind: Kind::Artist, list: None, period: "all".into(), query: Some("Radiohead".into()) }));
         assert_eq!(parse_text("profile", "<@7>"), Some(Cmd::Profile { arg: "<@7>".into() }));
         assert_eq!(parse_text("crowns", ""), Some(Cmd::Crowns { arg: String::new() }));
         assert_eq!(parse_text("clb", ""), Some(Cmd::CrownLeaderboard));
@@ -3065,7 +3053,7 @@ pub(crate) mod tests {
             CommandDataOption { name: "user".into(), value: CommandOptionValue::User(Id::new(42)) },
         ]);
         assert_eq!(parse_slash(&data("plays", vec![("total", total)])), parse_text("total", "<@42> month"));
-        assert_eq!(parse_text("ap", "period:week"), Some(Cmd::Breakdown {
+        assert_eq!(parse_text("ap", "period:week"), Some(Cmd::Plays {
             kind: Kind::Artist, list: None, query: None, period: "week".into(),
         }));
         for (command, alias) in [("artisttracks", "at"), ("artistalbums", "aa"), ("albumtracks", "abt")] {
@@ -3103,7 +3091,7 @@ pub(crate) mod tests {
         assert_eq!(parse_slash(&data("profile", both)), Some(Cmd::Profile { arg: "<@5>".into() }));
         assert_eq!(
             parse_slash(&data("plays", vec![("album", CommandOptionValue::SubCommand(vec![CommandDataOption { name: "query".into(), value: s("A - B") }]))])),
-            Some(Cmd::Plays { kind: Kind::Album, query: Some("A - B".into()) })
+            Some(Cmd::Plays { kind: Kind::Album, list: None, period: "all".into(), query: Some("A - B".into()) })
         );
         assert_eq!(
             parse_slash(&data("server", vec![("awards", CommandOptionValue::SubCommand(Vec::new()))])),
@@ -3138,10 +3126,10 @@ pub(crate) mod tests {
             assert_eq!(parse_text(alias, "Radiohead OK"), Some(Cmd::Search("Radiohead OK".into())));
         }
         assert_eq!(parse_text("co", ""), Some(Cmd::Cover(None)));
-        assert_eq!(parse_text("at", "Week"), Some(Cmd::Breakdown {
+        assert_eq!(parse_text("at", "Week"), Some(Cmd::Plays {
             kind: Kind::Artist, list: Some(Kind::Track), query: Some("Week".into()), period: "all".into(),
         }));
-        assert_eq!(parse_text("abt", "period:14d A - B"), Some(Cmd::Breakdown {
+        assert_eq!(parse_text("abt", "period:14d A - B"), Some(Cmd::Plays {
             kind: Kind::Album, list: Some(Kind::Track), query: Some("A - B".into()), period: "14d".into(),
         }));
     }
