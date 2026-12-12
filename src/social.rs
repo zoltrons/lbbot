@@ -28,6 +28,11 @@ const OUTSIDER_NOTE: &str = "Not on the bot: straight from ListenBrainz.";
 const STATS_NOTE: &str = "From ListenBrainz's stats, which it updates daily, while the history imports.";
 const OUTSIDER_STATS_NOTE: &str = "Not on the bot: from ListenBrainz's stats, which it updates daily.";
 
+// Leave room for 15 ranks, counts and shares, plus the title and import note in a 4000-character card.
+fn list_name(escaped: &str) -> String {
+    crate::draw::clip(&escaped.replace(['\n', '\r'], " "), 170)
+}
+
 fn now_playing_line(t: &crate::lb::TrackMetadata) -> String {
     format!("▶ **{}** — {} *(now playing)*", escape(&t.track_name), escape(&t.artist_name))
 }
@@ -537,7 +542,7 @@ impl Bot {
             }
         };
         let Some(h) = self.load_window(user, i64::MIN, true).await? else { return Ok(account_changed().into()) };
-        let matching = self.matching_entries(&h, kind, id).await?;
+        let matching: Vec<_> = self.matching_entries(&h, kind, id).await?.copied().collect();
         let total_plays = matching.len();
         let month_cut = now() - 30 * DAY;
         let month_plays = matching.iter().filter(|e| e.ts >= month_cut).count();
@@ -662,19 +667,19 @@ impl Bot {
     }
 
     pub(crate) async fn library_search(&self, ctx: &Ctx, user: &User, query: &str) -> Result<Out> {
-        let terms: Vec<_> = query.split_whitespace().map(str::to_owned).collect();
-        if terms.is_empty() || query.chars().count() > 100 {
+        if query.trim().is_empty() || query.chars().count() > 100 {
             return Ok(reply("Enter 1–100 characters to search your library.").into());
         }
         if let Some(card) = self.first_import(user, &ctx.name).await {
             return Ok(card.into());
         }
+        let terms: Vec<_> = query.split_whitespace().map(str::to_owned).collect();
         let search = |kind| self.db().search_library(user, kind, &terms, 5);
         let (artists, albums, tracks) = tokio::try_join!(search(Kind::Artist), search(Kind::Album), search(Kind::Track))?;
         let mut sections = Vec::new();
         for (label, rows) in [("Artists", artists), ("Albums", albums), ("Tracks", tracks)] {
             if !rows.is_empty() {
-                let lines = rows.iter().map(|(name, n)| format!("{} · {}", escape(name), count(*n, "play")));
+                let lines = rows.iter().map(|(name, n)| format!("{} · {}", list_name(&escape(name)), count(*n, "play")));
                 sections.push(format!("**{label}**\n{}", numbered(lines)));
             }
         }
@@ -685,10 +690,12 @@ impl Bot {
         Ok(with_note(result, user.indexing_note()).into())
     }
 
-    async fn matching_entries(&self, h: &crate::hist::Hist, kind: Kind, id: i32) -> Result<Vec<crate::history::Entry>> {
+    async fn matching_entries<'a>(&self, h: &'a crate::hist::Hist, kind: Kind, id: i32)
+        -> Result<impl Iterator<Item = &'a crate::history::Entry>> {
         let ids = if kind == Kind::Artist { self.db().artist_alias_ids(id).await? } else { vec![id] };
         let key = h.key(kind);
-        Ok(h.entries.iter().filter(|e| key(e).any(|k| ids.contains(&k))).copied().collect())
+        // artist_alias_ids returns sorted IDs. Each listen counts once even with multiple matching credits.
+        Ok(h.entries.iter().filter(move |e| key(e).any(|k| ids.binary_search(&k).is_ok())))
     }
 
     pub(crate) async fn plays_cmd(&self, ctx: &Ctx, user: &User, kind: Kind, list: Option<Kind>, query: Option<String>, period: &str) -> Result<Out> {
@@ -708,7 +715,7 @@ impl Bot {
             IdentityMatch::Found(id, title) => (id, title),
             IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved().into()),
             IdentityMatch::Missing => {
-                let title = name.map_or_else(|| artist.clone(), |name| format!("{artist} - {name}"));
+                let title = match name { Some(name) => format!("{artist} - {name}"), None => artist };
                 return Ok(with_note(embed(title, format!("**0** plays · {label}")).build(), user.indexing_note()).into());
             }
         };
@@ -719,28 +726,29 @@ impl Bot {
         }
         let Some(h) = self.load_window(user, from, kind == Kind::Artist).await? else { return Ok(account_changed().into()) };
         let matching = self.matching_entries(&h, kind, id).await?;
-        let total = matching.len();
+        let Some(list) = list else {
+            let body = format!("{} · {label}", bold_count(matching.count(), "play"));
+            return Ok(with_note(embed(title, body).build(), user.indexing_note()).into());
+        };
+        let (mut total, mut missing) = (0usize, 0usize);
+        let counted = matching.inspect(|e| {
+            total += 1;
+            missing += usize::from(e.album == 0);
+        });
+        let rows = stats::ranked_keys(counted.flat_map(h.key(list)));
         let mut body = format!("{} · {label}", bold_count(total, "play"));
-        if let Some(list) = list {
-            let rows = stats::top(&matching, h.key(list));
-            if rows.is_empty() {
-                body.push_str(if total == 0 {
-                    "\nNo plays in this period. Try a longer time period."
-                } else {
-                    "\nNone of these plays have album metadata."
-                });
-                return Ok(with_note(embed(title, body).build(), user.indexing_note()).into());
-            }
+        if total == 0 {
+            body.push_str("\nNo plays in this period.");
+        } else if rows.is_empty() {
+            body.push_str("\nNone of these plays have album metadata.");
+        } else {
             let names = self.names_of(list, rows.iter().take(PAGE_SIZE).map(|r| r.0)).await?;
             let lines = rows.iter().take(PAGE_SIZE).map(|(key, n)| {
-                format!("{} · {} ({:.1}%)", names[key], count(*n, "play"), 100.0 * f64::from(*n) / total as f64)
+                format!("{} · {} ({:.1}%)", list_name(&names[key]), count(*n, "play"), 100.0 * f64::from(*n) / total as f64)
             });
             body.push_str(&format!("\nTop {} of {} {}\n{}", names.len(), rows.len(), kind_word(list), numbered(lines)));
-            if list == Kind::Album {
-                let missing = matching.iter().filter(|e| e.album == 0).count();
-                if missing > 0 {
-                    body.push_str(&format!("\n{} without album metadata.", count(missing, "play")));
-                }
+            if list == Kind::Album && missing > 0 {
+                body.push_str(&format!("\n{} without album metadata.", count(missing, "play")));
             }
         }
         Ok(with_note(embed(title, body).build(), user.indexing_note()).into())
@@ -1214,6 +1222,44 @@ mod tests {
         assert_eq!(parse_top_button("top:99:7:l:30:3:2"), Some((99, 7, Kind::Album, 30, 3)));
         assert_eq!(parse_crowns_button("crp:99:7:1:2"), Some((99, 7, 1)));
         assert_eq!(parse_namesake_select("ns:99:a:0"), Some((99, Kind::Artist, false)));
+    }
+
+    #[tokio::test]
+    async fn library_limits_and_missing_album_shares() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        let ctx = Ctx { received: std::time::Instant::now(), discord_id: 5982141, guild: None, name: "Listener".into() };
+        let id = db.upsert_user(ctx.discord_id, "library-limits", "tok").await?;
+        let artist = "Library limits fixture";
+        let listens: Vec<_> = (0..16).map(|i| crate::lb::Listen {
+            listened_at: (now() - (i + 1) * 3600) as f64, recording_msid: None,
+            track_metadata: crate::lb::TrackMetadata {
+                artist_name: artist.into(), track_name: format!("Song {i} {}", "x".repeat(400)),
+                release_name: (i % 2 == 0).then(|| "Album".into()), ..Default::default()
+            },
+        }).collect();
+        db.store(id, db.intern(&listens).await?, true).await?;
+        db.finish_index(id).await?;
+        bot.ingest.mark_recent(id);
+        let user = db.user(id).await?;
+        let list = |kind| bot.plays_cmd(&ctx, &user, Kind::Artist, Some(kind), Some(artist.into()), "week");
+        let tracks = list(Kind::Track).await?.embed.description.unwrap();
+        assert!(tracks.contains("Top 15 of 16 tracks"));
+        assert_eq!(tracks.matches("(6.2%)").count(), 15);
+        let albums = list(Kind::Album).await?.embed.description.unwrap();
+        assert!(albums.contains("50.0%") && albums.contains("8 plays without album metadata"), "{albums}");
+        for n in [99, 100, 101] {
+            let result = bot.library_search(&ctx, &user, &"x".repeat(n)).await?.embed.description.unwrap();
+            if n <= 100 {
+                assert_eq!(result.matches("1 play").count(), 5);
+            } else {
+                assert!(result.contains("1–100"));
+            }
+        }
+        db.delete_user(id).await?;
+        Ok(())
     }
 
     #[tokio::test]

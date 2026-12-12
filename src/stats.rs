@@ -11,8 +11,12 @@ pub const DAY: i64 = 86_400;
 
 /// Plays per key, most first (ties by key, so the output is stable).
 pub fn top<K: IntoIterator<Item = i32>>(entries: &[Entry], key: impl Fn(&Entry) -> K) -> Vec<(i32, u32)> {
+    ranked_keys(entries.iter().flat_map(key))
+}
+
+pub fn ranked_keys(keys: impl Iterator<Item = i32>) -> Vec<(i32, u32)> {
     let mut counts: FastMap<i32, u32> = FastMap::default();
-    for k in entries.iter().flat_map(&key) {
+    for k in keys {
         *counts.entry(k).or_default() += 1;
     }
     let mut v: Vec<_> = counts.into_iter().collect();
