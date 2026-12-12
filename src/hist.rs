@@ -410,6 +410,7 @@ impl Bot {
             return Ok(with_note(out.build(), note).into());
         }
         let (from, need_artists) = match cmd {
+            Hc::Total | Hc::TopDays => (since(&o, None, "all time").0, false),
             Hc::Pace | Hc::Hidden | Hc::Unlinked => (i64::MIN, false),
             Hc::Receipt => (since(&o, Some(30), "month").0, false),
             Hc::Decades | Hc::Clock => (since(&o, None, "all time").0, false),
@@ -435,6 +436,25 @@ impl Bot {
         let ctx = &target_ctx;
         let out = match cmd {
             Hc::Overview | Hc::Taste | Hc::Milestone | Hc::ServerIceberg => unreachable!("handled above"),
+            Hc::Total | Hc::TopDays => {
+                let label = o.period.as_ref().map_or("all time", |p| p.1.as_str());
+                let days = stats::buckets(&h.entries, |ts| h.tz.day(ts));
+                let total = h.entries.len();
+                let text = if cmd == Hc::TopDays {
+                    let mut ranked: Vec<_> = days.into_iter().collect();
+                    ranked.sort_unstable_by_key(|&(day, plays)| std::cmp::Reverse((plays, day)));
+                    numbered(ranked.iter().take(10).map(|&(day, plays)| {
+                        format!("{} · {}", day_label(day), crate::bot::bold_count(plays, "play"))
+                    }))
+                } else if days.is_empty() {
+                    "No plays in this period.".to_owned()
+                } else {
+                    format!("{} across {} · **{:.1}** plays per active day",
+                        crate::bot::bold_count(total, "play"), crate::bot::count(days.len(), "active day"), total as f64 / days.len() as f64)
+                };
+                let title = if cmd == Hc::TopDays { "busiest days" } else { "plays" };
+                embed(format!("{}'s {title} · {label}", ctx.name), text).footer(EmbedFooterBuilder::new(h.tz_note()))
+            }
             Hc::Streak => self.streak(&h).await?,
             Hc::Streaks => {
                 let kind = o.kind.unwrap_or(Kind::Artist);

@@ -1245,7 +1245,7 @@ mod tests {
         let a_name = format!("Smoke Artist {tag}");
         let mut l1 = Vec::new();
         for i in 0..35 {
-            l1.push(make(now_ts - 3600 * (i + 1), &a_name, "Hit Song"));
+            l1.push(make(now_ts - 3600 * (i + 1) - 60, &a_name, "Hit Song"));
         }
         let mut l2 = Vec::new();
         for i in 0..31 {
@@ -1288,6 +1288,12 @@ mod tests {
             assert_eq!(result.image.map(|image| image.url), cover);
             assert_eq!(result.description.is_some(), cover.is_none());
         }
+        let total = bot.hist(&ctx, &u1, crate::bot::Hc::Total, Kind::Artist, "1d").await?.embed;
+        let text = total.description.unwrap();
+        assert!(text.contains("23") && text.contains("active day"), "{text}");
+        let days = bot.hist(&ctx, &u1, crate::bot::Hc::TopDays, Kind::Artist, "week").await?.embed;
+        assert!(days.description.unwrap().contains("plays"));
+        assert!(days.footer.unwrap().text.contains("UTC"));
         // Enabled crowns: Alice claims the crown and sees 👑.
         let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
         assert!(wk_on.embed.description.as_deref().unwrap_or_default().contains("👑"));
