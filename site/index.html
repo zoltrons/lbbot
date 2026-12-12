@@ -498,6 +498,9 @@ const chart = kind => arg => {
 const picture = (img, footer) => () => ({ image: img, desc: `[Open full size](${new URL(img.replace(".webp", ".png"), location.href).href})`, footer });
 
 let hidden = false; // the demo user's ,privacy state
+function totalPlays() {
+  return { title: ME + "'s plays · all time", desc: "**43,500** plays across 1,450 active days · **30.0** plays per active day", footer: TZ };
+}
 const COMMANDS = [
   // Basics
   { names: ["login"], slash: true,
@@ -523,9 +526,11 @@ const COMMANDS = [
   // Sample library
   { names: ["search", "sr", "find"], usage: "search radiohead",
     reply: arg => {
+      if (!arg || [...arg].length > 100) return { desc: "Enter 1–100 characters to search your library." };
       const terms = arg.toLowerCase().split(/\s+/);
-      const matches = ["Radiohead · 1,204 plays", "Radiohead - OK Computer · 402 plays", "Radiohead - Paranoid Android · 77 plays", "Björk - Homogenic · 201 plays"]
-        .filter(row => terms.every(term => row.toLowerCase().includes(term)));
+      const matches = [["Radiohead", 1204], ["Radiohead - OK Computer", 402], ["Radiohead - Paranoid Android", 77], ["Björk - Homogenic", 201]]
+        .filter(([name]) => terms.every(term => name.toLowerCase().includes(term)))
+        .map(([name, plays]) => name + " · " + n(plays) + " plays");
       return { title: "Library search", desc: matches.join("\n") || "No matches in the sample library." };
     } },
   { names: ["artisttracks", "at"],
@@ -535,7 +540,8 @@ const COMMANDS = [
   { names: ["albumtracks", "abt"],
     reply: () => ({ title: "Radiohead — OK Computer", desc: "**402** plays · all time\n1. Paranoid Android · 77 plays (19.2%)\n2. Airbag · 62 plays (15.4%)" }) },
   { names: ["cover", "co"], reply: () => ({ title: "Radiohead — OK Computer", image: COVER.okc }) },
-  { names: ["plays total", "total"], reply: () => ({ title: ME + "'s plays · month", desc: "**870** plays across 29 active days · **30.0** plays per active day", footer: TZ }) },
+  { names: ["plays total"], slash: true, reply: totalPlays },
+  { names: ["total", "totalplays"], prefix: true, reply: totalPlays },
   { names: ["topdays", "bestdays"], reply: () => ({ title: ME + "'s busiest days", desc: "1. Fri 6 Mar 2026 · **131** plays\n2. Sun 1 Mar 2026 · **102** plays", footer: TZ }) },
 
   // Charts and pictures
@@ -719,13 +725,15 @@ function run(text) {
   busy = busy.then(() => new Promise(done => {
     const slash = text.startsWith("/");
     const m = text.match(/^[,/](\S+)\s*(.*)$/);
-    const group = m && (m[1] + " " + m[2].split(/\s+/)[0]).toLowerCase();
-    const name = m && (BY_NAME.has(group) ? group : m[1].toLowerCase());
-    const arg = m ? text.slice(1 + name.length).trim() : "";
+    const sub = slash && m && m[2].match(/^(\S+)\s*(.*)$/);
+    const group = sub && (m[1] + " " + sub[1]).toLowerCase();
+    const grouped = BY_NAME.has(group);
+    const name = m && (grouped ? group : m[1].toLowerCase());
+    const arg = m ? (grouped ? sub[2] : m[2]) : "";
     const cmd = m && BY_NAME.get(name);
     if (!slash) post(ME, esc(text));
     if (!m) return done();
-    const reply = cmd
+    const reply = cmd && !(slash && cmd.prefix)
       ? (cmd.slash && !slash ? { desc: `\`${name}\` is a slash command: type \`/${name}\`.` } : cmd.reply(arg, name))
       : { desc: `I don't know \`${name}\`. Try \`,help\`.` };
     const answer = () => { typing.textContent = ""; post("lbbot", card(reply), slash ? text.slice(1) : null, text, !!reply.image); done(); };
@@ -739,11 +747,11 @@ function run(text) {
 // ---------- autocomplete (ARIA combobox) ----------
 let options = [], sel = 0, moved = false; // moved: the arrow keys picked an option
 function suggest() {
-  const v = input.value, m = v.match(/^([,/])(\S*)$/);
+  const v = input.value, m = v.match(/^([,/])(.*)$/);
   if (!m) return hide();
   const q = m[2].toLowerCase();
   options = COMMANDS.flatMap(c => c.names.filter(nm => nm.startsWith(q)).slice(0, q ? 9 : 1).map(nm => ({ nm, c })))
-    .filter(o => m[1] === "/" || !o.c.slash);
+    .filter(o => m[1] === "/" ? !o.c.prefix : !o.c.slash);
   if (!options.length) return hide();
   sel = Math.min(sel, options.length - 1);
   ac.innerHTML = `<div class="h" role="presentation">${m[1] === "/" ? "Slash commands" : "Commands matching " + esc(m[0])}</div>` +
@@ -771,7 +779,7 @@ input.addEventListener("keydown", e => {
     e.preventDefault(); moved = true; sel = (sel + (e.key === "ArrowDown" ? 1 : options.length - 1)) % options.length; suggest();
   } else if (e.key === "Tab") { hide(); }
   else if (e.key === "Escape") hide();
-  else if (e.key === "Enter" && !input.value.includes(" ")) { e.preventDefault(); const typed = input.value.slice(1).trim(); input.value = input.value[0] + (!moved && options.some(o => o.nm === typed) ? typed : options[sel].nm); hide(); submit(); }
+  else if (e.key === "Enter") { e.preventDefault(); const typed = input.value.slice(1).trim(); input.value = input.value[0] + (!moved && options.some(o => o.nm === typed) ? typed : options[sel].nm); hide(); submit(); }
 });
 ac.addEventListener("mousedown", e => { const o = e.target.closest(".o"); if (o) { e.preventDefault(); pick(+o.dataset.i); } });
 input.addEventListener("blur", () => setTimeout(hide, 100));
