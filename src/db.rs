@@ -40,6 +40,8 @@ pub struct User {
     pub counting_version: i16,
     /// Opt-in during `/login`: keep the encrypted token after import for future Export API rebuilds.
     pub keep_token: bool,
+    /// Set when sync detects drastic history divergence and a fresh ListenBrainz export is recommended.
+    pub reexport_needed: bool,
 }
 
 /// Bumped when the rules that decide which rows count change; older histories are rebuilt.
@@ -72,9 +74,19 @@ impl User {
         if parts.is_empty() { String::new() } else { format!(" Not counted, as on Last.fm: {}.", parts.join(" and ")) }
     }
 
-    /// Footer note while the first import runs; replies about this account say so.
+    /// Footer note while the first import runs, or when drastic history drift requires a fresh export.
     pub fn indexing_note(&self) -> Option<&'static str> {
-        (!self.indexed).then_some("This history is still being imported, so its counts may be missing or incomplete.")
+        if !self.indexed {
+            Some("This history is still being imported, so its counts may be missing or incomplete.")
+        } else if self.reexport_needed {
+            if self.lb_token.is_none() {
+                Some("Your ListenBrainz history changed significantly and your token isn't stored — run /login to import a fresh export.")
+            } else {
+                Some("Your ListenBrainz history changed significantly — run ,update full to rebuild from a fresh export.")
+            }
+        } else {
+            None
+        }
     }
 }
 
@@ -946,6 +958,12 @@ impl Db {
         Ok(())
     }
 
+    pub async fn set_reexport_needed(&self, user_id: i32, needed: bool) -> Result<()> {
+        sqlx::query("UPDATE users SET reexport_needed = $2 WHERE id = $1 AND reexport_needed IS DISTINCT FROM $2")
+            .bind(user_id).bind(needed).execute(&self.0).await?;
+        Ok(())
+    }
+
     /// Include skipped and duplicate rows when comparing with the public API.
     pub async fn raw_since(&self, id: i32, from: i64) -> Result<Vec<Entry>> {
         let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
@@ -1109,7 +1127,7 @@ impl Db {
     pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool) -> Result<()> {
         sqlx::query("UPDATE users SET indexed = true,
                             lb_token = CASE WHEN keep_token THEN lb_token ELSE NULL END,
-                            export_id = NULL, export_requested_at = NULL,
+                            export_id = NULL, export_requested_at = NULL, reexport_needed = false,
                             export_boundary_verified = $2, counting_version = $3, credits_scanned = true WHERE id = $1")
             .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).execute(&mut **tx).await?;
         // Lock guilds in the same order for concurrent imports.

@@ -342,6 +342,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "recs" | "recommendations" | "recommend" => Some(Cmd::Explore(crate::explore::ExploreCmd::Recs { arg: rest.to_owned() })),
         "jams" | "weeklyjams" | "playlists" => Some(Cmd::Explore(crate::explore::ExploreCmd::Playlists { arg: rest.to_owned() })),
         "radio" | "lbradio" => Some(Cmd::Explore(crate::explore::ExploreCmd::Radio { prompt: rest.to_owned(), mode: "easy".into() })),
+        "color" | "colour" | "hex" => Some(Cmd::Explore(crate::explore::ExploreCmd::Color { hex: rest.to_owned() })),
         "yim" | "yearinmusic" => Some(Cmd::Explore(crate::explore::ExploreCmd::Yim { year: None, arg: rest.to_owned() })),
         "crowns" | "cw" => Some(Cmd::Crowns { arg: rest.to_owned() }),
         "crownleaderboard" | "clb" | "crownlb" => Some(Cmd::CrownLeaderboard),
@@ -441,6 +442,10 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
                 SubCommandBuilder::new("radio", "Generate a playlist with ListenBrainz Radio")
                     .option(StringBuilder::new("prompt", "Prompt, e.g. artist:Radiohead or tag:shoegaze").required(true))
                     .option(StringBuilder::new("mode", "Discovery difficulty").required(false).choices([("Easy", "easy"), ("Medium", "medium"), ("Hard", "hard")])),
+            )
+            .option(
+                SubCommandBuilder::new("color", "Find albums whose cover art matches a hex color")
+                    .option(StringBuilder::new("hex", "6-digit hex color, e.g. #eb743b").required(true)),
             )
             .option(
                 SubCommandBuilder::new("yim", "Official ListenBrainz Year in Music highlights")
@@ -717,6 +722,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                     prompt: string_in(opts, "prompt").unwrap_or_default(),
                     mode: string_in(opts, "mode").unwrap_or_else(|| "easy".into()),
                 },
+                "color" => ExploreCmd::Color { hex: string_in(opts, "hex").unwrap_or_default() },
                 "yim" => ExploreCmd::Yim { year: int_in(opts, "year").map(|y| y as i32), arg: user_and_lb(opts) },
                 _ => return None,
             }))
@@ -1731,7 +1737,7 @@ impl Bot {
             },
             _ => "",
         };
-        let mut desc = np_text(&t.track_name, &t.artist_name, album, art.url.as_deref(), played_at);
+        let mut desc = np_text(&t.track_name, &t.artist_name, album, art.url.as_deref().or(t.origin_url.as_deref()), played_at);
         if !badge.is_empty() {
             if let Some(pos) = desc.find('\n') {
                 desc.insert_str(pos, badge);
@@ -1841,19 +1847,55 @@ impl Bot {
                     self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, Some(guard), notification, true);
                     return Ok(reply("Requested a fresh ListenBrainz export of your full history. Your existing history stays usable while it downloads; you'll get a DM when it finishes."));
                 }
-                use crate::ingest::SyncStatus;
+                use crate::ingest::{SyncStatus, drastic_drift};
                 let (n, status) = self.ingest.sync(&user).await?;
+                let stored = self.db().user(user.id).await?;
+                let no_token = stored.lb_token.is_none();
+                let reexport_hint = |diff: i64| {
+                    if no_token {
+                        format!(
+                            "Your ListenBrainz history changed drastically (**{}** listens differ from what's stored). Because your token isn't stored on the bot, run {} to import a fresh ListenBrainz export (you can also choose **Keep encrypted** during `/login` so future rebuilds work with `,update full`).",
+                            num(diff), self.cmd_mention("login"),
+                        )
+                    } else {
+                        format!(
+                            "Your ListenBrainz history changed drastically (**{}** listens differ from what's stored). Run `,update full` to rebuild from a fresh ListenBrainz export.",
+                            num(diff),
+                        )
+                    }
+                };
                 let status = match status {
                     SyncStatus::Reconciled => "Reconciled recent edits with ListenBrainz.".to_owned(),
                     SyncStatus::Current => "The stored row count matches ListenBrainz. Use `,update full` for older edits.".to_owned(),
-                    SyncStatus::MissingRows => "ListenBrainz has more listens than are stored: a backdated import or an incomplete sync. Try `,update full` or use `/login` for an export.".to_owned(),
-                    SyncStatus::DeletedRows(n) => format!(
-                        "ListenBrainz's listen counter shows {n} fewer than the listens it returns. The counter may be delayed. For older deletions use `,update full` or `/login`."
-                    ),
-                    SyncStatus::NeedsExport => "The current history needs a fresh export. Run `/login` to import it.".to_owned(),
+                    SyncStatus::MissingRows(diff) => {
+                        if drastic_drift(stored.stored_rows(), stored.stored_rows() + diff).is_some() {
+                            reexport_hint(diff)
+                        } else if no_token {
+                            format!("ListenBrainz has {} more listens than are stored (a backdated import or older edit). Run {} for a fresh export.", num(diff), self.cmd_mention("login"))
+                        } else {
+                            format!("ListenBrainz has {} more listens than are stored (a backdated import or older edit). Run `,update full` for a fresh export.", num(diff))
+                        }
+                    }
+                    SyncStatus::DeletedRows(diff) => {
+                        if drastic_drift(stored.stored_rows(), stored.stored_rows().saturating_sub(diff)).is_some() {
+                            reexport_hint(diff)
+                        } else {
+                            format!(
+                                "ListenBrainz's listen counter shows {} fewer than stored (counter lag or older deletions). For older deletions {}.",
+                                num(diff),
+                                if no_token { format!("run {} for a fresh export", self.cmd_mention("login")) } else { "use `,update full`".into() },
+                            )
+                        }
+                    }
+                    SyncStatus::NeedsExport => {
+                        if no_token {
+                            format!("Your history needs a fresh ListenBrainz export, and your token isn't stored on the bot. Run {} to import it.", self.cmd_mention("login"))
+                        } else {
+                            "Your history needs a fresh ListenBrainz export. Run `,update full` to import it.".to_owned()
+                        }
+                    }
                     SyncStatus::Unverified => "The total could not be verified. Run the update again to check.".to_owned(),
                 };
-                let stored = self.db().user(user.id).await?;
                 Ok(reply(format!("Updated: {n} new listens, **{}** in total. {status}{}", stored.listens, stored.uncounted_note())))
             }
             Cmd::Remove { confirm: false, .. } => {
@@ -2470,6 +2512,7 @@ impl Bot {
                  {} · {} · {} · {} · {}: overdue, comebacks, movers, on this day & obsessions\n\
                  {} · {} · {} · {} · {} · {} · {}: growth, decades, clock, listening time, hidden gems, obscurity & unlinked\n\
                  {} · {} · {} · {} · {}: persona, sessions, loyalty, roast & roulette\n\
+                 {} · {} · {}: ListenBrainz loved/hated feedback, pinned tracks & discovery (fresh releases, map, recs, playlists, radio, color, YIM)\n\
                  {} · {} · {}: image charts with interactive Edit modal",
                 m("overview"), m("topdays"), m("streak"), m("streaks"), m("gaps"),
                 m("discoveries"), m("discoverydate"), m("lastlistened"),
@@ -2478,6 +2521,7 @@ impl Bot {
                 m("overdue"), m("comebacks"), m("movers"), m("onthisday"), m("obsessions"),
                 m("growth"), m("decades"), m("clock"), m("listeningtime"), m("hidden"), m("obscurity"), m("unlinked"),
                 m("persona"), m("sessions"), m("loyalty"), m("roast"), m("roulette"),
+                m("feedback"), m("pins"), m("explore fresh"),
                 m("chart albums"), m("chart artists"), m("chart tracks"),
             ),
             "settings" => format!(

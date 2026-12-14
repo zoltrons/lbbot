@@ -18,6 +18,7 @@ pub(crate) enum ExploreCmd {
     Recs { arg: String },
     Playlists { arg: String },
     Radio { prompt: String, mode: String },
+    Color { hex: String },
     Yim { year: Option<i32>, arg: String },
 }
 
@@ -29,6 +30,7 @@ impl Bot {
             ExploreCmd::Recs { arg } => self.explore_recs(ctx, caller, &arg).await,
             ExploreCmd::Playlists { arg } => self.explore_playlists(ctx, caller, &arg).await,
             ExploreCmd::Radio { prompt, mode } => self.explore_radio(&prompt, &mode).await,
+            ExploreCmd::Color { hex } => self.explore_color(&hex).await,
             ExploreCmd::Yim { year, arg } => self.explore_yim(ctx, caller, year, &arg).await,
         }
     }
@@ -233,6 +235,37 @@ impl Bot {
         Ok(e.into())
     }
 
+    async fn explore_color(&self, raw: &str) -> Result<Out> {
+        let hex = raw.trim().trim_start_matches('#').to_ascii_lowercase();
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(reply("Give a 6-digit hex color, e.g. `,color #eb743b` or `/explore color hex:eb743b`.").into());
+        }
+        let accent = u32::from_str_radix(&hex, 16).unwrap_or(COLOR);
+        let releases = self.ingest.lb.explore_color(&hex).await?;
+        if releases.is_empty() {
+            return Ok(reply(format!("ListenBrainz found no albums matching `#{hex}`.")).into());
+        }
+        let cover = releases.iter().find_map(|r| r.cover.as_deref());
+        let lines = releases.iter().take(12).map(|r| {
+            let name = match r.release_mbid.as_deref() {
+                Some(mbid) => format!("[{}](https://musicbrainz.org/release/{mbid})", link_text(&r.release_name)),
+                None => escape(&r.release_name),
+            };
+            format!("**{name}** — {}", escape(&r.artist_name))
+        });
+        let mut e = EmbedBuilder::new()
+            .color(accent)
+            .title(format!("🎨 Albums matching #{hex}"))
+            .description(numbered(lines))
+            .footer(EmbedFooterBuilder::new("ListenBrainz cover art color index"));
+        if let Some(url) = cover
+            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, 250))
+        {
+            e = e.thumbnail(img);
+        }
+        Ok(e.build().into())
+    }
+
     async fn explore_yim(&self, ctx: &Ctx, caller: &User, year: Option<i32>, arg: &str) -> Result<Out> {
         let mut year = year;
         let mut rest = Vec::new();
@@ -356,8 +389,9 @@ mod tests {
         const RECS: &str = r#"{"payload":{"mbids":[{"recording_mbid":"5da64f24-f9a1-4800-aaee-000000000803","score":8.5}]}}"#;
         const LISTS: &str = r#"{"playlists":[{"playlist":{"title":"Weekly Jams for alice","identifier":"https://listenbrainz.org/playlist/abc/","date":"2026-12-09T00:00:00Z"}}]}"#;
         const RADIO: &str = r#"{"payload":{"jspf":{"playlist":{"title":"Radiohead radio","track":[{"title":"Reckoner","creator":"Radiohead","identifier":["https://musicbrainz.org/recording/5da64f24-f9a1-4800-aaee-000000000804"]}]}},"feedback":["Generated 1 track"]}}"#;
+        const COLOR_JSON: &str = r#"{"payload":{"releases":[{"artist_name":"Letherette","release_name":"EP5","release_mbid":"5da64f24-f9a1-4800-aaee-000000000805","caa_id":456,"color":[235,116,59]}]}}"#;
         let (addr, server) = crate::lb::tests::fake_lb(&[
-            (200, 20, FRESH), (200, 19, MAP), (200, 18, RECS), (200, 17, LISTS), (200, 16, RADIO),
+            (200, 20, FRESH), (200, 19, MAP), (200, 18, RECS), (200, 17, LISTS), (200, 16, RADIO), (200, 15, COLOR_JSON),
         ]).await;
         let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
         let fresh = lb.fresh_releases("alice", 14).await?;
@@ -374,7 +408,10 @@ mod tests {
         let radio = lb.lb_radio("artist:Radiohead", "easy").await?;
         assert_eq!(radio.tracks[0].0, "Reckoner");
         assert_eq!(radio.tracks[0].2.as_deref(), Some("5da64f24-f9a1-4800-aaee-000000000804"));
-        assert_eq!(server.await?.len(), 5);
+        let colored = lb.explore_color("eb743b").await?;
+        assert_eq!(colored[0].release_name, "EP5");
+        assert_eq!(colored[0].rgb, [235, 116, 59]);
+        assert_eq!(server.await?.len(), 6);
         Ok(())
     }
 }

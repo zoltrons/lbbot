@@ -101,14 +101,21 @@ pub fn failure_reason(error: &anyhow::Error) -> Option<&'static str> {
 pub enum SyncStatus {
     /// ListenBrainz reports as many rows as are stored.
     Current,
-    /// ListenBrainz reports more rows than are stored: a backdated import, or listens behind the cursor.
-    MissingRows,
+    /// ListenBrainz reports this many more rows than are stored: a backdated import, or listens behind the cursor.
+    MissingRows(i64),
     Reconciled,
     /// ListenBrainz's counter reports this many fewer rows. On every account checked it ran a little behind the
     /// listens LB returns (0.05–0.25%); deletions there, which the stored history keeps, also lower it.
     DeletedRows(i64),
     NeedsExport,
     Unverified,
+}
+
+/// Returns `Some(diff)` when ListenBrainz's total differs drastically from stored rows (100+ rows, or >=5% with at least 25 rows),
+/// indicating a bulk import, mass deletion, or major history rewrite where incremental sync is insufficient.
+pub(crate) fn drastic_drift(stored: i64, upstream: i64) -> Option<i64> {
+    let diff = (upstream - stored).abs();
+    (diff >= 100 || (stored > 0 && diff >= 25 && diff * 20 >= stored)).then_some(diff)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -393,7 +400,10 @@ impl Ingest {
                 Ok(true) => {}
                 Ok(false) => return Ok((added, SyncStatus::Unverified)),
                 Err(e) => match e.downcast_ref::<PagingLimit>() {
-                    Some(PagingLimit::SaturatedSecond(_)) => return Ok((added, SyncStatus::NeedsExport)),
+                    Some(PagingLimit::SaturatedSecond(_)) => {
+                        let _ = self.db.set_reexport_needed(fresh.id, true).await;
+                        return Ok((added, SyncStatus::NeedsExport));
+                    }
                     Some(PagingLimit::TooManyPages) => return Ok((added, SyncStatus::Unverified)),
                     None => return Err(e),
                 },
@@ -407,15 +417,25 @@ impl Ingest {
             let after = self.lb.listen_count(&fresh.lb_name, prio).await?;
             if before == after {
                 if let Some(status) = self.check_recent(&local, after, page).await? {
+                    match status {
+                        SyncStatus::Reconciled => { let _ = self.db.set_reexport_needed(local.id, false).await; }
+                        SyncStatus::NeedsExport => { let _ = self.db.set_reexport_needed(local.id, true).await; }
+                        _ => {}
+                    }
                     return Ok((added, status));
                 }
                 let stored = local.stored_rows();
                 let status = match after.cmp(&stored) {
                     std::cmp::Ordering::Equal => SyncStatus::Current,
-                    std::cmp::Ordering::Greater => SyncStatus::MissingRows,
+                    std::cmp::Ordering::Greater => SyncStatus::MissingRows(after - stored),
                     std::cmp::Ordering::Less => SyncStatus::DeletedRows(stored - after),
                 };
-                if status == SyncStatus::Current { self.mark_recent(fresh.id); }
+                if status == SyncStatus::Current {
+                    self.mark_recent(fresh.id);
+                    let _ = self.db.set_reexport_needed(local.id, false).await;
+                } else if drastic_drift(stored, after).is_some() {
+                    let _ = self.db.set_reexport_needed(local.id, true).await;
+                }
                 return Ok((added, status));
             }
         }
@@ -2032,5 +2052,37 @@ mod tests {
         }
         assert_eq!(ts.len(), 5_050);
         assert!(ts.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn drastic_drift_detects_major_history_changes_without_tripping_on_counter_lag() {
+        assert_eq!(super::drastic_drift(1000, 1005), None);
+        assert_eq!(super::drastic_drift(1000, 990), None);
+        assert_eq!(super::drastic_drift(100, 110), None);
+        assert_eq!(super::drastic_drift(400, 425), Some(25), ">=5% and >=25 rows");
+        assert_eq!(super::drastic_drift(10_000, 10_100), Some(100), ">=100 rows");
+        assert_eq!(super::drastic_drift(10_000, 9_850), Some(150));
+    }
+
+    #[tokio::test]
+    async fn drastic_drift_flags_reexport_and_warns_tokenless_users() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(91399, "drifted-user", "tok").await?;
+        db.finish_index(id).await?;
+        assert!(db.user(id).await?.lb_token.is_none());
+        assert_eq!(db.user(id).await?.indexing_note(), None);
+        db.set_reexport_needed(id, true).await?;
+        let note = db.user(id).await?.indexing_note().unwrap();
+        assert!(note.contains("/login") && note.contains("fresh export"));
+        // Opted-in users with a stored token get told to run ,update full instead.
+        db.upsert_user_opt(91399, "drifted-user", "tok", true).await?;
+        db.finish_index(id).await?;
+        assert!(!db.user(id).await?.reexport_needed, "import clears reexport_needed");
+        db.set_reexport_needed(id, true).await?;
+        let kept_note = db.user(id).await?.indexing_note().unwrap();
+        assert!(kept_note.contains(",update full"));
+        db.delete_user(id).await?;
+        Ok(())
     }
 }

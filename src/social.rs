@@ -389,8 +389,8 @@ impl Bot {
         Ok(with_note(e, Some(note)).into())
     }
 
-    /// `,top` while the first import runs: ListenBrainz's own daily stats for the nearest period it has.
-    async fn top_live(&self, lb_name: &str, name: &str, kind: Kind, days: Option<i64>, status: Embed, note: &str) -> Result<Out> {
+    /// `,top` while the first import runs or for non-bot LB users: ListenBrainz's own stats (supports `p2`, `p3`, … via `offset`).
+    async fn top_live(&self, lb_name: &str, name: &str, kind: Kind, days: Option<i64>, page: usize, status: Embed, note: &str) -> Result<Out> {
         let (range, label) = match days {
             Some(..=7) => ("week", "last week"),
             Some(..=30) => ("month", "last month"),
@@ -400,18 +400,20 @@ impl Bot {
             _ => ("all_time", "all time"),
         };
         let endpoint = match kind { Kind::Artist => "artists", Kind::Album => "release-groups", Kind::Track => "recordings" };
-        let rows = match self.ingest.lb.top_stats(lb_name, endpoint, range, PAGE_SIZE as i64).await {
+        let offset = (page * PAGE_SIZE) as i64;
+        let rows = match self.ingest.lb.top_stats_page(lb_name, endpoint, range, PAGE_SIZE as i64, offset).await {
             Ok(rows) if !rows.is_empty() => rows,
             // No stats yet (a new ListenBrainz account) or ListenBrainz can't be read: the import's status says more.
             _ => return Ok(status.into()),
         };
         let lines: Vec<String> = rows.iter().enumerate().map(|(i, (title, artist, plays))| {
             let item = if kind == Kind::Artist { format!("**{}**", escape(artist)) } else { format!("**{}** — {}", escape(title), escape(artist)) };
-            format!("{}\\. {item} · {}", i + 1, count(*plays, "play"))
+            format!("{}\\. {item} · {}", page * PAGE_SIZE + i + 1, count(*plays, "play"))
         }).collect();
+        let page_tag = if page > 0 { format!(" · p{}", page + 1) } else { String::new() };
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label})", kind_word(kind))).url(crate::lb::profile_url(lb_name)))
+            .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label}{page_tag})", kind_word(kind))).url(crate::lb::profile_url(lb_name)))
             .description(lines.join("\n"))
             .build();
         Ok(with_note(e, Some(note)).into())
@@ -420,11 +422,15 @@ impl Bot {
     /// `,topartists` / `,topalbums` / `,toptracks` — paginated text top list with period & `@user`.
     pub(crate) async fn top_list(&self, ctx: &Ctx, caller: &User, kind: Kind, arg: &str) -> Result<Out> {
         let (target_id, rest) = extract_mention(arg);
-        let o = opts(&rest);
+        let page = rest.split_whitespace().find_map(|w| w.strip_prefix('p')?.parse::<usize>().ok().filter(|&n| n >= 1)).map_or(0, |n| n - 1);
+        let rest_clean: String = rest.split_whitespace()
+            .filter(|w| w.strip_prefix('p').and_then(|n| n.parse::<usize>().ok()).is_none())
+            .collect::<Vec<_>>().join(" ");
+        let o = opts(&rest_clean);
         let days = o.period.as_ref().and_then(|p| p.0);
-        if let (None, Some(lb_name)) = (target_id, lb_user(&rest)) {
+        if let (None, Some(lb_name)) = (target_id, lb_user(&rest_clean)) {
             let none = reply(format!("ListenBrainz has no stats for **{}** for that period yet.", escape(&lb_name)));
-            let (found, out) = tokio::join!(self.outsider(&lb_name), self.top_live(&lb_name, &lb_name, kind, days, none, OUTSIDER_STATS_NOTE));
+            let (found, out) = tokio::join!(self.outsider(&lb_name), self.top_live(&lb_name, &lb_name, kind, days, page, none, OUTSIDER_STATS_NOTE));
             if let Err(e) = found? {
                 return Ok(e.into());
             }
@@ -435,7 +441,7 @@ impl Bot {
             Err(e) => return Ok(e.into()),
         };
         if let Some(card) = self.first_import(&user, &name).await {
-            return self.top_live(&user.lb_name, &name, kind, days, card, STATS_NOTE).await;
+            return self.top_live(&user.lb_name, &name, kind, days, page, card, STATS_NOTE).await;
         }
         if let Err(e) = self.ingest.refresh_for_command(&user).await {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during top list failed");

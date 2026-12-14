@@ -115,6 +115,16 @@ pub struct PlaylistSummary {
     pub annotation: Option<String>,
 }
 
+/// One album matching a hex color from `/1/explore/color/{hex}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorRelease {
+    pub artist_name: String,
+    pub release_name: String,
+    pub release_mbid: Option<String>,
+    pub cover: Option<String>,
+    pub rgb: [u8; 3],
+}
+
 /// Generated LB Radio tracklist + Troi feedback from `/1/explore/lb-radio`.
 #[derive(Debug, Clone, Default)]
 pub struct RadioPlaylist {
@@ -149,6 +159,8 @@ pub struct TrackMetadata {
     pub spotify_album: Option<String>,
     /// Spotify's id of the main artist (Spotify listens): a fast photo for the artist card.
     pub spotify_artist: Option<String>,
+    /// Public streaming/origin URL from the listen payload (`additional_info.origin_url`), used as a fallback link.
+    pub origin_url: Option<String>,
     /// Track length the player sent.
     pub length_ms: Option<i32>,
     /// How long it actually played, when the player says.
@@ -722,7 +734,13 @@ impl Lb {
     /// ListenBrainz's own top list (it computes these daily): (title, artist, plays), best first; empty when
     /// it has no stats yet. `kind` is `artists`, `release-groups` or `recordings`; `range` an LB stats range.
     pub async fn top_stats(&self, user: &str, kind: &str, range: &str, count: i64) -> Result<Vec<(String, String, i64)>> {
-        let mut url = self.url(&["1", "stats", "user", user, kind], &[("count", count)]);
+        self.top_stats_page(user, kind, range, count, 0).await
+    }
+
+    pub async fn top_stats_page(&self, user: &str, kind: &str, range: &str, count: i64, offset: i64) -> Result<Vec<(String, String, i64)>> {
+        let mut query = vec![("count", count)];
+        if offset > 0 { query.push(("offset", offset)); }
+        let mut url = self.url(&["1", "stats", "user", user, kind], &query);
         url.query_pairs_mut().append_pair("range", range);
         let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
         let rows = body["payload"][kind.replace('-', "_")].as_array().cloned().unwrap_or_default();
@@ -1153,6 +1171,28 @@ impl Lb {
         let feedback = body["payload"]["feedback"].as_array().into_iter().flatten()
             .filter_map(|v| v.as_str().map(str::to_owned)).collect();
         Ok(RadioPlaylist { title, tracks, feedback })
+    }
+
+    /// Releases whose cover art predominantly matches a 6-digit hex color (`/1/explore/color/{hex}`).
+    pub async fn explore_color(&self, hex: &str) -> Result<Vec<ColorRelease>> {
+        let req = self.req(Method::GET, &["1", "explore", "color", hex], None);
+        let body = self.json(req, Prio::Command).await?;
+        Ok(body["payload"]["releases"].as_array().into_iter().flatten().filter_map(|r| {
+            let release_name = r["release_name"].as_str()?.trim().to_owned();
+            let artist_name = r["artist_name"].as_str().unwrap_or("?").trim().to_owned();
+            if release_name.is_empty() { return None; }
+            let release_mbid = uuid(&r["release_mbid"]);
+            let cover = match (release_mbid.as_deref(), r["caa_id"].as_u64()) {
+                (Some(mbid), Some(id)) => Some(format!("https://coverartarchive.org/release/{mbid}/{id}-1200.jpg")),
+                _ => None,
+            };
+            let rgb = [
+                r["color"][0].as_u64().unwrap_or(0).min(255) as u8,
+                r["color"][1].as_u64().unwrap_or(0).min(255) as u8,
+                r["color"][2].as_u64().unwrap_or(0).min(255) as u8,
+            ];
+            Some(ColorRelease { artist_name, release_name, release_mbid, cover, rgb })
+        }).collect())
     }
 
     /// Official ListenBrainz Year in Music stats payload (`/1/stats/user/{u}/year-in-music[/year]`).
