@@ -262,8 +262,13 @@ impl Ingest {
                 result => break result,
             }
         };
-        drop(guard);
         self.progress.lock().unwrap().remove(&user_id);
+        if matches!(result, Ok(Some(_)))
+            && let Err(e) = self.db.drop_unkept_token(user_id).await
+        {
+            tracing::warn!(user_id, error = %crate::bot::redacted(e.as_ref()), "couldn't drop unkept token after import");
+        }
+        drop(guard);
         if let Err(e) = &result {
             tracing::error!(user_id, error = %crate::bot::redacted(e.as_ref()), "index failed");
         }
@@ -273,6 +278,21 @@ impl Ingest {
     fn set_phase(&self, user_id: i32, phase: Phase) {
         if let Some(entry) = self.progress.lock().unwrap().get_mut(&user_id) {
             entry.0 = phase;
+        }
+    }
+
+    /// Whether a full export import (`index_now` / `index_full`) is currently running for `user_id`.
+    pub fn is_importing(&self, user_id: i32) -> bool {
+        self.progress.lock().unwrap().contains_key(&user_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_importing_for_test(&self, user_id: i32, active: bool) {
+        let mut p = self.progress.lock().unwrap();
+        if active {
+            p.insert(user_id, (Phase::Downloading, crate::hist::now()));
+        } else {
+            p.remove(&user_id);
         }
     }
 

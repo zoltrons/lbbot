@@ -464,6 +464,13 @@ impl Db {
         Ok(rows > 0)
     }
 
+    /// Cleans up `lb_token` after an import completes if `keep_token` was cleared while the import was finishing.
+    pub async fn drop_unkept_token(&self, user_id: i32) -> Result<()> {
+        sqlx::query("UPDATE users SET lb_token = NULL WHERE id = $1 AND NOT keep_token AND lb_token IS NOT NULL")
+            .bind(user_id).execute(&self.0).await?;
+        Ok(())
+    }
+
     /// Turns names into ids and inserts the missing ones. The result is in the same order as `listens`.
     pub async fn intern(&self, listens: &[Listen]) -> Result<Vec<Entry>> {
         let mut artist_names: Vec<String> = listens.iter()

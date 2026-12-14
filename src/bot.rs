@@ -2507,7 +2507,7 @@ fn parse_help_select(id: &str) -> Option<i64> {
 impl Bot {
     /// Deletes the caller's stored ListenBrainz token without touching their account or listening history.
     async fn delete_stored_token(&self, user: &crate::db::User) -> Result<&'static str> {
-        if let Some(_guard) = self.ingest.claim(user.discord_hash) {
+        if !self.ingest.is_importing(user.id) {
             let had = self.db().clear_stored_token(user.id, false).await?;
             return Ok(if had {
                 "Your stored ListenBrainz token has been deleted. Your history is untouched."
@@ -2515,10 +2515,10 @@ impl Bot {
                 "No ListenBrainz token is stored on the bot."
             });
         }
-        // An import is currently in flight: clear keep_token so complete_import drops lb_token on commit.
+        // A full import is running: clear keep_token so complete_import (or run_index's post-check) drops lb_token.
         let changed = self.db().clear_stored_token(user.id, true).await?;
-        // Close the TOCTOU window if the import finished right before keep_token was cleared.
-        if let Some(_guard) = self.ingest.claim(user.discord_hash) {
+        // Pairs with run_index removing progress before drop_unkept_token, closing the completion race.
+        if !self.ingest.is_importing(user.id) {
             let had = self.db().clear_stored_token(user.id, false).await?;
             return Ok(if had || changed {
                 "Your stored ListenBrainz token has been deleted. Your history is untouched."
@@ -2538,7 +2538,7 @@ impl Bot {
     /// Interactive `/privacy` card showing global WhoKnows visibility and stored-token controls.
     fn privacy_card(&self, owner: i64, hidden: bool, user: &crate::db::User, notice: Option<&str>) -> Out {
         let has_token = user.lb_token.is_some();
-        let importing = self.ingest.is_busy(user.discord_hash);
+        let importing = self.ingest.is_importing(user.id);
         let (status, button_label, style) = if hidden {
             ("Global WhoKnows: **hidden**.", "Show me in global WhoKnows", ButtonStyle::Primary)
         } else {
@@ -3881,16 +3881,15 @@ pub(crate) mod tests {
             let reply = bot.run_text(&registered_dm, DEFAULT_PREFIX, cmd).await.0.embed.description.unwrap();
             assert!(reply.contains("only work") || reply.contains("only compares") || reply.contains("only lists"), "{reply}");
         }
-        // 1) Active import holding the busy guard: defers deletion until finish_index; a second call reports already scheduled.
-        let user_row = bot.db().user(u).await?;
-        let active_guard = bot.ingest.claim(user_row.discord_hash).expect("claim active import");
+        // 1) Active full import (`progress` entry present): defers deletion until finish_index; a second call reports already scheduled.
+        bot.ingest.mark_importing_for_test(u, true);
         let deferred = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
         assert!(deferred.contains("as soon as it finishes"), "{deferred}");
         let deferred_again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
         assert!(deferred_again.contains("already set to be deleted"), "{deferred_again}");
         let mid = bot.db().user(u).await?;
         assert!(mid.lb_token.is_some() && !mid.keep_token);
-        drop(active_guard);
+        bot.ingest.mark_importing_for_test(u, false);
         bot.db().finish_index(u).await?;
         assert!(bot.db().user(u).await?.lb_token.is_none());
 
@@ -3903,12 +3902,15 @@ pub(crate) mod tests {
         assert!(cleared_retry.contains("has been deleted"), "{cleared_retry}");
         assert!(bot.db().user(u_retry).await?.lb_token.is_none());
 
-        // 3) Indexed user with keep_token=true: deletes immediately without losing the account.
+        // 3) Indexed user with keep_token=true while a regular refresh/sync holds BusyGuard (not a full import): still deletes immediately.
         let u2 = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok2", true).await?;
         bot.db().finish_index(u2).await?;
-        assert!(bot.db().user(u2).await?.lb_token.is_some());
+        let u2_row = bot.db().user(u2).await?;
+        assert!(u2_row.lb_token.is_some());
+        let refresh_guard = bot.ingest.claim(u2_row.discord_hash).expect("claim refresh");
         let deleted = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
         assert!(deleted.contains("has been deleted"), "{deleted}");
+        drop(refresh_guard);
         let after = bot.db().user(u2).await?;
         assert!(after.lb_token.is_none() && !after.keep_token);
         let again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
