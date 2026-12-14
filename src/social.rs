@@ -42,10 +42,12 @@ fn listen_line(title: &str, artist: &str, at: i64) -> String {
 }
 
 fn format_pin_line(pin: &crate::lb::PinnedRecording) -> String {
-    let track = pin.track_name.as_deref().unwrap_or("Unknown track");
-    let artist = pin.artist_name.as_deref().unwrap_or("Unknown artist");
-    let blurb = pin.blurb.as_deref().map(|b| format!("\n> {}", escape(b))).unwrap_or_default();
-    format!("\n📌 **Pinned:** **{}** — {}{blurb}", escape(track), escape(artist))
+    let track = crate::draw::clip(pin.track_name.as_deref().unwrap_or("Unknown track"), 90);
+    let artist = crate::draw::clip(pin.artist_name.as_deref().unwrap_or("Unknown artist"), 70);
+    let blurb = pin.blurb.as_deref()
+        .map(|b| format!("\n> {}", escape(&crate::draw::clip(&b.replace(['\n', '\r'], " "), 160))))
+        .unwrap_or_default();
+    format!("\n📌 **Pinned:** **{}** — {}{blurb}", escape(&track), escape(&artist))
 }
 
 fn kind_code(kind: Kind) -> char {
@@ -422,10 +424,9 @@ impl Bot {
     /// `,topartists` / `,topalbums` / `,toptracks` — paginated text top list with period & `@user`.
     pub(crate) async fn top_list(&self, ctx: &Ctx, caller: &User, kind: Kind, arg: &str) -> Result<Out> {
         let (target_id, rest) = extract_mention(arg);
-        let page = rest.split_whitespace().find_map(|w| w.strip_prefix('p')?.parse::<usize>().ok().filter(|&n| n >= 1)).map_or(0, |n| n - 1);
-        let rest_clean: String = rest.split_whitespace()
-            .filter(|w| w.strip_prefix('p').and_then(|n| n.parse::<usize>().ok()).is_none())
-            .collect::<Vec<_>>().join(" ");
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        // Accept `page:N` anywhere, or trailing `p2`..`p50` when another word is present (so username `p2` isn't hijacked).
+        let (page, rest_clean) = parse_live_page(&words);
         let o = opts(&rest_clean);
         let days = o.period.as_ref().and_then(|p| p.0);
         if let (None, Some(lb_name)) = (target_id, lb_user(&rest_clean)) {
@@ -900,13 +901,13 @@ impl Bot {
             return Ok(reply(format!("No {} on ListenBrainz for **{}**.", word.to_lowercase(), escape(&display))).into());
         }
         let lines = items.iter().map(|f| {
-            let track = f.track_name.as_deref().unwrap_or("Unknown track");
-            let artist = f.artist_name.as_deref().unwrap_or("Unknown artist");
+            let track = crate::draw::clip(f.track_name.as_deref().unwrap_or("Unknown track"), 90);
+            let artist = crate::draw::clip(f.artist_name.as_deref().unwrap_or("Unknown artist"), 70);
             let title = match f.recording_mbid.as_deref() {
-                Some(mbid) => format!("[{}]({})", link_text(track), crate::lb::page_url("track", mbid)),
-                None => escape(track),
+                Some(mbid) => format!("[{}]({})", link_text(&track), crate::lb::page_url("track", mbid)),
+                None => escape(&track),
             };
-            format!("**{title}** — {} · {}", escape(artist), ago(f.created))
+            format!("**{title}** — {} · {}", escape(&artist), ago(f.created))
         });
         let e = EmbedBuilder::new()
             .color(COLOR)
@@ -939,11 +940,13 @@ impl Bot {
         }
         let current_ts = now();
         let lines = pins.iter().map(|p| {
-            let track = p.track_name.as_deref().unwrap_or("Unknown track");
-            let artist = p.artist_name.as_deref().unwrap_or("Unknown artist");
+            let track = crate::draw::clip(p.track_name.as_deref().unwrap_or("Unknown track"), 90);
+            let artist = crate::draw::clip(p.artist_name.as_deref().unwrap_or("Unknown artist"), 70);
             let active = if p.pinned_until > current_ts { " *(pinned now)*" } else { "" };
-            let blurb = p.blurb.as_deref().map(|b| format!("\n> {}", escape(b))).unwrap_or_default();
-            format!("**{}** — {}{active} · {}{blurb}", escape(track), escape(artist), ago(p.created))
+            let blurb = p.blurb.as_deref()
+                .map(|b| format!("\n> {}", escape(&crate::draw::clip(&b.replace(['\n', '\r'], " "), 140))))
+                .unwrap_or_default();
+            format!("**{}** — {}{active} · {}{blurb}", escape(&track), escape(&artist), ago(p.created))
         });
         let e = EmbedBuilder::new()
             .color(COLOR)
@@ -1308,6 +1311,34 @@ impl Bot {
     }
 }
 
+/// Parses optional pagination for live `/top` (`top_live`):
+/// - `page:N` (1..=50) anywhere in the arguments
+/// - trailing `pN` (2..=50) only when at least one other word is present (so `,ta p2` looks up user `p2`)
+fn parse_live_page(words: &[&str]) -> (usize, String) {
+    let mut page = 0usize;
+    let mut kept: Vec<&str> = Vec::with_capacity(words.len());
+    for (idx, &w) in words.iter().enumerate() {
+        let low = w.to_ascii_lowercase();
+        if let Some(n) = low.strip_prefix("page:").and_then(|s| s.parse::<usize>().ok())
+            && (1..=50).contains(&n)
+        {
+            page = n - 1;
+            continue;
+        }
+        let is_last = idx + 1 == words.len();
+        if is_last
+            && words.len() >= 2
+            && let Some(n) = low.strip_prefix('p').and_then(|s| s.parse::<usize>().ok())
+            && (2..=50).contains(&n)
+        {
+            page = n - 1;
+            continue;
+        }
+        kept.push(w);
+    }
+    (page, kept.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1477,5 +1508,15 @@ mod tests {
         db.delete_user(u1_id).await?;
         db.delete_user(u2_id).await?;
         Ok(())
+    }
+
+    #[test]
+    fn parse_live_page_does_not_hijack_username() {
+        assert_eq!(parse_live_page(&["p2"]), (0, "p2".to_owned()));
+        assert_eq!(parse_live_page(&["rob", "p2"]), (1, "rob".to_owned()));
+        assert_eq!(parse_live_page(&["rob", "week", "p3"]), (2, "rob week".to_owned()));
+        assert_eq!(parse_live_page(&["page:4"]), (3, String::new()));
+        assert_eq!(parse_live_page(&["page:2", "rob"]), (1, "rob".to_owned()));
+        assert_eq!(parse_live_page(&["rob", "p1"]), (0, "rob p1".to_owned()));
     }
 }

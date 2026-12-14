@@ -1177,7 +1177,7 @@ impl Lb {
             if title.is_empty() { return None; }
             Some(PlaylistSummary {
                 title,
-                url: p["identifier"].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned),
+                url: p["identifier"].as_str().and_then(safe_https_url),
                 date: p["date"].as_str().map(|d| d.chars().take(10).collect()),
                 annotation: p["annotation"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
             })
@@ -1640,6 +1640,16 @@ pub fn profile_url(user: &str) -> String {
     let mut url = Url::parse("https://listenbrainz.org").expect("static url");
     url.path_segments_mut().expect("has path").extend(["user", user, ""]);
     url.into()
+}
+
+/// Validates an external HTTPS URL before embedding it inside Discord Markdown `[title](url)` links.
+pub fn safe_https_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 300 || s.chars().any(|c| c.is_control() || matches!(c, ' ' | '(' | ')' | '<' | '>')) {
+        return None;
+    }
+    let parsed = Url::parse(s).ok()?;
+    (parsed.scheme() == "https" && parsed.host().is_some()).then(|| parsed.to_string())
 }
 
 fn parse_feedback_item(v: &Value) -> FeedbackItem {
@@ -2404,5 +2414,14 @@ pub(crate) mod tests {
         assert!(auths[2].ends_with("Token svc-tok"), "401 on read retried with service token");
         assert!(auths[3].ends_with("Token user-secret-tok"));
         Ok(())
+    }
+
+    #[test]
+    fn safe_https_url_blocks_markdown_injection_and_non_https() {
+        assert_eq!(super::safe_https_url("https://open.spotify.com/track/abc").as_deref(), Some("https://open.spotify.com/track/abc"));
+        assert_eq!(super::safe_https_url("http://example.com/a"), None);
+        assert_eq!(super::safe_https_url("javascript:alert(1)"), None);
+        assert_eq!(super::safe_https_url("https://example.com/a) [evil](https://phish.test"), None);
+        assert_eq!(super::safe_https_url("https://example.com/a\nnewline"), None);
     }
 }

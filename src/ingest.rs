@@ -312,7 +312,7 @@ impl Ingest {
         let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(&token, export_id, user_id))
             .await.context("export download exceeded its time budget")??;
         self.set_phase(user_id, Phase::Reading);
-        let (mut entries, feedback, pins) = match self.import_archive(archive).await {
+        let (mut entries, feedback) = match self.import_archive(archive).await {
             Ok(data) => data,
             Err(error) if error.is::<InvalidExport>() => {
                 self.db.set_export_id(user_id, None).await?;
@@ -339,7 +339,7 @@ impl Ingest {
         // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
         let mut tx = self.db.begin_import(user_id).await?;
         let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
-        Db::write_feedback_and_pins(&mut tx, user_id, &feedback, &pins).await?;
+        Db::write_feedback(&mut tx, user_id, &feedback).await?;
         Db::complete_import(&mut tx, user_id, verified_boundary).await?;
         tx.commit().await?;
         Ok(Some(total))
@@ -731,14 +731,14 @@ impl Ingest {
 
     async fn import_archive(
         &self, archive: std::fs::File,
-    ) -> Result<(Vec<Entry>, Vec<ExportFeedback>, Vec<ExportPin>)> {
+    ) -> Result<(Vec<Entry>, Vec<ExportFeedback>)> {
         let (sender, mut receiver) = mpsc::channel::<Vec<Listen>>(2);
         let reader = tokio::task::spawn_blocking(move || read_export(archive, sender));
         let mut entries = Vec::new();
         while let Some(batch) = receiver.recv().await {
             entries.extend(self.db.intern(&batch).await?);
         }
-        let (feedback, pins) = match reader.await? {
+        let feedback = match reader.await? {
             Ok(extras) => extras,
             Err(error) => {
                 use std::io::{Error as IoError, ErrorKind};
@@ -759,7 +759,7 @@ impl Ingest {
             }
         };
         entries.sort_by_key(|e| e.ts);
-        Ok((entries, feedback, pins))
+        Ok((entries, feedback))
     }
 }
 
@@ -960,9 +960,8 @@ fn secs_until_refresh(now: u64) -> u64 {
 }
 
 type ExportFeedback = (String, i16, i64);
-type ExportPin = (Option<String>, Option<String>, i64, i64);
 
-fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<(Vec<ExportFeedback>, Vec<ExportPin>)> {
+fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<Vec<ExportFeedback>> {
     const MAX_EXPORT_ENTRIES: usize = 10_000;
     const MAX_EXTRA_BYTES: u64 = 64 << 20;
     let mut zip = zip::ZipArchive::new(file)?;
@@ -973,7 +972,6 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
     let mut months = Vec::new();
     let mut seen_months = foldhash::HashSet::default();
     let mut feedback_idx = None;
-    let mut pins_idx = None;
     for i in 0..zip.len() {
         let file = zip.by_index(i)?;
         let name = file.name()?;
@@ -987,8 +985,6 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
             months.push((key, i));
         } else if name == "feedback.jsonl" {
             feedback_idx = Some(i);
-        } else if name == "pinned_recording.jsonl" {
-            pins_idx = Some(i);
         }
     }
     months.sort_unstable();
@@ -1049,31 +1045,7 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
             }
         }
     }
-    let mut pins = Vec::new();
-    if let Some(i) = pins_idx {
-        let file = zip.by_index(i)?;
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut line = Vec::new();
-        let mut extra_bytes = 0u64;
-        loop {
-            line.clear();
-            let bytes = (&mut reader).take(65_537).read_until(b'\n', &mut line)?;
-            if bytes == 0 { break; }
-            extra_bytes += bytes as u64;
-            if bytes > 65_536 || extra_bytes > MAX_EXTRA_BYTES { break; }
-            if line.iter().all(u8::is_ascii_whitespace) { continue; }
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
-                let created = v["created"].as_i64().unwrap_or(0);
-                if created > 0 {
-                    let rec = crate::names::uuid(&v["recording_mbid"]);
-                    let blurb = v["blurb_content"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(280).collect());
-                    let until = v["pinned_until"].as_i64().unwrap_or(0);
-                    pins.push((rec, blurb, created, until));
-                }
-            }
-        }
-    }
-    Ok((feedback, pins))
+    Ok(feedback)
 }
 
 fn new_export_file() -> Result<std::fs::File> {
@@ -1612,10 +1584,10 @@ mod tests {
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(409, "real-export", "token").await?;
         let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
-        let (entries, feedback, pins) = ingest.import_archive(std::fs::File::open(zip)?).await?;
+        let (entries, feedback) = ingest.import_archive(std::fs::File::open(zip)?).await?;
         let mut tx = db.begin_import(id).await?;
         crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
-        crate::db::Db::write_feedback_and_pins(&mut tx, id, &feedback, &pins).await?;
+        crate::db::Db::write_feedback(&mut tx, id, &feedback).await?;
         tx.commit().await?;
         let user = db.user(id).await?;
         println!("rows {} counted {} skipped {} duplicates {}", user.stored_rows(), user.listens, user.skipped, user.duplicates);
@@ -2022,7 +1994,7 @@ mod tests {
         let archive = zip.finish().unwrap().into_inner();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let (feedback, pins) = super::read_export(std::io::Cursor::new(archive), tx).unwrap();
+        let feedback = super::read_export(std::io::Cursor::new(archive), tx).unwrap();
         let mut ts = Vec::new();
         while let Ok(batch) = rx.try_recv() {
             ts.extend(batch.into_iter().map(|l| l.listened_at as i64));
@@ -2031,8 +2003,6 @@ mod tests {
         assert_eq!(feedback.len(), 2);
         assert_eq!(feedback[0].1, 1);
         assert_eq!(feedback[1].1, -1);
-        assert_eq!(pins.len(), 1);
-        assert_eq!(pins[0].1.as_deref(), Some("On repeat!"));
     }
 
     #[test]
@@ -2077,14 +2047,13 @@ mod tests {
         assert_eq!(db.user(id).await?.indexing_note(), None);
         db.set_reexport_needed(id, true).await?;
         let note = db.user(id).await?.indexing_note().unwrap();
-        assert!(note.contains("/login") && note.contains("fresh export"));
-        // Opted-in users with a stored token get told to run ,update full instead.
+        assert!(note.contains("fresh export") && !note.contains("isn't stored"), "indexing_note must not leak token retention state");
+        // Opted-in users get the same neutral footer note (token-specific guidance lives in `,update`).
         db.upsert_user_opt(91399, "drifted-user", "tok", true).await?;
         db.finish_index(id).await?;
         assert!(!db.user(id).await?.reexport_needed, "import clears reexport_needed");
         db.set_reexport_needed(id, true).await?;
-        let kept_note = db.user(id).await?.indexing_note().unwrap();
-        assert!(kept_note.contains(",update full"));
+        assert_eq!(db.user(id).await?.indexing_note(), Some(note));
         db.delete_user(id).await?;
         Ok(())
     }

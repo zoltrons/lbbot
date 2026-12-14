@@ -23,15 +23,30 @@ pub(crate) enum ExploreCmd {
 }
 
 impl Bot {
-    pub(crate) async fn explore(&self, ctx: &Ctx, caller: &User, cmd: ExploreCmd) -> Result<Out> {
+    pub(crate) async fn explore(&self, ctx: &Ctx, caller: Option<&User>, cmd: ExploreCmd) -> Result<Out> {
         match cmd {
-            ExploreCmd::Fresh { days, arg } => self.explore_fresh(ctx, caller, days, &arg).await,
-            ExploreCmd::Map { arg } => self.explore_map(ctx, caller, &arg).await,
-            ExploreCmd::Recs { arg } => self.explore_recs(ctx, caller, &arg).await,
-            ExploreCmd::Playlists { arg } => self.explore_playlists(ctx, caller, &arg).await,
             ExploreCmd::Radio { prompt, mode } => self.explore_radio(&prompt, &mode).await,
             ExploreCmd::Color { hex } => self.explore_color(&hex).await,
-            ExploreCmd::Yim { year, arg } => self.explore_yim(ctx, caller, year, &arg).await,
+            ExploreCmd::Fresh { days, arg } => match caller {
+                Some(u) => self.explore_fresh(ctx, u, days, &arg).await,
+                None => Ok(crate::bot::login_first()),
+            },
+            ExploreCmd::Map { arg } => match caller {
+                Some(u) => self.explore_map(ctx, u, &arg).await,
+                None => Ok(crate::bot::login_first()),
+            },
+            ExploreCmd::Recs { arg } => match caller {
+                Some(u) => self.explore_recs(ctx, u, &arg).await,
+                None => Ok(crate::bot::login_first()),
+            },
+            ExploreCmd::Playlists { arg } => match caller {
+                Some(u) => self.explore_playlists(ctx, u, &arg).await,
+                None => Ok(crate::bot::login_first()),
+            },
+            ExploreCmd::Yim { year, arg } => match caller {
+                Some(u) => self.explore_yim(ctx, u, year, &arg).await,
+                None => Ok(crate::bot::login_first()),
+            },
         }
     }
 
@@ -75,13 +90,15 @@ impl Bot {
         let cover = releases.iter().find_map(|r| r.cover.as_deref());
         let shown = &releases[..releases.len().min(15)];
         let lines = shown.iter().map(|r| {
+            let rel = crate::draw::clip(&r.release_name, 90);
+            let artist = crate::draw::clip(&r.artist_name, 70);
             let title = match r.release_group_mbid.as_deref() {
-                Some(mbid) => format!("[{}]({})", link_text(&r.release_name), crate::lb::page_url("album", mbid)),
-                None => escape(&r.release_name),
+                Some(mbid) => format!("[{}]({})", link_text(&rel), crate::lb::page_url("album", mbid)),
+                None => escape(&rel),
             };
             let kind = r.primary_type.as_deref().map(|t| format!(" · {t}")).unwrap_or_default();
             let date = if r.release_date.is_empty() { String::new() } else { format!(" · {}", r.release_date) };
-            format!("**{title}** — {}{kind}{date}", escape(&r.artist_name))
+            format!("**{title}** — {}{kind}{date}", escape(&artist))
         });
         let mut e = EmbedBuilder::new()
             .color(COLOR)
@@ -160,7 +177,12 @@ impl Bot {
         let titles = self.ingest.lb.recording_titles(&ids).await.unwrap_or_default();
         let lines = recs.iter().map(|(mbid, _)| {
             match titles.get(mbid.as_str()) {
-                Some((title, artist)) => format!("**[{}]({})** — {}", link_text(title), crate::lb::page_url("track", mbid), escape(artist)),
+                Some((title, artist)) => format!(
+                    "**[{}]({})** — {}",
+                    link_text(&crate::draw::clip(title, 90)),
+                    crate::lb::page_url("track", mbid),
+                    escape(&crate::draw::clip(artist, 70)),
+                ),
                 None => format!("[{mbid}]({})", crate::lb::page_url("track", mbid)),
             }
         });
@@ -189,9 +211,10 @@ impl Bot {
             return Ok(reply(format!("No ListenBrainz-generated playlists found for **{}** yet.", escape(&display))).into());
         }
         let lines = lists.iter().map(|p| {
+            let title = crate::draw::clip(&p.title, 120);
             let name = match p.url.as_deref() {
-                Some(url) => format!("[{}]({url})", link_text(&p.title)),
-                None => escape(&p.title),
+                Some(url) => format!("[{}]({url})", link_text(&title)),
+                None => escape(&title),
             };
             let date = p.date.as_deref().map(|d| format!(" · {d}")).unwrap_or_default();
             format!("**{name}**{date}")
@@ -216,19 +239,21 @@ impl Bot {
         };
         let radio = self.ingest.lb.lb_radio(prompt, mode).await?;
         if radio.tracks.is_empty() {
-            let note = radio.feedback.first().map(|s| format!("\n{}", escape(s))).unwrap_or_default();
-            return Ok(reply(format!("LB Radio returned no tracks for `{}`.{note}", escape(prompt))).into());
+            let note = radio.feedback.first().map(|s| format!("\n{}", escape(&crate::draw::clip(s, 300)))).unwrap_or_default();
+            return Ok(reply(format!("LB Radio returned no tracks for `{}`.{note}", escape(&crate::draw::clip(prompt, 120)))).into());
         }
         let lines = radio.tracks.iter().take(15).map(|(title, artist, mbid)| {
+            let title = crate::draw::clip(title, 90);
+            let artist = crate::draw::clip(artist, 70);
             let name = match mbid.as_deref() {
-                Some(id) => format!("[{}]({})", link_text(title), crate::lb::page_url("track", id)),
-                None => escape(title),
+                Some(id) => format!("[{}]({})", link_text(&title), crate::lb::page_url("track", id)),
+                None => escape(&title),
             };
-            format!("**{name}** — {}", escape(artist))
+            format!("**{name}** — {}", escape(&artist))
         });
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .title(format!("📻 {}", escape(&radio.title)))
+            .title(format!("📻 {}", escape(&crate::draw::clip(&radio.title, 200))))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("LB Radio ({mode}) · {}", count(radio.tracks.len(), "track"))))
             .build();
@@ -247,11 +272,13 @@ impl Bot {
         }
         let cover = releases.iter().find_map(|r| r.cover.as_deref());
         let lines = releases.iter().take(12).map(|r| {
+            let rel = crate::draw::clip(&r.release_name, 90);
+            let artist = crate::draw::clip(&r.artist_name, 70);
             let name = match r.release_mbid.as_deref() {
-                Some(mbid) => format!("[{}](https://musicbrainz.org/release/{mbid})", link_text(&r.release_name)),
-                None => escape(&r.release_name),
+                Some(mbid) => format!("[{}](https://musicbrainz.org/release/{mbid})", link_text(&rel)),
+                None => escape(&rel),
             };
-            format!("**{name}** — {}", escape(&r.artist_name))
+            format!("**{name}** — {}", escape(&artist))
         });
         let mut e = EmbedBuilder::new()
             .color(accent)
@@ -313,7 +340,7 @@ impl Bot {
         if let Some(genres) = data["top_genres"].as_array()
             && !genres.is_empty()
         {
-            let g: Vec<String> = genres.iter().take(6).filter_map(|v| v["genre"].as_str()).map(escape).collect();
+            let g: Vec<String> = genres.iter().take(6).filter_map(|v| v["genre"].as_str()).map(|s| escape(&crate::draw::clip(s, 40))).collect();
             if !g.is_empty() {
                 lines.push(format!("\n**Top genres**\n{}", g.join(", ")));
             }
@@ -322,9 +349,9 @@ impl Bot {
             && !rels.is_empty()
         {
             let list: Vec<String> = rels.iter().take(5).filter_map(|r| {
-                let title = r["title"].as_str()?;
-                let artist = r["artist_credit_name"].as_str().unwrap_or("?");
-                Some(format!("• **{}** — {}", escape(title), escape(artist)))
+                let title = crate::draw::clip(r["title"].as_str()?, 90);
+                let artist = crate::draw::clip(r["artist_credit_name"].as_str().unwrap_or("?"), 70);
+                Some(format!("• **{}** — {}", escape(&title), escape(&artist)))
             }).collect();
             if !list.is_empty() {
                 lines.push(format!("\n**New releases from your top artists**\n{}", list.join("\n")));

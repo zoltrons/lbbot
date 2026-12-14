@@ -45,7 +45,7 @@ Every hour the bot changes its avatar to an album cover from a random user's rec
 
 ## What the bot sends to other services
 
-- ListenBrainz: your username, to read your listens and stats, and your token, to validate your account and request, check and download your export. If you opt in to **Keep encrypted** during `/login`, ListenBrainz API requests during your commands are authenticated with your own token (falling back to the bot operator's `LB_TOKEN` if you revoke it); otherwise track metadata lookups use the operator's `LB_TOKEN`. Popularity requests send MusicBrainz ids only.
+- ListenBrainz: your username, to read your listens and stats, and your token, to validate your account and request, check and download your export. Unless you choose **Delete after import** during `/login`, ListenBrainz API requests during your commands are authenticated with your own token (falling back to the bot operator's `LB_TOKEN` if you revoke it); otherwise track metadata lookups use the operator's `LB_TOKEN`. Popularity requests send MusicBrainz ids only.
 - MusicBrainz, the Cover Art Archive, Apple Music (including the iTunes search) and Tidal: artist, album and track names, to find covers, artist photos and tags. These requests contain no information about you.
 - Discord: the bot's replies and its avatar.
 
@@ -67,6 +67,6 @@ Logging in with a different ListenBrainz account deletes the history, crowns and
 
 `/remove` doesn't touch logs. The person running the bot has to remove those.
 
-Revoking or regenerating your token on [listenbrainz.org/settings](https://listenbrainz.org/settings/) stops it from working anywhere. The bot has already deleted it once your history was downloaded, and after that it only reads your public listens.
+Revoking or regenerating your token on [listenbrainz.org/settings](https://listenbrainz.org/settings/) stops it from working anywhere. If you chose **Delete after import**, the bot already deleted it once your history was downloaded; otherwise revoking it on ListenBrainz immediately stops the bot from using it and falls back to reading your public listens.
 
 To download your history again, for example after importing older listens into ListenBrainz, run `/login` again.

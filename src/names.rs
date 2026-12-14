@@ -86,9 +86,7 @@ impl From<RawMetadata> for TrackMetadata {
             spotify_album: info["spotify_album_id"].as_str().and_then(|u| spotify_id(u, "album")),
             // LB's Spotify importer lists the credited artists' links, the main one first.
             spotify_artist: info["spotify_artist_ids"][0].as_str().and_then(|u| spotify_id(u, "artist")),
-            origin_url: info["origin_url"].as_str().map(str::trim)
-                .filter(|u| u.starts_with("https://") && u.len() <= 300)
-                .map(str::to_owned),
+            origin_url: info["origin_url"].as_str().and_then(crate::lb::safe_https_url),
             length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
             played_ms: ms("duration_played_ms", "duration_played").or_else(|| ms("ms_played", "duration_played")),
             listened_at_is_end: ends,

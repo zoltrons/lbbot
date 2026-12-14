@@ -27,6 +27,7 @@ pub struct Crypto {
 
 impl Crypto {
     /// `TOKEN_KEY`: 32 bytes, base64 encoded (`openssl rand -base64 32`).
+    #[cfg(test)]
     pub fn from_base64(key: &str) -> Result<Self> {
         Self::from_base64_with_enc_key(key, None)
     }

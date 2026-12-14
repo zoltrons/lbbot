@@ -887,6 +887,7 @@ impl Cmd {
             Cmd::Login | Cmd::Help { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers
                 | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
                 | Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::Awards | Cmd::FeaturedBlock
+                | Cmd::Explore(crate::explore::ExploreCmd::Radio { .. } | crate::explore::ExploreCmd::Color { .. })
         )
     }
 
@@ -1506,9 +1507,15 @@ impl Bot {
     }
 
     async fn run(&self, ctx: &Ctx, cmd: Cmd) -> Result<Out> {
-        let user_token = match self.db().user_by_discord(ctx.discord_id).await? {
+        let caller = self.db().user_by_discord(ctx.discord_id).await?;
+        if let (Some(_), Some(g)) = (&caller, ctx.guild)
+            && !matches!(cmd, Cmd::Remove { .. })
+        {
+            self.remember_member(ctx, g).await?;
+        }
+        let user_token = match caller.as_ref() {
             Some(user) if user.keep_token && user.lb_token.is_some() => {
-                match self.db().token_for_discord(&user, ctx.discord_id) {
+                match self.db().token_for_discord(user, ctx.discord_id) {
                     Ok(tok) => tok,
                     Err(e) => {
                         tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't decrypt stored user token");
@@ -1518,15 +1525,16 @@ impl Bot {
             }
             _ => None,
         };
+        let fut = Box::pin(self.run_inner(ctx, caller, cmd));
         match user_token {
-            Some(tok) => crate::lb::with_user_token(tok, self.run_inner(ctx, cmd)).await,
-            None => self.run_inner(ctx, cmd).await,
+            Some(tok) => crate::lb::with_user_token(tok, fut).await,
+            None => fut.await,
         }
     }
 
-    async fn run_inner(&self, ctx: &Ctx, cmd: Cmd) -> Result<Out> {
+    async fn run_inner(&self, ctx: &Ctx, caller: Option<crate::db::User>, cmd: Cmd) -> Result<Out> {
         match cmd {
-            Cmd::Hist { cmd, kind, arg } => match self.registered(ctx).await? {
+            Cmd::Hist { cmd, kind, arg } => match caller {
                 Some(user) => self.hist(ctx, &user, cmd, kind, &arg).await,
                 None => Ok(login_first()),
             },
@@ -1539,55 +1547,52 @@ impl Bot {
                 }
                 self.chart(ctx, &chart).await
             }
-            Cmd::Np { target, lb } => match self.registered(ctx).await? {
+            Cmd::Np { target, lb } => match caller {
                 Some(user) => self.np(ctx, &user, target, lb).await,
                 None => Ok(login_first()),
             },
-            Cmd::Wk { kind, global, query } => match self.registered(ctx).await? {
+            Cmd::Wk { kind, global, query } => match caller {
                 Some(user) => self.wk_cmd(ctx, &user, kind, global, query).await,
                 None => Ok(login_first()),
             },
-            Cmd::Recent { arg } => match self.registered(ctx).await? {
+            Cmd::Recent { arg } => match caller {
                 Some(user) => self.recent(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Top { kind, arg } => match self.registered(ctx).await? {
+            Cmd::Top { kind, arg } => match caller {
                 Some(user) => self.top_list(ctx, &user, kind, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Info { kind, query } => match self.registered(ctx).await? {
+            Cmd::Info { kind, query } => match caller {
                 Some(user) => self.entity_info(ctx, &user, kind, query).await,
                 None => Ok(login_first()),
             },
-            Cmd::Cover(query) => match self.registered(ctx).await? {
+            Cmd::Cover(query) => match caller {
                 Some(user) => self.album_cover(&user, query).await,
                 None => Ok(login_first()),
             },
-            Cmd::Search(query) => match self.registered(ctx).await? {
+            Cmd::Search(query) => match caller {
                 Some(user) => self.library_search(ctx, &user, &query).await,
                 None => Ok(login_first()),
             },
-            Cmd::Plays { kind, list, query, period } => match self.registered(ctx).await? {
+            Cmd::Plays { kind, list, query, period } => match caller {
                 Some(user) => self.plays_cmd(ctx, &user, kind, list, query, &period).await,
                 None => Ok(login_first()),
             },
-            Cmd::Profile { arg } => match self.registered(ctx).await? {
+            Cmd::Profile { arg } => match caller {
                 Some(user) => self.profile(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Feedback { score, arg } => match self.registered(ctx).await? {
+            Cmd::Feedback { score, arg } => match caller {
                 Some(user) => self.feedback_cmd(ctx, &user, score, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Pins { arg } => match self.registered(ctx).await? {
+            Cmd::Pins { arg } => match caller {
                 Some(user) => self.pins_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Explore(cmd) => match self.registered(ctx).await? {
-                Some(user) => self.explore(ctx, &user, cmd).await,
-                None => Ok(login_first()),
-            },
-            Cmd::Crowns { arg } => match self.registered(ctx).await? {
+            Cmd::Explore(cmd) => self.explore(ctx, caller.as_ref(), cmd).await,
+            Cmd::Crowns { arg } => match caller {
                 Some(user) => self.crowns(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
@@ -1598,35 +1603,35 @@ impl Bot {
                 Some(id) => self.block_user(ctx, id, unblock).await,
                 None => Ok(reply(format!("Mention a user to block or unblock, or use {} / {}.", self.cmd_mention("admin block"), self.cmd_mention("admin unblock"))).into()),
             },
-            Cmd::SelfBlock { unblock } => match self.registered(ctx).await? {
+            Cmd::SelfBlock { unblock } => match caller {
                 Some(user) => self.self_block(ctx, &user, unblock).await,
                 None => Ok(login_first()),
             },
             Cmd::CrownSettings { min_plays, enabled } => self.crown_settings(ctx, min_plays, enabled).await,
-            Cmd::Persona { arg } => match self.registered(ctx).await? {
+            Cmd::Persona { arg } => match caller {
                 Some(user) => self.persona_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Sessions { arg } => match self.registered(ctx).await? {
+            Cmd::Sessions { arg } => match caller {
                 Some(user) => self.sessions_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Loyalty { arg } => match self.registered(ctx).await? {
+            Cmd::Loyalty { arg } => match caller {
                 Some(user) => self.loyalty_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Roast { arg } => match self.registered(ctx).await? {
+            Cmd::Roast { arg } => match caller {
                 Some(user) => self.roast_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
-            Cmd::Roulette { arg } => match self.registered(ctx).await? {
+            Cmd::Roulette { arg } => match caller {
                 Some(user) => self.roulette_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
             Cmd::Awards => self.server_awards(ctx).await,
             Cmd::Help { category } => Ok(self.help_card(ctx.discord_id, category.as_deref())),
             Cmd::Prefix(p) => Ok(self.set_prefix(ctx, p.as_deref().unwrap_or_default()).await?.into()),
-            Cmd::Privacy { set, interactive } => match self.registered(ctx).await? {
+            Cmd::Privacy { set, interactive } => match caller {
                 Some(user) => {
                     let hidden = match (set, interactive) {
                         (Some(h), _) => self.db().set_private(user.id, h).await?,
@@ -1645,15 +1650,15 @@ impl Bot {
                 }
                 None => Ok(login_first()),
             },
-            Cmd::Remove { confirm: false, interactive: true } => match self.db().user_by_discord(ctx.discord_id).await? {
+            Cmd::Remove { confirm: false, interactive: true } => match caller {
                 Some(_) => Ok(remove_confirm_card(ctx.discord_id)),
                 None => Ok(login_first()),
             },
-            Cmd::Remove { confirm: true, .. } => match self.db().user_by_discord(ctx.discord_id).await? {
+            Cmd::Remove { confirm: true, .. } => match caller {
                 Some(user) => Ok(self.run_embed(ctx, user, Cmd::Remove { confirm: true, interactive: false }).await?.into()),
                 None => Ok(login_first()),
             },
-            cmd => match self.registered(ctx).await? {
+            cmd => match caller {
                 Some(user) => Ok(self.run_embed(ctx, user, cmd).await?.into()),
                 None => Ok(login_first()),
             },
@@ -3716,6 +3721,30 @@ pub(crate) mod tests {
         assert_eq!(interaction_guild(&make(None, serde_json::json!({"0": "0"}))?), None);
         assert_eq!(interaction_guild(&make(None, serde_json::json!({"1": "4"}))?), None);
         Ok(())
+    }
+
+    #[test]
+    fn login_modal_defaults_to_keep_and_public_explore_needs_no_account() {
+        let modal = login_modal();
+        let data = modal.data.expect("modal data");
+        let comps = data.components.expect("modal components");
+        let select = comps.iter().find_map(|c| match c {
+            Component::Label(l) => match l.component.as_ref() {
+                Component::SelectMenu(s) if s.custom_id == "keep_token" => Some(s),
+                _ => None,
+            },
+            _ => None,
+        }).expect("keep_token select menu");
+        let opts = select.options.as_ref().expect("options");
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].value, "keep");
+        assert!(opts[0].default);
+        assert_eq!(opts[1].value, "delete");
+        assert!(!opts[1].default);
+
+        assert!(!Cmd::Explore(crate::explore::ExploreCmd::Radio { prompt: "artist:Radiohead".into(), mode: "easy".into() }).requires_account());
+        assert!(!Cmd::Explore(crate::explore::ExploreCmd::Color { hex: "eb743b".into() }).requires_account());
+        assert!(Cmd::Explore(crate::explore::ExploreCmd::Fresh { days: None, arg: String::new() }).requires_account());
     }
 
     #[tokio::test]

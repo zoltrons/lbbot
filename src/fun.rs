@@ -288,9 +288,13 @@ impl Bot {
         let hated = self.db().hated_recordings(user_id).await?;
         let mut scored: Vec<(f64, i32, i64, i64)> = Vec::new();
         let mut mismatched = 0;
+        let mut skipped_hated = 0;
         for (rank, &(track, _, mbid)) in top.iter().enumerate() {
             let Some(mbid) = mbid else { continue };
-            if hated.contains(mbid) { continue; }
+            if hated.contains(mbid) {
+                skipped_hated += 1;
+                continue;
+            }
             let mine = minimum[mbid];
             let Some(&(_, listens)) = pop.get(mbid) else { continue };
             if listens < mine {
@@ -299,7 +303,7 @@ impl Bot {
             }
             scored.push((stats::underrated(rank, mine, listens), track, mine, listens));
         }
-        let missing = top.len() - scored.len() - mismatched;
+        let missing = top.len() - scored.len() - mismatched - skipped_hated;
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let shown = &scored[..scored.len().min(10)];
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.1)).await?;
@@ -602,6 +606,18 @@ mod tests {
         assert!(bot.popularity("recording", &[&recording(1)]).await?.is_empty());
         let recovered = bot.hidden(0, &history, &Opts::default()).await?.build();
         assert!(recovered.description.unwrap().contains("2 of 5 listens"));
+
+        // Hating recording(1) drops it from hidden gems without inflating the "no usable stats" count.
+        let uid = bot.db().upsert_user(8801 + i64::from(std::process::id()), "hidden-hated-tester", "tok").await?;
+        let mut tx = bot.db().0.begin().await?;
+        crate::db::Db::write_feedback(&mut tx, uid, &[(recording(1), -1, 1_700_000_000)]).await?;
+        tx.commit().await?;
+        let filtered = bot.hidden(uid, &history, &Opts::default()).await?.build();
+        let desc = filtered.description.unwrap();
+        assert!(!desc.contains("2 of 5 listens"), "hated track leaked into hidden gems: {desc}");
+        assert!(!filtered.footer.unwrap().text.contains("no usable ListenBrainz stats"));
+        bot.db().delete_user(uid).await?;
+
         let requests = server.await?;
         assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|request| request.1 == "/1/popularity/recording"));
