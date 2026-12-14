@@ -452,10 +452,10 @@ impl Db {
     }
 
     /// Drops the user's stored LB token while keeping their account and listening history.
-    /// When `defer` is true (an import is in flight), clears `keep_token` so `finish_index` deletes it on completion.
+    /// When `defer` is true (an import is in flight), clears `keep_token` so `complete_import` drops it on commit.
     pub async fn clear_stored_token(&self, user_id: i32, defer: bool) -> Result<bool> {
         let rows = if defer {
-            sqlx::query("UPDATE users SET keep_token = FALSE WHERE id = $1 AND (lb_token IS NOT NULL OR keep_token)")
+            sqlx::query("UPDATE users SET keep_token = FALSE WHERE id = $1 AND keep_token")
                 .bind(user_id).execute(&self.0).await?.rows_affected()
         } else {
             sqlx::query("UPDATE users SET lb_token = NULL, keep_token = FALSE WHERE id = $1 AND (lb_token IS NOT NULL OR keep_token)")

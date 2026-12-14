@@ -366,7 +366,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "globalwhoknowsalbum" | "gwa" | "gwka" | "gwab" | "gwkab" | "globalwka" | "globalwkalbum" => wk(Kind::Album, true),
         "globalwhoknowstrack" | "gwt" | "gwkt" | "gwtr" | "gwktr" | "globalwkt" | "globalwktrack" => wk(Kind::Track, true),
         "prefix" => Some(Cmd::Prefix(None)),
-        "privacy" if matches!(rest, "deletetoken" | "forgettoken" | "removetoken") => {
+        "privacy" if rest.eq_ignore_ascii_case("deletetoken") || rest.eq_ignore_ascii_case("forgettoken") || rest.eq_ignore_ascii_case("removetoken") => {
             Some(Cmd::Privacy { set: None, delete_token: true, interactive: false })
         }
         "privacy" => Some(Cmd::Privacy { set: None, delete_token: false, interactive: false }),
@@ -1212,7 +1212,7 @@ impl Bot {
                     client.create_response(i.id, &i.token, &resp).await?;
                     let out = match self.registered(&ctx).await {
                         Ok(Some(user)) => match self.db().toggle_private(user.id).await {
-                            Ok(hidden) => self.privacy_card(ctx.discord_id, hidden, user.lb_token.is_some(), user.keep_token, None),
+                            Ok(hidden) => self.privacy_card(ctx.discord_id, hidden, &user, None),
                             Err(e) => failed(e),
                         },
                         Ok(None) => login_first(),
@@ -1230,9 +1230,7 @@ impl Bot {
                     let out = match self.registered(&ctx).await {
                         Ok(Some(user)) => match self.delete_stored_token(&user).await {
                             Ok(notice) => match (self.db().is_private(user.id).await, self.db().user(user.id).await) {
-                                (Ok(hidden), Ok(fresh)) => self.privacy_card(
-                                    ctx.discord_id, hidden, fresh.lb_token.is_some(), fresh.keep_token, Some(notice),
-                                ),
+                                (Ok(hidden), Ok(fresh)) => self.privacy_card(ctx.discord_id, hidden, &fresh, Some(notice)),
                                 (Err(e), _) | (_, Err(e)) => failed(e),
                             },
                             Err(e) => failed(e),
@@ -1675,7 +1673,7 @@ impl Bot {
                     };
                     if interactive {
                         let fresh = if delete_token { self.db().user(user.id).await? } else { user };
-                        Ok(self.privacy_card(ctx.discord_id, hidden, fresh.lb_token.is_some(), fresh.keep_token, notice))
+                        Ok(self.privacy_card(ctx.discord_id, hidden, &fresh, notice))
                     } else {
                         Ok(reply(if hidden {
                             "You are now hidden from global WhoKnows."
@@ -2509,30 +2507,49 @@ fn parse_help_select(id: &str) -> Option<i64> {
 impl Bot {
     /// Deletes the caller's stored ListenBrainz token without touching their account or listening history.
     async fn delete_stored_token(&self, user: &crate::db::User) -> Result<&'static str> {
-        let guard = self.ingest.claim(user.discord_hash);
-        let defer = !user.indexed || guard.is_none();
-        let had = self.db().clear_stored_token(user.id, defer).await?;
-        drop(guard);
-        Ok(if !had {
-            "No ListenBrainz token is stored on the bot."
-        } else if defer {
+        if let Some(_guard) = self.ingest.claim(user.discord_hash) {
+            let had = self.db().clear_stored_token(user.id, false).await?;
+            return Ok(if had {
+                "Your stored ListenBrainz token has been deleted. Your history is untouched."
+            } else {
+                "No ListenBrainz token is stored on the bot."
+            });
+        }
+        // An import is currently in flight: clear keep_token so complete_import drops lb_token on commit.
+        let changed = self.db().clear_stored_token(user.id, true).await?;
+        // Close the TOCTOU window if the import finished right before keep_token was cleared.
+        if let Some(_guard) = self.ingest.claim(user.discord_hash) {
+            let had = self.db().clear_stored_token(user.id, false).await?;
+            return Ok(if had || changed {
+                "Your stored ListenBrainz token has been deleted. Your history is untouched."
+            } else {
+                "No ListenBrainz token is stored on the bot."
+            });
+        }
+        Ok(if changed {
             "An import is running — your token will be deleted as soon as it finishes."
+        } else if user.lb_token.is_some() {
+            "An import is running — your token is already set to be deleted when it finishes."
         } else {
-            "Your stored ListenBrainz token has been deleted. Your history is untouched."
+            "No ListenBrainz token is stored on the bot."
         })
     }
 
     /// Interactive `/privacy` card showing global WhoKnows visibility and stored-token controls.
-    fn privacy_card(&self, owner: i64, hidden: bool, has_token: bool, keep_token: bool, notice: Option<&str>) -> Out {
+    fn privacy_card(&self, owner: i64, hidden: bool, user: &crate::db::User, notice: Option<&str>) -> Out {
+        let has_token = user.lb_token.is_some();
+        let importing = self.ingest.is_busy(user.discord_hash);
         let (status, button_label, style) = if hidden {
             ("Global WhoKnows: **hidden**.", "Show me in global WhoKnows", ButtonStyle::Primary)
         } else {
             ("Global WhoKnows: **visible**.", "Hide me from global WhoKnows", ButtonStyle::Secondary)
         };
-        let token_status = if has_token && keep_token {
+        let token_status = if has_token && user.keep_token {
             "Saved token: **encrypted** (for `,update full` & faster limits)."
-        } else if has_token {
+        } else if has_token && importing {
             "Saved token: **deleting after current import**."
+        } else if has_token {
+            "Saved token: **kept for import retry**."
         } else {
             "Saved token: **none**."
         };
@@ -2555,7 +2572,7 @@ impl Bot {
             style,
             url: None,
         })];
-        if has_token && keep_token {
+        if has_token && (user.keep_token || !importing) {
             buttons.push(Component::Button(Button {
                 custom_id: Some(format!("deltok:{owner}")),
                 disabled: false,
@@ -3668,6 +3685,7 @@ pub(crate) mod tests {
         assert_eq!(parse_slash(&data("privacy", Vec::new())), Some(Cmd::Privacy { set: None, delete_token: false, interactive: true }));
         assert_eq!(parse_text("deletetoken", ""), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
         assert_eq!(parse_text("forgettoken", ""), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
+        assert_eq!(parse_text("privacy", "DeleteToken"), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
         assert_eq!(parse_slash(&data("remove", Vec::new())), Some(Cmd::Remove { confirm: false, interactive: true }));
         assert_eq!(parse_remove_button("rm:confirm:42"), Some(("confirm", 42)));
         assert_eq!(parse_remove_button("rm:cancel:42"), Some(("cancel", 42)));
@@ -3863,15 +3881,29 @@ pub(crate) mod tests {
             let reply = bot.run_text(&registered_dm, DEFAULT_PREFIX, cmd).await.0.embed.description.unwrap();
             assert!(reply.contains("only work") || reply.contains("only compares") || reply.contains("only lists"), "{reply}");
         }
-        // Deleting stored token while unindexed defers deletion until finish_index; once indexed it clears immediately.
+        // 1) Active import holding the busy guard: defers deletion until finish_index; a second call reports already scheduled.
+        let user_row = bot.db().user(u).await?;
+        let active_guard = bot.ingest.claim(user_row.discord_hash).expect("claim active import");
         let deferred = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
         assert!(deferred.contains("as soon as it finishes"), "{deferred}");
+        let deferred_again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        assert!(deferred_again.contains("already set to be deleted"), "{deferred_again}");
         let mid = bot.db().user(u).await?;
         assert!(mid.lb_token.is_some() && !mid.keep_token);
+        drop(active_guard);
         bot.db().finish_index(u).await?;
         assert!(bot.db().user(u).await?.lb_token.is_none());
 
-        // Re-store token on indexed user, then delete immediately via `,deletetoken` without losing the account.
+        // 2) Failed/idle unindexed import with keep_token=false: deletes immediately and shows Delete button on /privacy before deletion.
+        let u_retry = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok-retry", false).await?;
+        let retry_card = bot.run(&registered_dm, Cmd::Privacy { set: None, delete_token: false, interactive: true }).await?;
+        assert!(retry_card.embed.description.as_deref().unwrap_or_default().contains("kept for import retry"));
+        assert_eq!(match &retry_card.components[0] { Component::ActionRow(r) => r.components.len(), _ => 0 }, 2);
+        let cleared_retry = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        assert!(cleared_retry.contains("has been deleted"), "{cleared_retry}");
+        assert!(bot.db().user(u_retry).await?.lb_token.is_none());
+
+        // 3) Indexed user with keep_token=true: deletes immediately without losing the account.
         let u2 = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok2", true).await?;
         bot.db().finish_index(u2).await?;
         assert!(bot.db().user(u2).await?.lb_token.is_some());
