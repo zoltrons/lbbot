@@ -1122,6 +1122,61 @@ impl Db {
         Ok(())
     }
 
+    /// Store recording love/hate feedback and pinned recordings extracted from an export ZIP.
+    pub async fn write_feedback_and_pins(
+        tx: &mut Tx<'_>, user_id: i32, feedback: &[(String, i16, i64)], pins: &[(Option<String>, Option<String>, i64, i64)],
+    ) -> Result<()> {
+        if !feedback.is_empty() {
+            let mut dedup: std::collections::BTreeMap<&str, (i16, i64)> = Default::default();
+            for (rec, score, created) in feedback {
+                dedup.entry(rec.as_str())
+                    .and_modify(|cur| if *created >= cur.1 { *cur = (*score, *created); })
+                    .or_insert((*score, *created));
+            }
+            let recs: Vec<&str> = dedup.keys().copied().collect();
+            let scores: Vec<i16> = dedup.values().map(|v| v.0).collect();
+            let created: Vec<i64> = dedup.values().map(|v| v.1).collect();
+            sqlx::query(
+                "INSERT INTO user_feedback (user_id, recording, score, created)
+                 SELECT $1, r::uuid, s, c FROM unnest($2::text[], $3::smallint[], $4::bigint[]) AS x(r, s, c)
+                 ON CONFLICT (user_id, recording) DO UPDATE SET score = EXCLUDED.score, created = EXCLUDED.created",
+            )
+            .bind(user_id).bind(&recs).bind(&scores).bind(&created).execute(&mut **tx).await?;
+        }
+        if !pins.is_empty() {
+            let mut dedup: std::collections::BTreeMap<i64, (Option<&str>, Option<&str>, i64)> = Default::default();
+            for (rec, blurb, created, until) in pins {
+                dedup.insert(*created, (rec.as_deref(), blurb.as_deref(), *until));
+            }
+            let created: Vec<i64> = dedup.keys().copied().collect();
+            let recs: Vec<Option<&str>> = dedup.values().map(|v| v.0).collect();
+            let blurbs: Vec<Option<&str>> = dedup.values().map(|v| v.1).collect();
+            let untils: Vec<i64> = dedup.values().map(|v| v.2).collect();
+            sqlx::query(
+                "INSERT INTO user_pins (user_id, recording, blurb, created, pinned_until)
+                 SELECT $1, r::uuid, b, c, u FROM unnest($2::text[], $3::text[], $4::bigint[], $5::bigint[]) AS x(r, b, c, u)
+                 ON CONFLICT (user_id, created) DO UPDATE SET recording = EXCLUDED.recording, blurb = EXCLUDED.blurb, pinned_until = EXCLUDED.pinned_until",
+            )
+            .bind(user_id).bind(&recs).bind(&blurbs).bind(&created).bind(&untils).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    /// Lowercased recording MBIDs explicitly hated (`score = -1`) by this user.
+    pub async fn hated_recordings(&self, user_id: i32) -> Result<HashSet<String>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT recording::text FROM user_feedback WHERE user_id = $1 AND score = -1",
+        ).bind(user_id).fetch_all(&self.0).await?;
+        Ok(rows.into_iter().map(|s| s.to_ascii_lowercase()).collect())
+    }
+
+    /// Stored feedback score (`1` = love, `-1` = hate) for one recording, if imported.
+    pub async fn stored_feedback(&self, user_id: i32, recording_mbid: &str) -> Result<Option<i16>> {
+        Ok(sqlx::query_scalar(
+            "SELECT score FROM user_feedback WHERE user_id = $1 AND recording = $2::uuid",
+        ).bind(user_id).bind(recording_mbid).fetch_optional(&self.0).await?)
+    }
+
     #[cfg(test)]
     pub async fn finish_index(&self, user_id: i32) -> Result<()> {
         let mut tx = self.0.begin().await?;
@@ -2283,6 +2338,8 @@ async fn bump<S: std::hash::BuildHasher>(
 }
 
 async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
+    sqlx::query("DELETE FROM user_pins WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM user_feedback WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_recording_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_tracks WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_albums WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;

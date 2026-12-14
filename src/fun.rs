@@ -60,9 +60,17 @@ fn percent(part: f64, whole: f64) -> f64 {
 
 impl Bot {
     /// Alistral's overdue radio as a list: what you played often and, at your usual pace, should have played again.
-    pub(crate) async fn overdue(&self, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
+    pub(crate) async fn overdue(&self, user_id: i32, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
         let kind = o.kind.unwrap_or(Kind::Track);
-        let rows = stats::overdue(&h.entries, h.key(kind), now(), OVERDUE_MIN_PLAYS);
+        let mut rows = stats::overdue(&h.entries, h.key(kind), now(), OVERDUE_MIN_PLAYS);
+        if kind == Kind::Track && !rows.is_empty() {
+            let hated = self.db().hated_recordings(user_id).await?;
+            if !hated.is_empty() {
+                let ids: Vec<i32> = rows.iter().take(40).map(|r| r.0).collect();
+                let facts = self.db().track_facts(&ids).await?;
+                rows.retain(|r| facts.get(&r.0).and_then(|f| f.mbid.as_deref()).is_none_or(|m| !hated.contains(m)));
+            }
+        }
         let shown = &rows[..rows.len().min(10)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(k, factor, last, gap)| {
@@ -235,7 +243,7 @@ impl Bot {
     }
 
     /// Alistral's underrated radio as a list: your tracks scored by your rank and your share of all LB listens.
-    pub(crate) async fn hidden(&self, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
+    pub(crate) async fn hidden(&self, user_id: i32, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
         let (from, label) = since(o, None, "all time");
         let period = stats::top(stats::range(&h.entries, from, i64::MAX), |e| Some(e.recording_key()));
         let candidates: Vec<i32> = period.iter().map(|t| t.0).collect();
@@ -277,10 +285,12 @@ impl Bot {
             Some((mbid, mine_by_mbid.get(mbid).copied().unwrap_or(plays)))
         }).collect();
         let (pop, popularity_incomplete) = self.popularity_with_minimum("recording", &mbids, &minimum).await?;
+        let hated = self.db().hated_recordings(user_id).await?;
         let mut scored: Vec<(f64, i32, i64, i64)> = Vec::new();
         let mut mismatched = 0;
         for (rank, &(track, _, mbid)) in top.iter().enumerate() {
             let Some(mbid) = mbid else { continue };
+            if hated.contains(mbid) { continue; }
             let mine = minimum[mbid];
             let Some(&(_, listens)) = pop.get(mbid) else { continue };
             if listens < mine {
@@ -565,32 +575,32 @@ mod tests {
             bot.popularity_cache.insert(("recording", recording(i)),
                 (std::time::Instant::now(), crate::bot::CachedPopularity { counts: Some((1, 1)), checked_below_minimum: false }));
         }
-        let embed = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        let embed = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(0, &history, &Opts::default())).await??.build();
         assert!(embed.description.unwrap().contains("2 of 10 listens"));
         assert!(embed.footer.unwrap().text.contains("fewer listens than you have for 1 track"));
         assert_eq!(bot.popularity("recording", &[&recording(0)]).await?[&recording(0)], (1, 10));
-        let repeated = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        let repeated = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(0, &history, &Opts::default())).await??.build();
         assert!(repeated.footer.unwrap().text.contains("fewer listens than you have for 1 track"));
 
         let key = ("recording", recording(1));
         let (at, entry) = bot.popularity_cache.get(&key).unwrap();
         bot.popularity_cache.insert(key.clone(), (at - std::time::Duration::from_secs(61), entry));
-        let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(0, &history, &Opts::default())).await??.build();
         assert!(partial.description.unwrap().contains("2 of 10 listens"));
         assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
         bot.popularity_cache.invalidate(&key);
-        let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(0, &history, &Opts::default())).await??.build();
         assert!(partial.description.unwrap().contains("2 of 10 listens"));
         assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
 
         bot.popularity_cache.insert(key.clone(),
             (std::time::Instant::now(), crate::bot::CachedPopularity { counts: None, checked_below_minimum: false }));
-        let recent = bot.hidden(&history, &Opts::default()).await?.build();
+        let recent = bot.hidden(0, &history, &Opts::default()).await?.build();
         assert!(recent.footer.unwrap().text.contains("1 of your top 200 tracks have no usable ListenBrainz stats"));
         let (at, entry) = bot.popularity_cache.get(&key).unwrap();
         bot.popularity_cache.insert(key.clone(), (at - std::time::Duration::from_secs(61), entry));
         assert!(bot.popularity("recording", &[&recording(1)]).await?.is_empty());
-        let recovered = bot.hidden(&history, &Opts::default()).await?.build();
+        let recovered = bot.hidden(0, &history, &Opts::default()).await?.build();
         assert!(recovered.description.unwrap().contains("2 of 5 listens"));
         let requests = server.await?;
         assert_eq!(requests.len(), 4);

@@ -569,13 +569,13 @@ impl Bot {
                 let (from, label) = since(&o, Some(30), "month");
                 self.receipt(&h, user, from, &label).await?
             }
-            Hc::Overdue => self.overdue(&h, &o).await?,
+            Hc::Overdue => self.overdue(user.id, &h, &o).await?,
             Hc::Comebacks => self.comebacks(&h, &o).await?,
             Hc::OnThisDay => self.on_this_day(&h).await?,
             Hc::Movers => self.movers(&h, &o).await?,
             Hc::Growth => return self.growth(ctx, user, &h, arg, note).await,
             Hc::Obsessions => self.obsessions(&h).await?,
-            Hc::Hidden => self.hidden(&h, &o).await?,
+            Hc::Hidden => self.hidden(user.id, &h, &o).await?,
             Hc::Obscurity => self.obscurity(ctx, user, &h, &o).await?,
             Hc::Decades => return self.decades(ctx, &h, &o, note).await,
             Hc::ListeningTime => self.listening_time(&h, &o).await?,

@@ -303,8 +303,8 @@ impl Ingest {
         let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(&token, export_id, user_id))
             .await.context("export download exceeded its time budget")??;
         self.set_phase(user_id, Phase::Reading);
-        let mut entries = match self.import_archive(archive).await {
-            Ok(entries) => entries,
+        let (mut entries, feedback, pins) = match self.import_archive(archive).await {
+            Ok(data) => data,
             Err(error) if error.is::<InvalidExport>() => {
                 self.db.set_export_id(user_id, None).await?;
                 return Err(error);
@@ -330,6 +330,7 @@ impl Ingest {
         // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
         let mut tx = self.db.begin_import(user_id).await?;
         let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
+        Db::write_feedback_and_pins(&mut tx, user_id, &feedback, &pins).await?;
         Db::complete_import(&mut tx, user_id, verified_boundary).await?;
         tx.commit().await?;
         Ok(Some(total))
@@ -706,32 +707,37 @@ impl Ingest {
         unreachable!("last attempt returns")
     }
 
-    async fn import_archive(&self, archive: std::fs::File) -> Result<Vec<Entry>> {
+    async fn import_archive(
+        &self, archive: std::fs::File,
+    ) -> Result<(Vec<Entry>, Vec<ExportFeedback>, Vec<ExportPin>)> {
         let (sender, mut receiver) = mpsc::channel::<Vec<Listen>>(2);
         let reader = tokio::task::spawn_blocking(move || read_export(archive, sender));
         let mut entries = Vec::new();
         while let Some(batch) = receiver.recv().await {
             entries.extend(self.db.intern(&batch).await?);
         }
-        if let Err(error) = reader.await? {
-            use std::io::{Error as IoError, ErrorKind};
-            use zip::result::ZipError;
+        let (feedback, pins) = match reader.await? {
+            Ok(extras) => extras,
+            Err(error) => {
+                use std::io::{Error as IoError, ErrorKind};
+                use zip::result::ZipError;
 
-            let zip = error.downcast_ref::<ZipError>();
-            let io = match zip {
-                Some(ZipError::Io(error)) => Some(error),
-                _ => error.downcast_ref::<IoError>(),
-            };
-            if matches!(zip, Some(ZipError::InvalidArchive(_)))
-                || io.is_some_and(|e| matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof))
-                || error.is::<serde_json::Error>() || error.is::<std::num::ParseIntError>()
-            {
-                return Err(error.context(InvalidExport));
+                let zip = error.downcast_ref::<ZipError>();
+                let io = match zip {
+                    Some(ZipError::Io(error)) => Some(error),
+                    _ => error.downcast_ref::<IoError>(),
+                };
+                if matches!(zip, Some(ZipError::InvalidArchive(_)))
+                    || io.is_some_and(|e| matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof))
+                    || error.is::<serde_json::Error>() || error.is::<std::num::ParseIntError>()
+                {
+                    return Err(error.context(InvalidExport));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         entries.sort_by_key(|e| e.ts);
-        Ok(entries)
+        Ok((entries, feedback, pins))
     }
 }
 
@@ -931,8 +937,12 @@ fn secs_until_refresh(now: u64) -> u64 {
     [6, 14, 30].iter().map(|h| today + h * 3600).find(|&t| t > now).expect("06:00 tomorrow is later") - now
 }
 
-fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<()> {
+type ExportFeedback = (String, i16, i64);
+type ExportPin = (Option<String>, Option<String>, i64, i64);
+
+fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<(Vec<ExportFeedback>, Vec<ExportPin>)> {
     const MAX_EXPORT_ENTRIES: usize = 10_000;
+    const MAX_EXTRA_BYTES: u64 = 64 << 20;
     let mut zip = zip::ZipArchive::new(file)?;
     if zip.len() > MAX_EXPORT_ENTRIES {
         return Err(anyhow::anyhow!("export archive has too many entries").context(InvalidExport));
@@ -940,6 +950,8 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
     let mut batch = Vec::with_capacity(5000);
     let mut months = Vec::new();
     let mut seen_months = foldhash::HashSet::default();
+    let mut feedback_idx = None;
+    let mut pins_idx = None;
     for i in 0..zip.len() {
         let file = zip.by_index(i)?;
         let name = file.name()?;
@@ -951,6 +963,10 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
                 return Err(anyhow::anyhow!("duplicate month in export archive").context(InvalidExport));
             }
             months.push((key, i));
+        } else if name == "feedback.jsonl" {
+            feedback_idx = Some(i);
+        } else if name == "pinned_recording.jsonl" {
+            pins_idx = Some(i);
         }
     }
     months.sort_unstable();
@@ -988,7 +1004,54 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
     if !batch.is_empty() {
         tx.blocking_send(batch).context("receiver gone")?;
     }
-    Ok(())
+    let mut feedback = Vec::new();
+    if let Some(i) = feedback_idx {
+        let file = zip.by_index(i)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line = Vec::new();
+        let mut extra_bytes = 0u64;
+        loop {
+            line.clear();
+            let bytes = (&mut reader).take(65_537).read_until(b'\n', &mut line)?;
+            if bytes == 0 { break; }
+            extra_bytes += bytes as u64;
+            if bytes > 65_536 || extra_bytes > MAX_EXTRA_BYTES { break; }
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
+                let score = v["score"].as_i64().unwrap_or(0);
+                if (score == 1 || score == -1)
+                    && let Some(rec) = crate::names::uuid(&v["recording_mbid"])
+                {
+                    feedback.push((rec, score as i16, v["created"].as_i64().unwrap_or(0)));
+                }
+            }
+        }
+    }
+    let mut pins = Vec::new();
+    if let Some(i) = pins_idx {
+        let file = zip.by_index(i)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line = Vec::new();
+        let mut extra_bytes = 0u64;
+        loop {
+            line.clear();
+            let bytes = (&mut reader).take(65_537).read_until(b'\n', &mut line)?;
+            if bytes == 0 { break; }
+            extra_bytes += bytes as u64;
+            if bytes > 65_536 || extra_bytes > MAX_EXTRA_BYTES { break; }
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
+                let created = v["created"].as_i64().unwrap_or(0);
+                if created > 0 {
+                    let rec = crate::names::uuid(&v["recording_mbid"]);
+                    let blurb = v["blurb_content"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(280).collect());
+                    let until = v["pinned_until"].as_i64().unwrap_or(0);
+                    pins.push((rec, blurb, created, until));
+                }
+            }
+        }
+    }
+    Ok((feedback, pins))
 }
 
 fn new_export_file() -> Result<std::fs::File> {
@@ -1526,9 +1589,10 @@ mod tests {
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(409, "real-export", "token").await?;
         let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
-        let entries = ingest.import_archive(std::fs::File::open(zip)?).await?;
+        let (entries, feedback, pins) = ingest.import_archive(std::fs::File::open(zip)?).await?;
         let mut tx = db.begin_import(id).await?;
         crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
+        crate::db::Db::write_feedback_and_pins(&mut tx, id, &feedback, &pins).await?;
         tx.commit().await?;
         let user = db.user(id).await?;
         println!("rows {} counted {} skipped {} duplicates {}", user.stored_rows(), user.listens, user.skipped, user.duplicates);
@@ -1918,11 +1982,16 @@ mod tests {
     fn read_export_reads_all_listen_files() {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let line = |ts: u32| format!(r#"{{"listened_at":{ts}.0,"track_metadata":{{"artist_name":"A","track_name":"T{ts}"}}}}"#);
+        let fb = r#"{"recording_mbid":"5da64f24-f9a1-4800-aaee-000000000901","score":1,"created":1700000000}
+{"recording_mbid":"5da64f24-f9a1-4800-aaee-000000000902","score":-1,"created":1700000001}
+{"not_valid_feedback":true}"#;
+        let pin = r#"{"recording_mbid":"5da64f24-f9a1-4800-aaee-000000000903","blurb_content":"On repeat!","created":1700000002,"pinned_until":1700604802}"#;
         for (name, body) in [
             ("user.json", "{}".to_owned()),
             ("listens/2024/1.jsonl", format!("{}\n{}\n", line(1), line(2))),
             ("listens/2025/12.jsonl", format!("{}\n\n", line(3))),
-            ("feedback.jsonl", line(9)),
+            ("feedback.jsonl", fb.to_owned()),
+            ("pinned_recording.jsonl", pin.to_owned()),
         ] {
             zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
             zip.write_all(body.as_bytes()).unwrap();
@@ -1930,12 +1999,17 @@ mod tests {
         let archive = zip.finish().unwrap().into_inner();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        super::read_export(std::io::Cursor::new(archive), tx).unwrap();
+        let (feedback, pins) = super::read_export(std::io::Cursor::new(archive), tx).unwrap();
         let mut ts = Vec::new();
         while let Ok(batch) = rx.try_recv() {
             ts.extend(batch.into_iter().map(|l| l.listened_at as i64));
         }
         assert_eq!(ts, [1, 2, 3]);
+        assert_eq!(feedback.len(), 2);
+        assert_eq!(feedback[0].1, 1);
+        assert_eq!(feedback[1].1, -1);
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].1.as_deref(), Some("On repeat!"));
     }
 
     #[test]

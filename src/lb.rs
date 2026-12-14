@@ -64,6 +64,29 @@ pub struct Listen {
     pub track_metadata: TrackMetadata,
 }
 
+/// One ListenBrainz recording feedback entry (score: `1` = love, `-1` = hate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackItem {
+    pub recording_mbid: Option<String>,
+    pub recording_msid: Option<String>,
+    pub score: i8,
+    pub created: i64,
+    pub artist_name: Option<String>,
+    pub track_name: Option<String>,
+}
+
+/// One ListenBrainz pinned recording (with optional personal blurb).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedRecording {
+    pub recording_mbid: Option<String>,
+    pub recording_msid: Option<String>,
+    pub blurb: Option<String>,
+    pub created: i64,
+    pub pinned_until: i64,
+    pub artist_name: Option<String>,
+    pub track_name: Option<String>,
+}
+
 /// Canonical names, so the same song gets the same key for every user (see `From<RawMetadata>`): the main
 /// artist only, the MusicBrainz track title, no feat./remaster/deluxe suffixes. Raw names are not stored.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -976,6 +999,32 @@ impl Lb {
         Ok(body.as_array().into_iter().flatten().find_map(|rg| cover_url(&rg["release_group"])))
     }
 
+    /// Public ListenBrainz love (`score = Some(1)`) or hate (`score = Some(-1)`) feedback for a user.
+    pub async fn user_feedback(&self, user: &str, score: Option<i8>, count: i64, offset: i64) -> Result<Vec<FeedbackItem>> {
+        let mut url = self.url(&["1", "feedback", "user", user, "get-feedback"], &[("count", count), ("offset", offset)]);
+        url.query_pairs_mut().append_pair("metadata", "true");
+        if let Some(s) = score {
+            url.query_pairs_mut().append_pair("score", &s.to_string());
+        }
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        Ok(body["feedback"].as_array().into_iter().flatten().map(parse_feedback_item).collect())
+    }
+
+    /// Currently active pinned recording for a user (`None` when nothing is pinned).
+    pub async fn current_pin(&self, user: &str) -> Result<Option<PinnedRecording>> {
+        let req = self.req(Method::GET, &["1", user, "pins", "current"], None);
+        let body = self.json(req, Prio::Command).await?;
+        let pin = &body["pinned_recording"];
+        Ok((!pin.is_null() && pin.is_object()).then(|| parse_pin(pin)))
+    }
+
+    /// Pin history (active and past) for a user, newest first.
+    pub async fn user_pins(&self, user: &str, count: i64) -> Result<Vec<PinnedRecording>> {
+        let req = self.req_query(Method::GET, &["1", user, "pins"], &[("count", count)], None);
+        let body = self.json(req, Prio::Command).await?;
+        Ok(body["pinned_recordings"].as_array().into_iter().flatten().map(parse_pin).collect())
+    }
+
     async fn exports(&self, token: &str) -> Result<Vec<Export>> {
         let list = self.json(self.req(Method::GET, &["1", "export", "list"], Some(token)), Prio::Background).await?;
         Ok(serde_json::from_value(list)?)
@@ -1380,6 +1429,31 @@ pub fn profile_url(user: &str) -> String {
     let mut url = Url::parse("https://listenbrainz.org").expect("static url");
     url.path_segments_mut().expect("has path").extend(["user", user, ""]);
     url.into()
+}
+
+fn parse_feedback_item(v: &Value) -> FeedbackItem {
+    let meta = &v["track_metadata"];
+    FeedbackItem {
+        recording_mbid: uuid(&v["recording_mbid"]),
+        recording_msid: uuid(&v["recording_msid"]),
+        score: v["score"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
+        created: v["created"].as_i64().unwrap_or(0),
+        artist_name: meta["artist_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        track_name: meta["track_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+    }
+}
+
+fn parse_pin(v: &Value) -> PinnedRecording {
+    let meta = &v["track_metadata"];
+    PinnedRecording {
+        recording_mbid: uuid(&v["recording_mbid"]),
+        recording_msid: uuid(&v["recording_msid"]),
+        blurb: v["blurb_content"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        created: v["created"].as_i64().unwrap_or(0),
+        pinned_until: v["pinned_until"].as_i64().unwrap_or(0),
+        artist_name: meta["artist_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        track_name: meta["track_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+    }
 }
 
 #[cfg(test)]

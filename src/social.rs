@@ -41,6 +41,13 @@ fn listen_line(title: &str, artist: &str, at: i64) -> String {
     format!("**{}** — {} · {}", escape(title), escape(artist), ago(at))
 }
 
+fn format_pin_line(pin: &crate::lb::PinnedRecording) -> String {
+    let track = pin.track_name.as_deref().unwrap_or("Unknown track");
+    let artist = pin.artist_name.as_deref().unwrap_or("Unknown artist");
+    let blurb = pin.blurb.as_deref().map(|b| format!("\n> {}", escape(b))).unwrap_or_default();
+    format!("\n📌 **Pinned:** **{}** — {}{blurb}", escape(track), escape(artist))
+}
+
 fn kind_code(kind: Kind) -> char {
     match kind {
         Kind::Artist => 'a',
@@ -823,6 +830,9 @@ impl Bot {
                 .join(", ");
             lines.push(format!("\n**Top artists**\n{list}"));
         }
+        if let Ok(Some(pin)) = self.ingest.lb.current_pin(&user.lb_name).await {
+            lines.push(format_pin_line(&pin));
+        }
         let e = EmbedBuilder::new()
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Profile · {name}")).url(crate::lb::profile_url(&user.lb_name)))
@@ -834,7 +844,11 @@ impl Bot {
 
     /// `,profile rob` for someone who isn't on the bot: their ListenBrainz count and all-time top artists.
     async fn profile_live(&self, lb_name: &str) -> Result<Out> {
-        let (total, top) = tokio::join!(self.outsider(lb_name), self.ingest.lb.top_stats(lb_name, "artists", "all_time", 3));
+        let (total, top, pin) = tokio::join!(
+            self.outsider(lb_name),
+            self.ingest.lb.top_stats(lb_name, "artists", "all_time", 3),
+            self.ingest.lb.current_pin(lb_name),
+        );
         let total = match total? {
             Ok(n) => n,
             Err(e) => return Ok(e.into()),
@@ -846,6 +860,9 @@ impl Bot {
             let list: Vec<String> = top.iter().map(|(_, artist, n)| format!("**{}** ({})", escape(artist), count(*n, "play"))).collect();
             lines.push(format!("\n**Top artists**\n{}", list.join(", ")));
         }
+        if let Ok(Some(pin)) = pin {
+            lines.push(format_pin_line(&pin));
+        }
         let e = EmbedBuilder::new()
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Profile · {lb_name}")).url(crate::lb::profile_url(lb_name)))
@@ -853,6 +870,82 @@ impl Bot {
             .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {lb_name}")))
             .build();
         Ok(with_note(e, Some(OUTSIDER_STATS_NOTE)).into())
+    }
+
+    /// `,loved` / `,hated` — public ListenBrainz love/hate recording feedback.
+    pub(crate) async fn feedback_cmd(&self, ctx: &Ctx, caller: &User, score: i8, arg: &str) -> Result<Out> {
+        let (target_id, rest) = extract_mention(arg);
+        let (lb_name, display) = match (target_id, lb_user(&rest)) {
+            (None, Some(lb)) => (lb.clone(), lb),
+            (target, _) => match self.resolve_target(ctx, caller, target).await? {
+                Ok((u, name, _)) => (u.lb_name, name),
+                Err(e) => return Ok(e.into()),
+            },
+        };
+        let items = match self.ingest.lb.user_feedback(&lb_name, Some(score), 15, 0).await {
+            Ok(v) => v,
+            Err(e) if crate::lb::not_found(&e) => {
+                return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(&lb_name))).into());
+            }
+            Err(e) => return Err(e),
+        };
+        let (icon, word) = if score > 0 { ("❤️", "Loved tracks") } else { ("💔", "Hated tracks") };
+        if items.is_empty() {
+            return Ok(reply(format!("No {} on ListenBrainz for **{}**.", word.to_lowercase(), escape(&display))).into());
+        }
+        let lines = items.iter().map(|f| {
+            let track = f.track_name.as_deref().unwrap_or("Unknown track");
+            let artist = f.artist_name.as_deref().unwrap_or("Unknown artist");
+            let title = match f.recording_mbid.as_deref() {
+                Some(mbid) => format!("[{}]({})", link_text(track), crate::lb::page_url("track", mbid)),
+                None => escape(track),
+            };
+            format!("**{title}** — {} · {}", escape(artist), ago(f.created))
+        });
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("{icon} {word} · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .description(numbered(lines))
+            .footer(EmbedFooterBuilder::new("Straight from ListenBrainz recording feedback"))
+            .build();
+        Ok(e.into())
+    }
+
+    /// `,pins` — active pinned recording (with personal blurb) and pin history from ListenBrainz.
+    pub(crate) async fn pins_cmd(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
+        let (target_id, rest) = extract_mention(arg);
+        let (lb_name, display) = match (target_id, lb_user(&rest)) {
+            (None, Some(lb)) => (lb.clone(), lb),
+            (target, _) => match self.resolve_target(ctx, caller, target).await? {
+                Ok((u, name, _)) => (u.lb_name, name),
+                Err(e) => return Ok(e.into()),
+            },
+        };
+        let pins = match self.ingest.lb.user_pins(&lb_name, 10).await {
+            Ok(v) => v,
+            Err(e) if crate::lb::not_found(&e) => {
+                return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(&lb_name))).into());
+            }
+            Err(e) => return Err(e),
+        };
+        if pins.is_empty() {
+            return Ok(reply(format!("**{}** hasn't pinned any recordings on ListenBrainz yet.", escape(&display))).into());
+        }
+        let current_ts = now();
+        let lines = pins.iter().map(|p| {
+            let track = p.track_name.as_deref().unwrap_or("Unknown track");
+            let artist = p.artist_name.as_deref().unwrap_or("Unknown artist");
+            let active = if p.pinned_until > current_ts { " *(pinned now)*" } else { "" };
+            let blurb = p.blurb.as_deref().map(|b| format!("\n> {}", escape(b))).unwrap_or_default();
+            format!("**{}** — {}{active} · {}{blurb}", escape(track), escape(artist), ago(p.created))
+        });
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("📌 Pinned recordings · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .description(numbered(lines))
+            .footer(EmbedFooterBuilder::new("ListenBrainz pinned recordings"))
+            .build();
+        Ok(e.into())
     }
 
     /// A ListenBrainz user who may not be on the bot (`,np rob`): their listen count, or the reply when no such

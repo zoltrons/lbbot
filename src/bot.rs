@@ -112,6 +112,8 @@ enum Cmd {
     Info { kind: Kind, query: Option<String> },
     Plays { kind: Kind, list: Option<Kind>, query: Option<String>, period: String },
     Profile { arg: String },
+    Feedback { score: i8, arg: String },
+    Pins { arg: String },
     Crowns { arg: String },
     CrownLeaderboard,
     ServerTop { kind: Kind, arg: String },
@@ -331,6 +333,9 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "artistplays" | "ap" => breakdown(Kind::Artist, None),
         "albumplays" | "alp" | "abp" => breakdown(Kind::Album, None),
         "profile" | "user" | "stats" => Some(Cmd::Profile { arg: rest.to_owned() }),
+        "loved" | "love" | "likes" => Some(Cmd::Feedback { score: 1, arg: rest.to_owned() }),
+        "hated" | "hate" | "dislikes" => Some(Cmd::Feedback { score: -1, arg: rest.to_owned() }),
+        "pins" | "pin" | "pinned" => Some(Cmd::Pins { arg: rest.to_owned() }),
         "crowns" | "cw" => Some(Cmd::Crowns { arg: rest.to_owned() }),
         "crownleaderboard" | "clb" | "crownlb" => Some(Cmd::CrownLeaderboard),
         "serverartists" | "sa" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: rest.to_owned() }),
@@ -404,6 +409,12 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .option(SubCommandBuilder::new("album", "Your play count for an album").option(query("Artist - Album")).option(period()))
             .build(),
         cmd("profile", "Overview of a listening profile").option(target_user()).option(lb_user()).build(),
+        cmd("feedback", "Loved or hated tracks from ListenBrainz")
+            .option(StringBuilder::new("kind", "Loved or hated").required(false).choices([("Loved ❤️", "loved"), ("Hated 💔", "hated")]))
+            .option(target_user())
+            .option(lb_user())
+            .build(),
+        cmd("pins", "Currently pinned track and pin history on ListenBrainz").option(target_user()).option(lb_user()).build(),
         cmd("wk", "Who listens to an artist in this server").option(query("Artist")).build(),
         cmd("wkalbum", "Who listens to an album in this server").option(query("Artist - Album")).build(),
         cmd("wktrack", "Who listens to a track in this server").option(query("Artist - Track")).build(),
@@ -655,6 +666,11 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
             Some(Cmd::Plays { kind, list: None, query, period })
         }
         "profile" => Some(Cmd::Profile { arg: user_and_lb(&data.options) }),
+        "feedback" => Some(Cmd::Feedback {
+            score: if string("kind").as_deref() == Some("hated") { -1 } else { 1 },
+            arg: user_and_lb(&data.options),
+        }),
+        "pins" => Some(Cmd::Pins { arg: user_and_lb(&data.options) }),
         "crowns" => Some(Cmd::Crowns { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
         "crownleaderboard" => Some(Cmd::CrownLeaderboard),
         "server" => {
@@ -1484,6 +1500,14 @@ impl Bot {
                 Some(user) => self.profile(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
+            Cmd::Feedback { score, arg } => match self.registered(ctx).await? {
+                Some(user) => self.feedback_cmd(ctx, &user, score, &arg).await,
+                None => Ok(login_first()),
+            },
+            Cmd::Pins { arg } => match self.registered(ctx).await? {
+                Some(user) => self.pins_cmd(ctx, &user, &arg).await,
+                None => Ok(login_first()),
+            },
             Cmd::Crowns { arg } => match self.registered(ctx).await? {
                 Some(user) => self.crowns(ctx, &user, &arg).await,
                 None => Ok(login_first()),
@@ -1645,7 +1669,22 @@ impl Bot {
             (art, accent)
         };
         let (plays, artist_id, (art, accent)) = tokio::join!(plays, artist_id_fut, art);
-        let desc = np_text(&t.track_name, &t.artist_name, album, art.url.as_deref(), played_at);
+        let badge = match (&user, crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone())) {
+            (Some(u), Some(rec)) => match self.db().stored_feedback(u.id, &rec).await.ok().flatten() {
+                Some(1) => " ❤️",
+                Some(-1) => " 💔",
+                _ => "",
+            },
+            _ => "",
+        };
+        let mut desc = np_text(&t.track_name, &t.artist_name, album, art.url.as_deref(), played_at);
+        if !badge.is_empty() {
+            if let Some(pos) = desc.find('\n') {
+                desc.insert_str(pos, badge);
+            } else {
+                desc.push_str(badge);
+            }
+        }
         let author = format!("{} · {name}", if played_at.is_none() { "Now playing" } else { "Last played" });
         let embed = EmbedBuilder::new()
             .color(accent)
@@ -1777,7 +1816,7 @@ impl Bot {
             }
             Cmd::Wk { kind, global, query } => Ok(self.wk_cmd(ctx, &user, kind, global, query).await?.embed),
             Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Search(_) | Cmd::Cover(_)
-            | Cmd::Profile { .. } | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
+            | Cmd::Profile { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
             | Cmd::Login | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
@@ -3461,8 +3500,8 @@ pub(crate) mod tests {
     #[test]
     fn slash_list_and_escape() {
         let cmds = slash_commands(false);
-        assert_eq!(cmds.len(), 69);
-        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 66);
+        assert_eq!(cmds.len(), 71);
+        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 68);
         assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::User).count(), 3);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
@@ -3473,7 +3512,7 @@ pub(crate) mod tests {
     fn slash_command_contexts_and_integrations() {
         for user_install in [false, true] {
             let commands = slash_commands(user_install);
-            assert_eq!(commands.len(), 69);
+            assert_eq!(commands.len(), 71);
             let expected_dm_contexts = if user_install {
                 vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
             } else {
