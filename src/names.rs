@@ -31,10 +31,14 @@ impl From<RawMetadata> for TrackMetadata {
         let client_artist = named(&info["artist_names"][0]);
         // Priority: the first credit in LB's mapping, then the client's artist list, then the raw credit before "feat.".
         // An id comes with the name it belongs to: the mapping's with the mapping's credit, the player's with its list.
-        let artist_mbid = match (&mapped_artist, &client_artist) {
-            (Some(_), _) => uuid(&r.mbid_mapping["artists"][0]["artist_mbid"]),
-            (None, Some(_)) => uuid(&info["artist_mbids"][0]),
-            (None, None) => None,
+        let (artist_mbid, artist_mbid_mapped) = match (&mapped_artist, &client_artist) {
+            (Some(_), _) => {
+                let id = uuid(&r.mbid_mapping["artists"][0]["artist_mbid"]);
+                let mapped = id.is_some();
+                (id, mapped)
+            }
+            (None, Some(_)) => (uuid(&info["artist_mbids"][0]), false),
+            (None, None) => (None, false),
         };
         let credits = credits(&r.mbid_mapping, info, mapped_artist.is_some());
         let artist = mapped_artist.or(client_artist).unwrap_or_else(|| r.artist_name.clone());
@@ -50,7 +54,11 @@ impl From<RawMetadata> for TrackMetadata {
         });
         let mapped_track = mapped_name.filter(|_| !other_version);
         let mapped_recording = if other_version { None } else { uuid(&r.mbid_mapping["recording_mbid"]) };
-        let recording_mbid = mapped_recording.or_else(|| uuid(&info["recording_mbid"]));
+        let recording_mbid_mapped = mapped_recording.is_some();
+        // Per LB's JSON docs, `additional_info.recording_mbid` is unvalidated and some clients mistakenly copy
+        // MusicBrainz's `track_mbid` into it; reject an identical `track_mbid` so it cannot poison identity.
+        let client_recording = uuid(&info["recording_mbid"]).filter(|id| uuid(&info["track_mbid"]).as_deref() != Some(id.as_str()));
+        let recording_mbid = mapped_recording.or(client_recording);
         let track = mapped_track.unwrap_or(r.track_name);
         // Players send `duration_ms`, or `duration` in seconds; the same for the time played.
         let ms = |ms: &str, secs: &str| {
@@ -70,7 +78,9 @@ impl From<RawMetadata> for TrackMetadata {
             track_name: title_key(&track),
             release_name: r.release_name.map(|a| album_key(&a)),
             artist_mbid,
+            artist_mbid_mapped,
             recording_mbid,
+            recording_mbid_mapped,
             release_group_mbid: uuid(&info["release_group_mbid"]),
             release_mbid: uuid(&info["release_mbid"]),
             spotify_album: info["spotify_album_id"].as_str().and_then(|u| spotify_id(u, "album")),
@@ -417,6 +427,12 @@ mod tests {
         let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T", "additional_info": {"submission_client": "scotty",
             "music_service": "spotify.com", "duration_ms": 190_797}}));
         assert_eq!(m.start_offset(), 190);
+        // Clients sometimes mistakenly submit a MusicBrainz Track ID as `recording_mbid` (LB JSON docs warning).
+        let bogus_track_id = "11111111-2222-3333-4444-555555555555";
+        let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T",
+            "additional_info": {"recording_mbid": bogus_track_id, "track_mbid": bogus_track_id}}));
+        assert_eq!(m.recording_mbid, None);
+        assert!(!m.recording_mbid_mapped);
         // Raw names decide the fingerprint, whatever the mapping says.
         let mapped = meta(serde_json::json!({"artist_name": "ROSALÍA", "track_name": "Dios Es Un Stalker",
             "mbid_mapping": {"recording_name": "Dios es un stalker (versión francotiradora)"}}));

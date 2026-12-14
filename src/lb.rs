@@ -74,10 +74,14 @@ pub struct TrackMetadata {
     pub release_name: Option<String>,
     /// MusicBrainz ids: LB's mapping, else the ones the player sent.
     pub artist_mbid: Option<String>,
+    /// True when `artist_mbid` came from LB's canonical `mbid_mapping` (rather than unverified client tags).
+    pub artist_mbid_mapped: bool,
     /// The other credited artists, canonical names with their MusicBrainz id when the mapping gave one. The
     /// listen counts for them too (see migration 0016).
     pub credits: Vec<(String, Option<String>)>,
     pub recording_mbid: Option<String>,
+    /// True when `recording_mbid` came from LB's canonical `mbid_mapping` (rather than unverified client tags).
+    pub recording_mbid_mapped: bool,
     /// The release group the player sent (taggers like Picard write it into files). LB's mapping has one too, but
     /// it names the recording's usual album, not the one played: a single gets the album it later appeared on.
     pub release_group_mbid: Option<String>,

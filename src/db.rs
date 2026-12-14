@@ -597,45 +597,76 @@ impl Db {
         Ok(to_nested(rows))
     }
 
-    /// MusicBrainz ids and lengths that came with the listens, for entities that don't have them yet. A track that
-    /// gets its id here is looked up again for its facts (`released` back to NULL).
+    /// MusicBrainz ids and lengths that came with the listens. Authoritative LB `mbid_mapping` ids
+    /// supersede earlier fuzzy lookup ids (and reset cached facts when the recording id changes).
     async fn save_mapping(&self, listens: &[Listen], artists: &foldhash::HashMap<String, i32>, tracks: &NestedIdMap) -> Result<()> {
         // Sorted, so concurrent writers lock rows in the same order.
-        let mut artist_ids: std::collections::BTreeMap<i32, &str> = Default::default();
-        let mut track_rows: std::collections::BTreeMap<i32, (Option<&str>, Option<i32>)> = Default::default();
+        // Value: (mbid, authoritative_from_lb_mapping)
+        let mut artist_ids: std::collections::BTreeMap<i32, (&str, bool)> = Default::default();
+        // Value: (mbid, authoritative_from_lb_mapping, length_ms)
+        let mut track_rows: std::collections::BTreeMap<i32, (Option<&str>, bool, Option<i32>)> = Default::default();
         for l in listens {
             let m = &l.track_metadata;
             let a = artists[&m.artist_name];
             if let Some(mbid) = &m.artist_mbid {
-                artist_ids.entry(a).or_insert(mbid);
+                artist_ids
+                    .entry(a)
+                    .and_modify(|e| {
+                        if m.artist_mbid_mapped && !e.1 {
+                            *e = (mbid.as_str(), true);
+                        }
+                    })
+                    .or_insert((mbid.as_str(), m.artist_mbid_mapped));
             }
             for (name, mbid) in &m.credits {
-                if let Some(mbid) = mbid { artist_ids.entry(artists[name]).or_insert(mbid); }
+                if let Some(mbid) = mbid {
+                    // Credited artist MBIDs only come from LB's mapping (names.rs:100).
+                    artist_ids.insert(artists[name], (mbid.as_str(), true));
+                }
             }
             if m.recording_mbid.is_some() || m.length_ms.is_some() {
                 let row = track_rows.entry(nested_get(tracks, a, &m.track_name).expect("interned track")).or_default();
-                row.0 = row.0.or(m.recording_mbid.as_deref());
-                row.1 = row.1.or(m.length_ms);
+                if let Some(mbid) = m.recording_mbid.as_deref()
+                    && (row.0.is_none() || (m.recording_mbid_mapped && !row.1))
+                {
+                    row.0 = Some(mbid);
+                    row.1 = m.recording_mbid_mapped;
+                }
+                row.2 = row.2.or(m.length_ms);
             }
         }
         if !artist_ids.is_empty() {
-            let (ids, mbids): (Vec<i32>, Vec<&str>) = artist_ids.into_iter().unzip();
-            self.set_artist_mbids(&ids, &mbids).await?;
+            let ids: Vec<i32> = artist_ids.keys().copied().collect();
+            let mbids: Vec<&str> = ids.iter().map(|i| artist_ids[i].0).collect();
+            let mapped: Vec<bool> = ids.iter().map(|i| artist_ids[i].1).collect();
+            sqlx::query(
+                "UPDATE artists a SET mbid = x.m::uuid, mbid_fuzzy = NOT x.mapped
+                 FROM unnest($1::int[], $2::text[], $3::boolean[]) x(id, m, mapped)
+                 WHERE a.id = x.id AND (a.mbid IS NULL OR (a.mbid_fuzzy AND x.mapped))",
+            )
+            .bind(&ids).bind(&mbids).bind(&mapped).execute(&self.0).await?;
         }
         if track_rows.is_empty() {
             return Ok(());
         }
         let ids: Vec<i32> = track_rows.keys().copied().collect();
         let mbids: Vec<Option<&str>> = ids.iter().map(|i| track_rows[i].0).collect();
-        let lengths: Vec<Option<i32>> = ids.iter().map(|i| track_rows[i].1).collect();
+        let mapped: Vec<bool> = ids.iter().map(|i| track_rows[i].1).collect();
+        let lengths: Vec<Option<i32>> = ids.iter().map(|i| track_rows[i].2).collect();
         sqlx::query(
-            "UPDATE tracks t SET mbid = coalesce(t.mbid, x.m::uuid),
-                 released = CASE WHEN t.mbid IS NULL AND x.m IS NOT NULL THEN NULL ELSE t.released END,
+            "UPDATE tracks t SET
+                 mbid = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)) THEN x.m::uuid ELSE t.mbid END,
+                 mbid_fuzzy = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)) THEN NOT x.mapped ELSE t.mbid_fuzzy END,
+                 released = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped AND t.mbid IS DISTINCT FROM x.m::uuid)) THEN NULL ELSE t.released END,
+                 facts_retry_after = CASE WHEN x.m IS NOT NULL AND t.mbid_fuzzy AND x.mapped AND t.mbid IS DISTINCT FROM x.m::uuid THEN NULL ELSE t.facts_retry_after END,
                  length_ms = CASE WHEN coalesce(t.length_ms, 0) = 0 THEN coalesce(x.l, t.length_ms) ELSE t.length_ms END
-             FROM unnest($1::int[], $2::text[], $3::int[]) x(id, m, l)
-             WHERE t.id = x.id AND ((t.mbid IS NULL AND x.m IS NOT NULL) OR (coalesce(t.length_ms, 0) = 0 AND x.l IS NOT NULL))",
+             FROM unnest($1::int[], $2::text[], $3::boolean[], $4::int[]) x(id, m, mapped, l)
+             WHERE t.id = x.id AND (
+                 (x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)))
+                 OR (coalesce(t.length_ms, 0) = 0 AND x.l IS NOT NULL)
+             )",
         )
-        .bind(&ids).bind(&mbids).bind(&lengths).execute(&self.0).await?;
+        .bind(&ids).bind(&mbids).bind(&mapped).bind(&lengths).execute(&self.0).await?;
         Ok(())
     }
 
@@ -723,10 +754,10 @@ impl Db {
         }).collect())
     }
 
-    /// Sets the MusicBrainz id of artists that have none.
+    /// Sets the MusicBrainz id of artists that have none (from fuzzy name lookups; can be superseded by LB `mbid_mapping`).
     pub async fn set_artist_mbids(&self, ids: &[i32], mbids: &[&str]) -> Result<()> {
         sqlx::query(
-            "UPDATE artists a SET mbid = x.m::uuid FROM unnest($1::int[], $2::text[]) x(id, m) WHERE a.id = x.id AND a.mbid IS NULL",
+            "UPDATE artists a SET mbid = x.m::uuid, mbid_fuzzy = true FROM unnest($1::int[], $2::text[]) x(id, m) WHERE a.id = x.id AND a.mbid IS NULL",
         )
         .bind(ids).bind(mbids).execute(&self.0).await?;
         Ok(())
@@ -769,10 +800,10 @@ impl Db {
             .bind(ids).fetch_all(&self.0).await?.into_iter().collect())
     }
 
-    /// Record successful name lookups and clear any previous retry delay.
+    /// Record successful fuzzy name lookups and clear any previous retry delay.
     pub async fn set_track_mbids(&self, ids: &[i32], mbids: &[&str]) -> Result<()> {
         sqlx::query(
-            "UPDATE tracks t SET mbid = x.m::uuid, released = NULL, lookup_retry_after = NULL, facts_retry_after = NULL
+            "UPDATE tracks t SET mbid = x.m::uuid, mbid_fuzzy = true, released = NULL, lookup_retry_after = NULL, facts_retry_after = NULL
              FROM unnest($1::int[], $2::text[]) x(id, m) WHERE t.id = x.id AND t.mbid IS NULL",
         )
         .bind(ids).bind(mbids).execute(&self.0).await?;
@@ -3346,6 +3377,52 @@ mod tests {
 
         db.delete_user(u1).await?;
         db.delete_user(u2).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fuzzy_mbid_is_superseded_by_authoritative_mapping() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let artist = format!("Fuzzy Artist {tag}");
+        let track = format!("Fuzzy Track {tag}");
+        let wrong_artist = format!("00000000-0000-4000-8000-{tag:012x}");
+        let right_artist = format!("11111111-1111-4000-8000-{tag:012x}");
+        let wrong_rec = format!("22222222-2222-4000-8000-{tag:012x}");
+        let right_rec = format!("33333333-3333-4000-8000-{tag:012x}");
+
+        // Initial unmapped listen creates base rows; fuzzy lookup poisons both with wrong MBIDs.
+        let unmapped = Listen {
+            listened_at: 100.0,
+            recording_msid: None,
+            track_metadata: crate::lb::TrackMetadata { artist_name: artist.clone(), track_name: track.clone(), ..Default::default() },
+        };
+        let entries = db.intern(&[unmapped]).await?;
+        let (artist_id, _) = db.find(Kind::Artist, &artist, None).await?.unwrap();
+        let track_id = entries[0].track;
+        db.set_artist_mbids(&[artist_id], &[&wrong_artist]).await?;
+        db.set_track_mbids(&[track_id], &[&wrong_rec]).await?;
+        db.set_track_facts(&[track_id], &[crate::lb::RecordingFacts { length_ms: 120_000, released: 19990101 }]).await?;
+
+        // An authoritative ListenBrainz mbid_mapping replaces the fuzzy MBIDs and clears stale release facts.
+        let mapped: Listen = serde_json::from_value(serde_json::json!({
+            "listened_at": 200,
+            "track_metadata": {
+                "artist_name": artist,
+                "track_name": track,
+                "mbid_mapping": {
+                    "artists": [{"artist_credit_name": artist, "artist_mbid": right_artist}],
+                    "recording_name": track,
+                    "recording_mbid": right_rec,
+                }
+            }
+        }))?;
+        db.intern(&[mapped]).await?;
+        assert_eq!(db.artist_mbids(&[artist_id]).await?.get(&artist_id).map(String::as_str), Some(right_artist.as_str()));
+        let facts = db.track_facts(&[track_id]).await?;
+        assert_eq!(facts[&track_id].mbid.as_deref(), Some(right_rec.as_str()));
+        assert_eq!(facts[&track_id].released, None, "changing recording MBID clears stale release date");
         Ok(())
     }
 }
