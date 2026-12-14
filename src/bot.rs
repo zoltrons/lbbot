@@ -1331,7 +1331,7 @@ impl Bot {
                 let out = if let Some(guard) = guard {
                     let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
                     let keep_token = data.components.iter().find_map(|c| modal_values(c, "keep_token"))
-                        .and_then(|v| v.into_iter().next()).as_deref() == Some("keep");
+                        .and_then(|v| v.into_iter().next()).as_deref() != Some("delete");
                     self.login(&ctx, token.trim(), keep_token, &i.token, guard).await.unwrap_or_else(error_reply)
                 } else {
                     reply("Your account is already being linked or updated. Try again shortly.")
@@ -2270,7 +2270,7 @@ fn login_modal() -> InteractionResponse {
     };
     let help = TextDisplay {
         content: format!(
-            "Copy your **User token** from {SETTINGS}.\n\n**Token retention:**\n• **Delete after import (default):** Best privacy — token is deleted once the initial export finishes. Con: full rebuilds (`,update full`) need `/login` again.\n• **Keep encrypted:** Encrypted with per-token XChaCha20-Poly1305 bound to your live Discord ID (never stored in DB) so `,update full` runs official exports in one command and your LB requests use your own token/rate-limit. Con: decrypted briefly in RAM while running your commands; revoke anytime on ListenBrainz or re-login with Delete."
+            "Copy your **User token** from {SETTINGS}.\n\n**Token retention:**\n• **Keep encrypted (default):** Encrypted with per-token `TOKEN_V3` (XChaCha20-Poly1305 bound to your live Discord ID, never stored in DB) so `,update full` runs official exports in one command and your LB requests use your own token/rate-limit. Con: decrypted briefly in RAM while running your commands; revoke anytime on ListenBrainz or re-login with Delete.\n• **Delete after import (optional):** Maximum privacy — token is deleted once the initial export finishes. Con: full rebuilds (`,update full`) need `/login` again and your requests share the bot's `LB_TOKEN`."
         ),
         id: None,
     };
@@ -2292,17 +2292,17 @@ fn login_modal() -> InteractionResponse {
         options: Some(vec![
             SelectMenuOption {
                 default: true,
-                description: Some("Pro: no token stored. Con: full rebuilds need /login again.".into()),
+                description: Some("Pro: 1-cmd ,update full & own LB quota. Con: kept encrypted.".into()),
                 emoji: None,
-                label: "Delete after import (Recommended)".into(),
-                value: "delete".into(),
+                label: "Keep encrypted (Default)".into(),
+                value: "keep".into(),
             },
             SelectMenuOption {
                 default: false,
-                description: Some("Pro: 1-cmd ,update full via Export. Con: encrypted token kept.".into()),
+                description: Some("Pro: zero token stored. Con: full rebuilds need /login again.".into()),
                 emoji: None,
-                label: "Keep encrypted for full exports".into(),
-                value: "keep".into(),
+                label: "Delete after import (Optional)".into(),
+                value: "delete".into(),
             },
         ]),
         placeholder: None,

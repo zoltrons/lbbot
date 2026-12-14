@@ -6,7 +6,7 @@ Report security issues privately through [GitHub's vulnerability reporting](http
 
 ## How tokens are protected
 
-Users connect with their ListenBrainz user token. By default the bot uses it once to request the user's history export and deletes it when that index finishes; users may also opt in during `/login` to keep the token encrypted so `,update full` can request official ListenBrainz exports in one command. While stored, the token is always encrypted (it can't be hashed because a hash can't be turned back into the token). Metadata lookups use the operator's own `LB_TOKEN`.
+Users connect with their ListenBrainz user token. By default the bot keeps the token encrypted (`TOKEN_V3`) so `,update full` can request official ListenBrainz exports in one command and the user's own commands authenticate with their own ListenBrainz token; users may optionally choose **Delete after import** during `/login` so the token is deleted once the initial export verifies. While stored, the token is always encrypted (it can't be hashed because a hash can't be turned back into the token). For users without a stored token, metadata lookups use the operator's own `LB_TOKEN`.
 
 - The token is entered in an ephemeral Discord modal, so only the user sees it. The text command `,login` doesn't accept a token and points to `/login`, so tokens don't end up in public channels.
 - The bot checks the token with ListenBrainz before storing anything and takes the username from ListenBrainz's answer.
