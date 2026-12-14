@@ -60,7 +60,8 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let token = var("DISCORD_TOKEN")?;
-    let crypto = Arc::new(crypto::Crypto::from_base64(&var("TOKEN_KEY")?)?);
+    let enc_key = env::var("TOKEN_ENC_KEY").ok();
+    let crypto = Arc::new(crypto::Crypto::from_base64_with_enc_key(&var("TOKEN_KEY")?, enc_key.as_deref())?);
     let fonts = tokio::task::spawn_blocking(draw::fonts);
     let db = db::connect(&var("DATABASE_URL")?, crypto).await?;
     let lb = lb::Lb::new(var("LB_TOKEN")?);

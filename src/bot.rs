@@ -1459,8 +1459,8 @@ impl Bot {
         tokio::spawn(async move {
             let _notification = notification;
             let result = match guard {
-                Some(guard) if force => ingest.index_full(user_id, guard).await,
-                Some(guard) => ingest.index_now(user_id, guard).await,
+                Some(guard) if force => ingest.index_full(user_id, Some(discord_id), guard).await,
+                Some(guard) => ingest.index_now(user_id, Some(discord_id), guard).await,
                 None => ingest.wait_for_index(user_id).await,
             };
             let (note, kept_token) = match ingest.db.user(user_id).await {
@@ -1506,6 +1506,25 @@ impl Bot {
     }
 
     async fn run(&self, ctx: &Ctx, cmd: Cmd) -> Result<Out> {
+        let user_token = match self.db().user_by_discord(ctx.discord_id).await? {
+            Some(user) if user.keep_token && user.lb_token.is_some() => {
+                match self.db().token_for_discord(&user, ctx.discord_id) {
+                    Ok(tok) => tok,
+                    Err(e) => {
+                        tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't decrypt stored user token");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        match user_token {
+            Some(tok) => crate::lb::with_user_token(tok, self.run_inner(ctx, cmd)).await,
+            None => self.run_inner(ctx, cmd).await,
+        }
+    }
+
+    async fn run_inner(&self, ctx: &Ctx, cmd: Cmd) -> Result<Out> {
         match cmd {
             Cmd::Hist { cmd, kind, arg } => match self.registered(ctx).await? {
                 Some(user) => self.hist(ctx, &user, cmd, kind, &arg).await,
@@ -2251,7 +2270,7 @@ fn login_modal() -> InteractionResponse {
     };
     let help = TextDisplay {
         content: format!(
-            "Copy your **User token** from {SETTINGS}.\n\n**Token retention:**\n• **Delete after import (default):** Best privacy — token is deleted once the initial export finishes. Con: full rebuilds (`,update full`) need `/login` again.\n• **Keep encrypted:** Stored with XChaCha20-Poly1305 so `,update full` runs official ListenBrainz exports in one command. Con: bot holds an encrypted credential until you re-login with Delete or revoke it on ListenBrainz."
+            "Copy your **User token** from {SETTINGS}.\n\n**Token retention:**\n• **Delete after import (default):** Best privacy — token is deleted once the initial export finishes. Con: full rebuilds (`,update full`) need `/login` again.\n• **Keep encrypted:** Encrypted with per-token XChaCha20-Poly1305 bound to your live Discord ID (never stored in DB) so `,update full` runs official exports in one command and your LB requests use your own token/rate-limit. Con: decrypted briefly in RAM while running your commands; revoke anytime on ListenBrainz or re-login with Delete."
         ),
         id: None,
     };
@@ -2885,7 +2904,7 @@ pub(crate) mod tests {
             release.send(()).unwrap();
             let running = existing.map(|guard| {
                 let ingest = bot.ingest.clone();
-                tokio::spawn(async move { ingest.index_now(id, guard).await })
+                tokio::spawn(async move { ingest.index_now(id, Some(9140), guard).await })
             });
             tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
             if let Some(running) = running {

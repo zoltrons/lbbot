@@ -303,8 +303,17 @@ impl Db {
         Ok(sqlx::query_as("SELECT * FROM users WHERE discord_hash = $1").bind(self.1.id(discord_id)).fetch_optional(&self.0).await?)
     }
 
-    pub fn token(&self, user: &User) -> Result<Option<String>> {
-        user.lb_token.as_ref().map(|t| self.1.decrypt(t, user.discord_hash)).transpose()
+    /// Decrypts the user's stored token into a `Zeroizing<String>`. `TOKEN_V3` ciphertexts require the live
+    /// raw `discord_id` from Discord; legacy `TOKEN_V2` ciphertexts still decrypt when `discord_id` is `None`.
+    pub fn token_for_user(&self, user: &User, discord_id: Option<i64>) -> Result<Option<zeroize::Zeroizing<String>>> {
+        user.lb_token
+            .as_ref()
+            .map(|t| self.1.decrypt_for_user(t, discord_id, user.discord_hash, &user.lb_name))
+            .transpose()
+    }
+
+    pub fn token_for_discord(&self, user: &User, discord_id: i64) -> Result<Option<zeroize::Zeroizing<String>>> {
+        self.token_for_user(user, Some(discord_id))
     }
 
     pub async fn user(&self, id: i32) -> Result<User> {
@@ -328,7 +337,7 @@ impl Db {
     /// Same as `upsert_user`, with optional retention of the encrypted token after import finishes.
     pub async fn upsert_user_opt(&self, discord_id: i64, lb_name: &str, token: &str, keep_token: bool) -> Result<i32> {
         let hash = self.1.id(discord_id);
-        let token = self.1.encrypt(token, hash);
+        let token = self.1.encrypt_for_user(token, discord_id, hash, lb_name);
         let mut tx = self.0.begin().await?;
         // Serialize claims even on upgraded installations with pre-existing duplicate links.
         sqlx::query("SELECT pg_advisory_xact_lock(23142, hashtext(lower($1)))")
@@ -2508,7 +2517,7 @@ mod tests {
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let a = db.upsert_user(1, "alice", "token-a").await?;
         let b = db.upsert_user(2, "bob", "token-b").await?;
-        assert_eq!(db.token(&db.user(a).await?)?.as_deref(), Some("token-a"));
+        assert_eq!(db.token_for_discord(&db.user(a).await?, 1)?.as_deref().map(String::as_str), Some("token-a"));
         let raw: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE discord_hash IN (1, 2)").fetch_one(&db.0).await?;
         assert_eq!(raw, 0, "raw discord ids must not be stored");
         db.add_members(10, &[(1, "Alice".into()), (2, "Bob".into())]).await?;

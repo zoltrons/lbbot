@@ -10,11 +10,12 @@ Users connect with their ListenBrainz user token. By default the bot uses it onc
 
 - The token is entered in an ephemeral Discord modal, so only the user sees it. The text command `,login` doesn't accept a token and points to `/login`, so tokens don't end up in public channels.
 - The bot checks the token with ListenBrainz before storing anything and takes the username from ListenBrainz's answer.
-- Tokens are encrypted with XChaCha20-Poly1305, using the RustCrypto implementation. Every encryption uses a new random 192-bit nonce. The stored value is a format byte, the nonce, and the ciphertext with its authentication tag, so a modified value fails to decrypt instead of producing a wrong token.
-- The owner's hashed Discord id is authenticated together with the token. A token copied into another user's row fails to decrypt.
-- The key is `TOKEN_KEY`: 32 random bytes, base64 encoded, created with `openssl rand -base64 32`. It is read from the environment and never stored in the database or the repository. The bot derives a separate subkey from it for each use with BLAKE3, so the encryption key and the hashing key below are never the same.
-
-Anyone who has both the database and `TOKEN_KEY` can decrypt every token. Keep the key separate from database backups.
+- Tokens are encrypted in format `TOKEN_V3` (`version || 32-byte random salt || 24-byte random nonce || XChaCha20-Poly1305 ciphertext + tag`), using the RustCrypto implementation.
+- Each stored token uses its own unique encryption key derived via BLAKE3 keyed hashing from `TOKEN_KEY` (optionally split with a separate `TOKEN_ENC_KEY`), the user's **raw Discord ID** (which is never stored in PostgreSQL), and the per-token 32-byte random salt. Associated data (AAD) authenticates the version byte, the user's hashed Discord ID, the lowercase ListenBrainz username, and the salt, so a ciphertext cannot be moved to another user or ListenBrainz account.
+- Because the raw Discord ID is never stored in PostgreSQL, a leaked database plus `TOKEN_KEY` still cannot bulk-decrypt `TOKEN_V3` rows offline; supplying an independent `TOKEN_ENC_KEY` isolates token decryption from `TOKEN_KEY` completely.
+- Decrypted tokens are held in `Zeroizing<String>` (wiped from heap RAM on drop) only for the duration of the caller's command or import.
+- **Threat-model limit:** Because ListenBrainz's API requires the plaintext token in the HTTPS `Authorization` header, any server operator with live root/memory access to the running bot host can still inspect plaintext tokens in RAM while a request is in flight. True zero-knowledge against a malicious host operator is only achievable with attested confidential computing (TEE / Nitro Enclave) or by choosing **Delete after import** so the bot never retains your token.
+- The key is `TOKEN_KEY`: 32 random bytes, base64 encoded, created with `openssl rand -base64 32`. It is read from the environment and never stored in the database or the repository. The bot derives a separate subkey from it for each use with BLAKE3, so the encryption key and the hashing key below are never the same. Setting an optional `TOKEN_ENC_KEY` (also 32 random bytes, base64) splits `TOKEN_V3` token encryption onto a second independent secret without changing Discord ID hashes.
 
 There is no key rotation. Changing `TOKEN_KEY` would make every hashed id unrecognizable, so the database stores a fingerprint of the key it was set up with, and the bot refuses to start with a different one.
 

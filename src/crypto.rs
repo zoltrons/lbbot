@@ -1,6 +1,9 @@
-//! Everything derived from `TOKEN_KEY`: encrypted LB tokens and keyed hashes of Discord ids.
+//! Everything derived from `TOKEN_KEY` (and optional separate `TOKEN_ENC_KEY`):
+//! encrypted LB tokens (`TOKEN_V3`, with legacy `TOKEN_V2` read compatibility) and keyed hashes of Discord ids.
 //!
 //! Each use gets its own subkey from BLAKE3's key derivation, so one key never serves two purposes.
+//! `TOKEN_V3` binds each ciphertext's per-token key to the caller's raw Discord id (which is never stored
+//! in PostgreSQL) plus a random 32-byte salt, and authenticates the hashed owner id and ListenBrainz username.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,22 +13,46 @@ use chacha20poly1305::{
 };
 use zeroize::Zeroizing;
 
-/// First byte of a stored token in the current format: version || 24-byte nonce || ciphertext + tag.
+/// Legacy format: version(2) || 24-byte nonce || ciphertext + tag.
 const TOKEN_V2: u8 = 2;
+/// Hardened format: version(3) || 32-byte salt || 24-byte nonce || ciphertext + tag.
+/// Per-token key derives from `tokens_v3_root`, the raw `discord_id` (never stored in DB), and `salt`.
+const TOKEN_V3: u8 = 3;
 
 pub struct Crypto {
-    tokens: XChaCha20Poly1305,
+    tokens_v2: XChaCha20Poly1305,
+    tokens_v3_root: Zeroizing<[u8; 32]>,
     ids: Zeroizing<[u8; 32]>,
 }
 
 impl Crypto {
     /// `TOKEN_KEY`: 32 bytes, base64 encoded (`openssl rand -base64 32`).
     pub fn from_base64(key: &str) -> Result<Self> {
-        let bytes = Zeroizing::new(STANDARD.decode(key.trim()).context("TOKEN_KEY is not base64")?);
-        let raw = Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).ok().context("TOKEN_KEY must be 32 bytes")?);
-        let tokens = Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token encryption", raw.as_slice()));
+        Self::from_base64_with_enc_key(key, None)
+    }
+
+    /// Same as `from_base64`, optionally combining an independent `TOKEN_ENC_KEY` (also 32-byte base64)
+    /// into the `TOKEN_V3` root key so leaking `TOKEN_KEY` + DB alone cannot derive token encryption keys.
+    pub fn from_base64_with_enc_key(key: &str, enc_key: Option<&str>) -> Result<Self> {
+        let decode32 = |val: &str, name: &str| -> Result<Zeroizing<[u8; 32]>> {
+            let bytes = Zeroizing::new(STANDARD.decode(val.trim()).with_context(|| format!("{name} is not base64"))?);
+            Ok(Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).ok().with_context(|| format!("{name} must be 32 bytes"))?))
+        };
+        let raw = decode32(key, "TOKEN_KEY")?;
+        let tokens_v2_key = Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token encryption", raw.as_slice()));
+        let tokens_v3_root = match enc_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(extra) => {
+                let enc = decode32(extra, "TOKEN_ENC_KEY")?;
+                let mut combined = Zeroizing::new([0u8; 64]);
+                combined[..32].copy_from_slice(raw.as_slice());
+                combined[32..].copy_from_slice(enc.as_slice());
+                Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token v3 split", combined.as_slice()))
+            }
+            None => Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token v3", raw.as_slice())),
+        };
         Ok(Self {
-            tokens: XChaCha20Poly1305::new(&Key::from(*tokens)),
+            tokens_v2: XChaCha20Poly1305::new(&Key::from(*tokens_v2_key)),
+            tokens_v3_root,
             ids: Zeroizing::new(blake3::derive_key("lbbot 2026 discord id hash", raw.as_slice())),
         })
     }
@@ -47,26 +74,92 @@ impl Crypto {
         format!("{:08x}", self.id(discord_id) as u32)
     }
 
-    /// `owner` (the user's hashed Discord id) is authenticated with the token, so a token copied to
-    /// another user's row fails to decrypt.
-    pub fn encrypt(&self, plain: &str, owner: i64) -> Vec<u8> {
+    fn v3_cipher(&self, discord_id: i64, salt: &[u8; 32]) -> XChaCha20Poly1305 {
+        let mut h = blake3::Hasher::new_keyed(&self.tokens_v3_root);
+        h.update(b"lbbot-token-v3:");
+        h.update(&discord_id.to_le_bytes());
+        h.update(salt);
+        let key = Zeroizing::new(*h.finalize().as_bytes());
+        XChaCha20Poly1305::new(&Key::from(*key))
+    }
+
+    fn v3_aad(owner: i64, lb_name: &str, salt: &[u8; 32]) -> Vec<u8> {
+        let lower = lb_name.to_ascii_lowercase();
+        let mut aad = Vec::with_capacity(1 + 8 + 32 + lower.len());
+        aad.push(TOKEN_V3);
+        aad.extend_from_slice(&owner.to_le_bytes());
+        aad.extend_from_slice(salt);
+        aad.extend_from_slice(lower.as_bytes());
+        aad
+    }
+
+    /// Encrypts a user's ListenBrainz token (`TOKEN_V3`): unique per-token key derived from the live raw
+    /// `discord_id` (never stored in Postgres) + 32-byte CSPRNG salt, with AAD binding owner hash and LB username.
+    pub fn encrypt_for_user(&self, plain: &str, discord_id: i64, owner: i64, lb_name: &str) -> Vec<u8> {
+        let n1 = XNonce::generate();
+        let n2 = XNonce::generate();
+        let mut salt = [0u8; 32];
+        salt[..24].copy_from_slice(&n1);
+        salt[24..].copy_from_slice(&n2[..8]);
+        let nonce = XNonce::generate();
+        let aad = Self::v3_aad(owner, lb_name, &salt);
+        let cipher = self.v3_cipher(discord_id, &salt);
+        let mut out = Vec::with_capacity(1 + 32 + 24 + plain.len() + 16);
+        out.push(TOKEN_V3);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&nonce);
+        out.extend(cipher.encrypt(&nonce, Payload { msg: plain.as_bytes(), aad: &aad }).expect("encrypting into Vec cannot fail"));
+        out
+    }
+
+    /// Decrypts a `TOKEN_V3` or legacy `TOKEN_V2` blob into a `Zeroizing<String>` that wipes RAM on drop.
+    /// `TOKEN_V3` requires the live raw `discord_id` and fails closed when absent.
+    pub fn decrypt_for_user(&self, data: &[u8], discord_id: Option<i64>, owner: i64, lb_name: &str) -> Result<Zeroizing<String>> {
+        ensure!(!data.is_empty(), "stored token is empty");
+        match data[0] {
+            TOKEN_V3 => {
+                ensure!(data.len() >= 1 + 32 + 24 + 16, "stored token v3 has an invalid length");
+                let discord_id = discord_id.ok_or_else(|| anyhow!("raw Discord id required to decrypt v3 token"))?;
+                let salt: [u8; 32] = data[1..33].try_into().expect("32 bytes");
+                let nonce = XNonce::try_from(&data[33..57]).context("bad nonce")?;
+                let ct = &data[57..];
+                let aad = Self::v3_aad(owner, lb_name, &salt);
+                let cipher = self.v3_cipher(discord_id, &salt);
+                let plain = Zeroizing::new(
+                    cipher
+                        .decrypt(&nonce, Payload { msg: ct, aad: &aad })
+                        .map_err(|_| anyhow!("token decryption failed"))?,
+                );
+                Ok(Zeroizing::new(String::from_utf8(plain.to_vec())?))
+            }
+            TOKEN_V2 => {
+                ensure!(data.len() >= 1 + 24 + 16, "stored token v2 has an invalid length");
+                let (nonce, ct) = data[1..].split_at(24);
+                let nonce = XNonce::try_from(nonce).context("bad nonce")?;
+                let plain = Zeroizing::new(
+                    self.tokens_v2
+                        .decrypt(&nonce, Payload { msg: ct, aad: &owner.to_le_bytes() })
+                        .map_err(|_| anyhow!("token decryption failed"))?,
+                );
+                Ok(Zeroizing::new(String::from_utf8(plain.to_vec())?))
+            }
+            _ => anyhow::bail!("stored token has an unknown format"),
+        }
+    }
+
+    /// True if a stored token blob is in the legacy `TOKEN_V2` format (decryptable without a live `discord_id`).
+    pub fn is_legacy_v2(data: &[u8]) -> bool {
+        data.first() == Some(&TOKEN_V2)
+    }
+
+    #[cfg(test)]
+    pub fn encrypt_v2(&self, plain: &str, owner: i64) -> Vec<u8> {
         let nonce = XNonce::generate();
         let payload = Payload { msg: plain.as_bytes(), aad: &owner.to_le_bytes() };
         let mut out = vec![TOKEN_V2];
         out.extend_from_slice(&nonce);
-        out.extend(self.tokens.encrypt(&nonce, payload).expect("encrypting into Vec cannot fail"));
+        out.extend(self.tokens_v2.encrypt(&nonce, payload).expect("encrypting into Vec cannot fail"));
         out
-    }
-
-    pub fn decrypt(&self, data: &[u8], owner: i64) -> Result<String> {
-        ensure!(data.len() >= 1 + 24 + 16 && data[0] == TOKEN_V2, "stored token has an unknown format");
-        let (nonce, ct) = data[1..].split_at(24);
-        let nonce = XNonce::try_from(nonce).context("bad nonce")?;
-        let plain = self
-            .tokens
-            .decrypt(&nonce, Payload { msg: ct, aad: &owner.to_le_bytes() })
-            .map_err(|_| anyhow!("token decryption failed"))?;
-        Ok(String::from_utf8(plain)?)
     }
 }
 
@@ -78,31 +171,48 @@ pub fn test_crypto() -> Crypto {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn tokens_roundtrip_and_are_bound_to_their_owner() {
+    fn v3_tokens_bind_discord_id_owner_and_lb_name_and_preserve_v2_compat() {
         let c = super::test_crypto();
-        let enc = c.encrypt("secret-token", 42);
-        assert_eq!(c.decrypt(&enc, 42).unwrap(), "secret-token");
-        assert!(c.decrypt(&enc, 43).is_err(), "a token copied to another user must not decrypt");
-        assert_ne!(c.encrypt("secret-token", 42), enc);
+        let hash = c.id(999);
+        let enc = c.encrypt_for_user("secret-token", 999, hash, "Alice");
+        assert_eq!(c.decrypt_for_user(&enc, Some(999), hash, "alice").unwrap().as_str(), "secret-token");
+        assert!(c.decrypt_for_user(&enc, None, hash, "Alice").is_err(), "v3 must fail without raw discord_id");
+        assert!(c.decrypt_for_user(&enc, Some(1000), hash, "Alice").is_err(), "wrong raw discord_id must fail");
+        assert!(c.decrypt_for_user(&enc, Some(999), hash + 1, "Alice").is_err(), "copied to another owner must fail");
+        assert!(c.decrypt_for_user(&enc, Some(999), hash, "Bob").is_err(), "copied to another LB name must fail");
+        assert_ne!(c.encrypt_for_user("secret-token", 999, hash, "Alice"), enc);
 
-        let empty = c.encrypt("", 42);
-        assert_eq!(c.decrypt(&empty, 42).unwrap(), "");
+        // Separate TOKEN_ENC_KEY isolates v3 keys from TOKEN_KEY alone while preserving id hashes.
+        let split = super::Crypto::from_base64_with_enc_key(
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            Some("HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo="),
+        ).unwrap();
+        assert_eq!(split.id(999), c.id(999), "discord_hash stays identical when TOKEN_ENC_KEY is added");
+        let split_enc = split.encrypt_for_user("secret-token", 999, hash, "Alice");
+        assert_eq!(split.decrypt_for_user(&split_enc, Some(999), hash, "Alice").unwrap().as_str(), "secret-token");
+        assert!(c.decrypt_for_user(&split_enc, Some(999), hash, "Alice").is_err(), "TOKEN_KEY alone cannot decrypt split-key token");
+
+        // Legacy v2 tokens still decrypt cleanly.
+        let legacy = c.encrypt_v2("old-token", hash);
+        assert!(super::Crypto::is_legacy_v2(&legacy));
+        assert_eq!(c.decrypt_for_user(&legacy, None, hash, "Alice").unwrap().as_str(), "old-token");
 
         let mut wrong_version = enc.clone();
         wrong_version[0] = 99;
-        assert!(c.decrypt(&wrong_version, 42).is_err());
+        assert!(c.decrypt_for_user(&wrong_version, Some(999), hash, "Alice").is_err());
         let mut tampered = enc.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
-        assert!(c.decrypt(&tampered, 42).is_err());
-        assert!(c.decrypt(&enc[..enc.len() - 1], 42).is_err());
-        assert!(c.decrypt(&[], 42).is_err());
+        assert!(c.decrypt_for_user(&tampered, Some(999), hash, "Alice").is_err());
+        assert!(c.decrypt_for_user(&enc[..enc.len() - 1], Some(999), hash, "Alice").is_err());
+        assert!(c.decrypt_for_user(&[], Some(999), hash, "Alice").is_err());
     }
 
     #[test]
     fn key_validation_rejects_bad_base64_and_length() {
         assert!(super::Crypto::from_base64("not base64!").is_err());
         assert!(super::Crypto::from_base64("AAECAw==").is_err());
+        assert!(super::Crypto::from_base64_with_enc_key("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", Some("bad!")).is_err());
     }
 
     #[test]
@@ -120,20 +230,22 @@ mod tests {
         #[test]
         fn prop_encrypt_decrypt_owner_bound_and_tamper_evident(
             plain in ".*",
-            owner1 in proptest::prelude::any::<i64>(),
-            owner2 in proptest::prelude::any::<i64>(),
+            discord1 in proptest::prelude::any::<i64>(),
+            discord2 in proptest::prelude::any::<i64>(),
             bit in 0usize..512,
         ) {
             let c = super::test_crypto();
-            let enc = c.encrypt(&plain, owner1);
-            proptest::prop_assert_eq!(c.decrypt(&enc, owner1).unwrap(), plain);
-            if owner1 != owner2 {
-                proptest::prop_assert!(c.decrypt(&enc, owner2).is_err());
+            let owner1 = c.id(discord1);
+            let enc = c.encrypt_for_user(&plain, discord1, owner1, "user");
+            let dec = c.decrypt_for_user(&enc, Some(discord1), owner1, "user").unwrap();
+            proptest::prop_assert_eq!(dec.as_str(), plain.as_str());
+            if discord1 != discord2 {
+                proptest::prop_assert!(c.decrypt_for_user(&enc, Some(discord2), owner1, "user").is_err());
             }
             let mut flipped = enc.clone();
             let idx = (bit / 8) % flipped.len();
             flipped[idx] ^= 1 << (bit % 8);
-            proptest::prop_assert!(c.decrypt(&flipped, owner1).is_err());
+            proptest::prop_assert!(c.decrypt_for_user(&flipped, Some(discord1), owner1, "user").is_err());
         }
     }
 }

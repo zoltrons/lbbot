@@ -201,35 +201,37 @@ impl Ingest {
         }
     }
 
-    /// Indexes the whole history from scratch. Runs in the background.
+    /// Resumes a pending import after a bot restart (only legacy v2 tokens can be decrypted without a live
+    /// Discord interaction; v3 tokens resume when the user runs `/update`).
     pub fn spawn_index(self: &Arc<Self>, user_id: i32) {
         let this = self.clone();
         tokio::spawn(async move {
             if let Ok(user) = this.db.user(user_id).await
+                && user.lb_token.as_deref().is_some_and(crate::crypto::Crypto::is_legacy_v2)
                 && let Some(guard) = this.claim(user.discord_hash)
             {
-                let _ = this.index_now(user_id, guard).await;
+                let _ = this.index_now(user_id, None, guard).await;
             }
         });
     }
 
     /// Hold the same claim from account changes through the import. Failures that a later attempt can fix
-    /// (ListenBrainz down, a slow or failed export) are retried before they are reported.
-    pub(crate) async fn index_now(self: &Arc<Self>, user_id: i32, guard: BusyGuard) -> Result<Option<i32>> {
-        self.run_index(user_id, guard, false).await
+    /// (ListenBrainz down, an expired export) are retried before they are reported.
+    pub(crate) async fn index_now(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, guard: BusyGuard) -> Result<Option<i32>> {
+        self.run_index(user_id, discord_id, guard, false).await
     }
 
     /// Re-import an already-indexed account through ListenBrainz's official Export API (requires a stored token).
-    pub(crate) async fn index_full(self: &Arc<Self>, user_id: i32, guard: BusyGuard) -> Result<Option<i32>> {
-        self.run_index(user_id, guard, true).await
+    pub(crate) async fn index_full(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, guard: BusyGuard) -> Result<Option<i32>> {
+        self.run_index(user_id, discord_id, guard, true).await
     }
 
-    async fn run_index(self: &Arc<Self>, user_id: i32, mut guard: BusyGuard, force: bool) -> Result<Option<i32>> {
+    async fn run_index(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, mut guard: BusyGuard, force: bool) -> Result<Option<i32>> {
         let discord_hash = guard.1;
         self.progress.lock().unwrap().insert(user_id, (Phase::Requesting, crate::hist::now()));
         let mut retries = 0;
         let result = loop {
-            let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, force).await;
+            let result = self.index(user_id, discord_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, force).await;
             match result {
                 Err(e) if retries < self.retry.0 && !token_refused(&e) && !account_gone(&e) && !export_failed(&e) => {
                     retries += 1;
@@ -280,13 +282,13 @@ impl Ingest {
         Some(format!("Step: {}. Started <t:{started}:R>.", phase.describe()))
     }
 
-    async fn index(&self, user_id: i32, export_budget: Duration, verification_budget: Duration, force: bool) -> Result<Option<i32>> {
+    async fn index(&self, user_id: i32, discord_id: Option<i64>, export_budget: Duration, verification_budget: Duration, force: bool) -> Result<Option<i32>> {
         self.recent.invalidate(&user_id);
         let user = self.db.user(user_id).await?;
         if (!force && user.indexed) || user.lb_token.is_none() {
             return Ok(None);
         }
-        let token = self.db.token(&user)?.context("no token stored; run /login again")?;
+        let token = self.db.token_for_user(&user, discord_id)?.context("no token stored; run /login again")?;
         let export_deadline = tokio::time::Instant::now() + export_budget;
         let export_id = match user.export_id {
             Some(id) => id,
@@ -1491,7 +1493,8 @@ mod tests {
         db.finish_index(id).await?;
         let user = db.user(id).await?;
         assert!(user.keep_token && user.lb_token.is_some(), "opt-in keeps the encrypted token");
-        assert_eq!(db.token(&user)?.as_deref(), Some("secret-tok"));
+        assert_eq!(db.token_for_discord(&user, 91371)?.as_deref().map(String::as_str), Some("secret-tok"));
+        assert!(db.token_for_user(&user, None).is_err(), "v3 token must not decrypt without raw discord_id");
 
         // Rebuilding an already-indexed account uses the Export API rather than scraping /listens.
         db.set_export_id(id, Some(77)).await?;
@@ -1521,7 +1524,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let guard = ingest.claim(user.discord_hash).expect("claim");
-        assert_eq!(ingest.index_full(id, guard).await?, Some(1));
+        assert_eq!(ingest.index_full(id, Some(91371), guard).await?, Some(1));
         let rebuilt = db.user(id).await?;
         assert_eq!(rebuilt.last_ts, 100);
         assert!(rebuilt.lb_token.is_some(), "kept token survives full export rebuild");
@@ -1637,7 +1640,7 @@ mod tests {
         let guard = ingest.claim(hash).unwrap();
         let task = tokio::spawn({
             let ingest = ingest.clone();
-            async move { ingest.index_now(id, guard).await }
+            async move { ingest.index_now(id, Some(discord_id), guard).await }
         });
         Ok((db, ingest, id, hash, server, task))
     }
@@ -1733,7 +1736,7 @@ mod tests {
         let id = db.upsert_user(102, "export-failure", "token").await?;
         let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
-        assert!(ingest.index_now(id, guard).await.is_err());
+        assert!(ingest.index_now(id, Some(102), guard).await.is_err());
         let user = db.user(id).await?;
         assert!(!user.indexed && user.lb_token.is_some());
         assert_eq!(server.await?.len(), 1);
@@ -1761,7 +1764,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), ingest.index(
-            id, std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET, false,
+            id, Some(412), std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET, false,
         )).await?;
         assert!(result.unwrap_err().to_string().contains("lookup or creation exceeded its deadline"));
         let user = db.user(id).await?;
@@ -1827,7 +1830,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5),
-            ingest.index(id, super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET, false)).await?;
+            ingest.index(id, Some(414), super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET, false)).await?;
         assert!(result.is_err());
         let user = db.user(id).await?;
         assert_eq!(user.export_id, None);
@@ -1893,22 +1896,22 @@ mod tests {
             let ingest = super::Ingest::new(database.clone(), lb);
             let guard = ingest.claim(database.user(id).await?.discord_hash).unwrap();
             if stalled {
-                let result = ingest.index(id, super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500), false).await;
+                let result = ingest.index(id, Some(401), super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500), false).await;
                 assert!(result.unwrap_err().to_string().contains("verification exceeded"));
                 let user = database.user(id).await?;
                 assert!(!user.indexed && user.lb_token.is_some() && user.export_id == Some(42));
                 assert_eq!(user.listens, 0);
             } else if upstream_count == 3 {
-                let error = ingest.index_now(id, guard).await.unwrap_err();
+                let error = ingest.index_now(id, Some(401), guard).await.unwrap_err();
                 assert!(error.to_string().contains("missing listens"));
                 let user = database.user(id).await?;
                 assert!(!user.indexed && user.lb_token.is_some() && user.export_id.is_none());
                 assert_eq!((user.listens, user.last_ts), (3, 70));
-                assert_eq!(database.token(&user)?.as_deref(), Some("token"));
+                assert_eq!(database.token_for_discord(&user, 401)?.as_deref().map(String::as_str), Some("token"));
                 let (history, _) = database.history_since(&user, None, i64::MIN).await?.unwrap();
                 assert_eq!(history.iter().map(|entry| entry.ts).collect::<Vec<_>>(), [50, 60, 70]);
             } else {
-                assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), ingest.index_now(id, guard)).await??, Some(2));
+                assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), ingest.index_now(id, Some(401), guard)).await??, Some(2));
                 let user = database.user(id).await?;
                 assert!(user.indexed && user.lb_token.is_none() && user.export_id.is_none());
                 assert_eq!(user.listens, 2);

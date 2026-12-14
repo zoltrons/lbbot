@@ -45,7 +45,7 @@ Every hour the bot changes its avatar to an album cover from a random user's rec
 
 ## What the bot sends to other services
 
-- ListenBrainz: your username, to read your listens and stats, and your token, to validate your account and request, check and download your export. Track metadata lookups use the bot operator's own token and the names or MusicBrainz ids of tracks and artists, not yours. Popularity requests send MusicBrainz ids only.
+- ListenBrainz: your username, to read your listens and stats, and your token, to validate your account and request, check and download your export. If you opt in to **Keep encrypted** during `/login`, ListenBrainz API requests during your commands are authenticated with your own token (falling back to the bot operator's `LB_TOKEN` if you revoke it); otherwise track metadata lookups use the operator's `LB_TOKEN`. Popularity requests send MusicBrainz ids only.
 - MusicBrainz, the Cover Art Archive, Apple Music (including the iTunes search) and Tidal: artist, album and track names, to find covers, artist photos and tags. These requests contain no information about you.
 - Discord: the bot's replies and its avatar.
 

@@ -208,11 +208,18 @@ pub enum Prio {
 
 tokio::task_local! {
     static BACKGROUND: ();
+    static USER_TOKEN: zeroize::Zeroizing<String>;
 }
 
 /// Runs `f` with all its ListenBrainz requests at `Prio::Background`, also those of lookups commands share (art).
 pub async fn in_background<T>(f: impl std::future::Future<Output = T>) -> T {
     BACKGROUND.scope((), f).await
+}
+
+/// Runs `f` authenticating ListenBrainz read/metadata requests with the caller's own token
+/// (wiped from RAM on drop), falling back to `LB_TOKEN` if the user revoked their token.
+pub async fn with_user_token<T>(token: zeroize::Zeroizing<String>, f: impl std::future::Future<Output = T>) -> T {
+    USER_TOKEN.scope(token, f).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,9 +506,18 @@ impl Lb {
     }
 
     fn with_auth(&self, r: RequestBuilder, token: Option<&str>) -> RequestBuilder {
-        match token.or_else(|| (!self.service_token.is_empty()).then_some(self.service_token.as_str())) {
-            Some(t) => r.header("Authorization", format!("Token {t}")),
-            None => r,
+        if let Some(t) = token {
+            return r.header("Authorization", format!("Token {t}"));
+        }
+        if let Ok(header) = USER_TOKEN.try_with(|t| (!t.is_empty()).then(|| format!("Token {}", t.as_str())))
+            && let Some(val) = header
+        {
+            return r.header("Authorization", val);
+        }
+        if !self.service_token.is_empty() {
+            r.header("Authorization", format!("Token {}", self.service_token))
+        } else {
+            r
         }
     }
 
@@ -610,11 +626,30 @@ impl Lb {
     }
 
     async fn json_tracking_failure(
-        &self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>,
+        &self, mut req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>,
     ) -> Result<Value> {
+        let mut fell_back = false;
         for attempt in 0..4u32 {
             let resp = self.send(req.try_clone().context("request not cloneable")?, prio, last_failure).await?;
             let status = resp.status();
+            // If an opted-in user revoked their stored token on ListenBrainz, fall back once to `LB_TOKEN`
+            // for non-personal endpoints so read/stats/metadata commands keep working seamlessly.
+            if status == StatusCode::UNAUTHORIZED
+                && !fell_back
+                && !self.service_token.is_empty()
+                && USER_TOKEN.try_with(|t| !t.is_empty()).unwrap_or(false)
+                && let Some(cloned) = req.try_clone()
+                && let Ok(mut built) = cloned.build()
+                && !built.url().path().starts_with("/1/export")
+                && !built.url().path().starts_with("/1/validate-token")
+                && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Token {}", self.service_token))
+            {
+                fell_back = true;
+                tracing::debug!("stored user token returned 401; falling back to service token for this request");
+                built.headers_mut().insert(reqwest::header::AUTHORIZATION, val);
+                req = RequestBuilder::from_parts(self.http.clone(), built);
+                continue;
+            }
             // LB answers 204 with an empty body when it has no stats for the user yet.
             if status == StatusCode::NO_CONTENT {
                 return Ok(Value::Null);
@@ -764,7 +799,7 @@ impl Lb {
         if let Some(r) = release {
             url.query_pairs_mut().append_pair("release_name", r);
         }
-        let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
+        let req = self.with_auth(self.http.get(url), None);
         let mut result = self.json(req, Prio::Command).await?;
         anyhow::ensure!(result.is_object(), "lookup: expected a result object");
         if result["recording_mbid"].is_null() {
@@ -851,7 +886,7 @@ impl Lb {
     fn metadata_req(&self, endpoint: &str, query: &[(&str, &str)]) -> RequestBuilder {
         let mut url = self.url(&["1", "metadata", endpoint, ""], &[]);
         url.query_pairs_mut().extend_pairs(query);
-        self.http.get(url).header("Authorization", format!("Token {}", self.service_token))
+        self.with_auth(self.http.get(url), None)
     }
 
     /// Official album cover from Spotify's public oEmbed endpoint (no credentials needed).
@@ -984,9 +1019,7 @@ impl Lb {
         }
         let recordings: Vec<&Value> = sent.iter().map(|(_, v)| v).collect();
         let req = self
-            .http
-            .post(self.url(&["1", "metadata", "lookup", ""], &[]))
-            .header("Authorization", format!("Token {}", self.service_token))
+            .with_auth(self.http.post(self.url(&["1", "metadata", "lookup", ""], &[])), None)
             .json(&serde_json::json!({ "recordings": recordings }));
         // Results carry the request's `index`.
         let body = self.json(req, Prio::Command).await?;
@@ -1012,9 +1045,7 @@ impl Lb {
     /// Length and first release of up to 1000 recordings, by id. Recordings LB doesn't know are left out.
     pub async fn recording_facts(&self, mbids: &[&str]) -> Result<HashMap<String, RecordingFacts>> {
         let req = self
-            .http
-            .post(self.url(&["1", "metadata", "recording", ""], &[]))
-            .header("Authorization", format!("Token {}", self.service_token))
+            .with_auth(self.http.post(self.url(&["1", "metadata", "recording", ""], &[])), None)
             .json(&serde_json::json!({ "recording_mbids": mbids, "inc": "release" }));
         let body = self.json(req, Prio::Command).await?;
         Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.to_ascii_lowercase(), RecordingFacts::from(v))).collect())
@@ -1048,7 +1079,7 @@ impl Lb {
 
     /// Cover of the artist's most popular album; LB/MB have no artist photos.
     pub async fn artist_cover(&self, artist_mbid: &str) -> Result<Option<String>> {
-        let req = self.req(Method::GET, &["1", "popularity", "top-release-groups-for-artist", artist_mbid], Some(&self.service_token));
+        let req = self.req(Method::GET, &["1", "popularity", "top-release-groups-for-artist", artist_mbid], None);
         let body = self.json(req, Prio::Command).await?;
         Ok(body.as_array().into_iter().flatten().find_map(|rg| cover_url(&rg["release_group"])))
     }
@@ -2328,5 +2359,50 @@ pub(crate) mod tests {
                 proptest::prop_assert!(total <= 250);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn user_token_routes_requests_and_falls_back_on_401() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), "svc-tok".into());
+        let server = tokio::spawn(async move {
+            let mut auths = Vec::new();
+            let replies = [
+                (200u16, r#"{"payload":{"count":42}}"#),
+                (401u16, r#"{"error":"invalid token"}"#),
+                (200u16, r#"{"payload":{"count":99}}"#),
+                (401u16, r#"{"error":"invalid token"}"#),
+            ];
+            for (status, body) in replies {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await?;
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let auth = req.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or("").to_owned();
+                auths.push(auth);
+                sock.write_all(format!(
+                    "HTTP/1.1 {status} X\r\nx-ratelimit-remaining: 20\r\nx-ratelimit-reset-in: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await?;
+            }
+            anyhow::Ok(auths)
+        });
+        let user_tok = zeroize::Zeroizing::new("user-secret-tok".to_owned());
+        let (ok_count, fallback_count, export_err) = super::with_user_token(user_tok, async {
+            let a = lb.listen_count("alice", super::Prio::Command).await?;
+            let b = lb.listen_count("alice", super::Prio::Command).await?;
+            let c = lb.export_status("user-secret-tok", 7).await;
+            anyhow::Ok((a, b, c))
+        }).await?;
+        assert_eq!(ok_count, 42);
+        assert_eq!(fallback_count, 99);
+        assert!(export_err.is_err(), "personal export endpoint must never silently fall back to LB_TOKEN");
+        let auths = server.await??;
+        assert!(auths[0].ends_with("Token user-secret-tok"));
+        assert!(auths[1].ends_with("Token user-secret-tok"));
+        assert!(auths[2].ends_with("Token svc-tok"), "401 on read retried with service token");
+        assert!(auths[3].ends_with("Token user-secret-tok"));
+        Ok(())
     }
 }
