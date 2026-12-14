@@ -153,7 +153,7 @@ impl Bot {
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Artist map ({}) · {display}", range.replace('_', " "))).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} in total · ListenBrainz artist-map", count(rows.len(), "country"))))
+            .footer(EmbedFooterBuilder::new(format!("{} in total · ListenBrainz", count(rows.len(), "country"))))
             .build();
         Ok(e.into())
     }
@@ -171,7 +171,7 @@ impl Bot {
             Err(e) => return Err(e),
         };
         if recs.is_empty() {
-            return Ok(reply(format!("ListenBrainz hasn't generated collaborative filtering recommendations for **{}** yet.", escape(&display))).into());
+            return Ok(reply(format!("No recommendations from ListenBrainz for **{}** yet.", escape(&display))).into());
         }
         let ids: Vec<&str> = recs.iter().map(|(id, _)| id.as_str()).collect();
         let titles = self.ingest.lb.recording_titles(&ids).await.unwrap_or_default();
@@ -190,7 +190,7 @@ impl Bot {
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Recommendations · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new("ListenBrainz collaborative filtering recommendations"))
+            .footer(EmbedFooterBuilder::new("Recommended by ListenBrainz"))
             .build();
         Ok(e.into())
     }
@@ -208,7 +208,7 @@ impl Bot {
             Err(e) => return Err(e),
         };
         if lists.is_empty() {
-            return Ok(reply(format!("No ListenBrainz-generated playlists found for **{}** yet.", escape(&display))).into());
+            return Ok(reply(format!("No ListenBrainz playlists for **{}** yet.", escape(&display))).into());
         }
         let lines = lists.iter().map(|p| {
             let title = crate::draw::clip(&p.title, 120);

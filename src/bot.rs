@@ -393,66 +393,66 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
     let period = || StringBuilder::new("time-period", "Time period").required(false).choices(PERIOD_CHOICES);
     let bounded_period = || StringBuilder::new("time-period", "Time period").required(false).choices(BOUNDED_PERIOD_CHOICES);
     let kind = || StringBuilder::new("type", "Artists, albums or tracks (default: artists)").required(false).choices(KIND_CHOICES);
-    let target_user = || UserBuilder::new("user", "Another server member to show (default: you)").required(false);
-    let lb_user = || StringBuilder::new("lb-user", "A ListenBrainz username, also for people not on the bot").required(false);
+    let target_user = || UserBuilder::new("user", "Server member (default: you)").required(false);
+    let lb_user = || StringBuilder::new("lb-user", "Any ListenBrainz username").required(false);
     let mut out = vec![
         cmd("login", "Connect your ListenBrainz account").build(),
-        cmd("update", "Fetch your latest listens").option(BooleanBuilder::new("full", "Rebuild from public listening history").required(false)).build(),
+        cmd("update", "Fetch your latest listens").option(BooleanBuilder::new("full", "Re-import your full ListenBrainz history").required(false)).build(),
         cmd("np", "Current or last played track").option(target_user()).option(lb_user()).build(),
-        cmd("cover", "Show the cover of an album or the one you are playing").option(query("Artist - Album")).build(),
-        cmd("search", "Search your stored artists, albums and tracks by name")
-            .option(StringBuilder::new("query", "Words in the artist, album or track name").min_length(1).max_length(100).required(true)).build(),
+        cmd("cover", "Album cover (default: now playing)").option(query("Artist - Album")).build(),
+        cmd("search", "Search your library by name")
+            .option(StringBuilder::new("query", "Artist, album or track name").min_length(1).max_length(100).required(true)).build(),
         cmd("recent", "Most recent tracks").option(target_user()).option(lb_user()).build(),
-        cmd("top", "Your top artists, albums or tracks as a list")
-            .option(SubCommandBuilder::new("artists", "Top artists as a list").option(period()).option(target_user()).option(lb_user()))
-            .option(SubCommandBuilder::new("albums", "Top albums as a list").option(period()).option(target_user()).option(lb_user()))
-            .option(SubCommandBuilder::new("tracks", "Top tracks as a list").option(period()).option(target_user()).option(lb_user()))
+        cmd("top", "Your top artists, albums or tracks")
+            .option(SubCommandBuilder::new("artists", "Top artists").option(period()).option(target_user()).option(lb_user()))
+            .option(SubCommandBuilder::new("albums", "Top albums").option(period()).option(target_user()).option(lb_user()))
+            .option(SubCommandBuilder::new("tracks", "Top tracks").option(period()).option(target_user()).option(lb_user()))
             .build(),
-        cmd("artist", "Detailed stats for an artist").option(query("Artist")).build(),
-        cmd("album", "Detailed stats for an album").option(query("Artist - Album")).build(),
-        cmd("track", "Detailed stats for a track").option(query("Artist - Track")).build(),
-        cmd("artisttracks", "Your most played tracks by an artist").option(query("Artist")).option(period()).build(),
-        cmd("artistalbums", "Your most played albums by an artist").option(query("Artist")).option(period()).build(),
-        cmd("albumtracks", "Your most played tracks on an album").option(query("Artist - Album")).option(period()).build(),
-        cmd("plays", "Total plays or play count for a track, artist or album")
-            .option(SubCommandBuilder::new("total", "Total plays, active days and plays per active day").option(period()).option(target_user()))
-            .option(SubCommandBuilder::new("track", "Your play count for a track").option(query("Artist - Track")).option(period()))
-            .option(SubCommandBuilder::new("artist", "Your play count for an artist").option(query("Artist")).option(period()))
-            .option(SubCommandBuilder::new("album", "Your play count for an album").option(query("Artist - Album")).option(period()))
+        cmd("artist", "Stats for an artist").option(query("Artist")).build(),
+        cmd("album", "Stats for an album").option(query("Artist - Album")).build(),
+        cmd("track", "Stats for a track").option(query("Artist - Track")).build(),
+        cmd("artisttracks", "Your top tracks by an artist").option(query("Artist")).option(period()).build(),
+        cmd("artistalbums", "Your top albums by an artist").option(query("Artist")).option(period()).build(),
+        cmd("albumtracks", "Your top tracks on an album").option(query("Artist - Album")).option(period()).build(),
+        cmd("plays", "Play counts for your library, an artist, album or track")
+            .option(SubCommandBuilder::new("total", "Total plays and active days").option(period()).option(target_user()))
+            .option(SubCommandBuilder::new("track", "Your plays for a track").option(query("Artist - Track")).option(period()))
+            .option(SubCommandBuilder::new("artist", "Your plays for an artist").option(query("Artist")).option(period()))
+            .option(SubCommandBuilder::new("album", "Your plays for an album").option(query("Artist - Album")).option(period()))
             .build(),
-        cmd("profile", "Overview of a listening profile").option(target_user()).option(lb_user()).build(),
-        cmd("feedback", "Loved or hated tracks from ListenBrainz")
+        cmd("profile", "Listening profile summary").option(target_user()).option(lb_user()).build(),
+        cmd("feedback", "Loved or hated tracks")
             .option(StringBuilder::new("kind", "Loved or hated").required(false).choices([("Loved ❤️", "loved"), ("Hated 💔", "hated")]))
             .option(target_user())
             .option(lb_user())
             .build(),
-        cmd("pins", "Currently pinned track and pin history on ListenBrainz").option(target_user()).option(lb_user()).build(),
-        cmd("explore", "ListenBrainz discovery: fresh releases, world map, recs, playlists, radio & YIM")
+        cmd("pins", "Pinned track and pin history").option(target_user()).option(lb_user()).build(),
+        cmd("explore", "Discover new releases, map, recs, playlists, radio & cover colors")
             .option(
-                SubCommandBuilder::new("fresh", "Recent and upcoming releases from your artists")
-                    .option(IntegerBuilder::new("days", "Days window (1-90, default 14)").min_value(1).max_value(90).required(false))
+                SubCommandBuilder::new("fresh", "New and upcoming releases from your artists")
+                    .option(IntegerBuilder::new("days", "Days back/ahead (1-90, default 14)").min_value(1).max_value(90).required(false))
                     .option(target_user())
                     .option(lb_user()),
             )
             .option(
-                SubCommandBuilder::new("map", "Countries your listened artists come from")
+                SubCommandBuilder::new("map", "Countries your artists are from")
                     .option(period())
                     .option(target_user())
                     .option(lb_user()),
             )
-            .option(SubCommandBuilder::new("recs", "Collaborative filtering track recommendations").option(target_user()).option(lb_user()))
-            .option(SubCommandBuilder::new("playlists", "ListenBrainz Weekly Jams, Exploration & Daily Jams").option(target_user()).option(lb_user()))
+            .option(SubCommandBuilder::new("recs", "Personalized track recommendations").option(target_user()).option(lb_user()))
+            .option(SubCommandBuilder::new("playlists", "Weekly Jams, Exploration & Daily Jams").option(target_user()).option(lb_user()))
             .option(
-                SubCommandBuilder::new("radio", "Generate a playlist with ListenBrainz Radio")
-                    .option(StringBuilder::new("prompt", "Prompt, e.g. artist:Radiohead or tag:shoegaze").required(true))
-                    .option(StringBuilder::new("mode", "Discovery difficulty").required(false).choices([("Easy", "easy"), ("Medium", "medium"), ("Hard", "hard")])),
+                SubCommandBuilder::new("radio", "Build a radio playlist from a prompt")
+                    .option(StringBuilder::new("prompt", "e.g. artist:Radiohead or tag:shoegaze").required(true))
+                    .option(StringBuilder::new("mode", "How adventurous the picks are").required(false).choices([("Easy", "easy"), ("Medium", "medium"), ("Hard", "hard")])),
             )
             .option(
-                SubCommandBuilder::new("color", "Find albums whose cover art matches a hex color")
-                    .option(StringBuilder::new("hex", "6-digit hex color, e.g. #eb743b").required(true)),
+                SubCommandBuilder::new("color", "Find albums matching a cover color")
+                    .option(StringBuilder::new("hex", "Hex color, e.g. #eb743b").required(true)),
             )
             .option(
-                SubCommandBuilder::new("yim", "Official ListenBrainz Year in Music highlights")
+                SubCommandBuilder::new("yim", "ListenBrainz Year in Music highlights")
                     .option(IntegerBuilder::new("year", "Year (default: latest)").min_value(2015).max_value(2100).required(false))
                     .option(target_user())
                     .option(lb_user()),
@@ -466,56 +466,56 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("gwktrack", "Who listens to a track across the bot").option(query("Artist - Track")).build(),
         cmd("crowns", "Artist crowns held in this server").option(target_user()).build(),
         cmd("crownleaderboard", "Members with the most crowns in this server").build(),
-        cmd("server", "Server-wide leaderboards, iceberg and awards")
-            .option(SubCommandBuilder::new("artists", "Most played artists in this server").option(period()))
-            .option(SubCommandBuilder::new("albums", "Most played albums in this server").option(period()))
-            .option(SubCommandBuilder::new("tracks", "Most played tracks in this server").option(period()))
+        cmd("server", "Server leaderboards, iceberg and awards")
+            .option(SubCommandBuilder::new("artists", "Top artists in this server").option(period()))
+            .option(SubCommandBuilder::new("albums", "Top albums in this server").option(period()))
+            .option(SubCommandBuilder::new("tracks", "Top tracks in this server").option(period()))
             .option(SubCommandBuilder::new("members", "Top listeners in this server").option(period()))
-            .option(SubCommandBuilder::new("iceberg", "This server's top artists by how known they are"))
-            .option(SubCommandBuilder::new("awards", "Server-wide superlative awards"))
+            .option(SubCommandBuilder::new("iceberg", "Server's top artists from mainstream to niche"))
+            .option(SubCommandBuilder::new("awards", "Fun server listening awards"))
             .build(),
-        cmd("admin", "Server moderation, prefix and crown settings")
+        cmd("admin", "Server settings, prefix and crown rules")
             .option(
-                SubCommandBuilder::new("block", "Hide a member from this server's WhoKnows and crowns")
+                SubCommandBuilder::new("block", "Hide a member from server lists and crowns")
                     .option(UserBuilder::new("user", "Member to block").required(true)),
             )
             .option(
-                SubCommandBuilder::new("unblock", "Restore a blocked member to this server's WhoKnows and crowns")
+                SubCommandBuilder::new("unblock", "Show a blocked member in server lists again")
                     .option(UserBuilder::new("user", "Member to unblock").required(true)),
             )
             .option(
-                SubCommandBuilder::new("crownsettings", "Configure or view this server's crown rules and blocked users")
-                    .option(IntegerBuilder::new("min-plays", "Minimum plays required to claim a crown").min_value(1).max_value(10_000).required(false))
-                    .option(BooleanBuilder::new("enabled", "Enable or disable crowns in this server").required(false)),
+                SubCommandBuilder::new("crownsettings", "View or change server crown rules")
+                    .option(IntegerBuilder::new("min-plays", "Minimum plays needed for a crown").min_value(1).max_value(10_000).required(false))
+                    .option(BooleanBuilder::new("enabled", "Turn crowns on or off").required(false)),
             )
             .option(
-                SubCommandBuilder::new("prefix", "Change the text command prefix for this server")
+                SubCommandBuilder::new("prefix", "Change this server's text prefix")
                     .option(StringBuilder::new("prefix", "New prefix (1 to 5 characters)").min_length(1).max_length(5).required(true)),
             )
-            .option(SubCommandBuilder::new("refreshmembers", "Reload this server's member list from Discord"))
+            .option(SubCommandBuilder::new("refreshmembers", "Reload this server's member list"))
             .default_member_permissions(Permissions::MANAGE_GUILD)
             .build(),
-        cmd("selfblock", "Hide yourself from this server's WhoKnows and crowns").build(),
-        cmd("selfunblock", "Show yourself in this server's WhoKnows and crowns again").build(),
-        cmd("persona", "Your listening personality archetype and trait bars").option(target_user()).build(),
-        cmd("sessions", "Listening sessions, longest marathons, daily streaks and droughts").option(target_user()).build(),
-        cmd("loyalty", "Your ride-or-die artists and ghosted past favorites").option(target_user()).build(),
-        cmd("roast", "A data-backed roast of a listening history").option(target_user()).build(),
-        cmd("roulette", "Spin a forgotten track from your vault or a server member's favorite")
+        cmd("selfblock", "Hide yourself from this server's lists and crowns").build(),
+        cmd("selfunblock", "Show yourself in this server's lists and crowns again").build(),
+        cmd("persona", "Your listening personality and traits").option(target_user()).build(),
+        cmd("sessions", "Listening sessions, marathons and streaks").option(target_user()).build(),
+        cmd("loyalty", "Most loyal artists and dropped favorites").option(target_user()).build(),
+        cmd("roast", "Roast a listening history").option(target_user()).build(),
+        cmd("roulette", "Pick a random forgotten track or server favorite")
             .option(StringBuilder::new("mode", "Personal vault or server pick").required(false).choices([("My vault", "vault"), ("Server pick", "server")]))
             .build(),
-        cmd("privacy", "View or change your global WhoKnows visibility and stored token")
-            .option(StringBuilder::new("visibility", "Show or hide yourself in global WhoKnows").required(false).choices([
-                ("Visible in global WhoKnows", "visible"),
-                ("Hidden from global WhoKnows", "hidden"),
+        cmd("privacy", "Manage global visibility and your stored token")
+            .option(StringBuilder::new("visibility", "Show or hide in global WhoKnows").required(false).choices([
+                ("Visible", "visible"),
+                ("Hidden", "hidden"),
             ]))
-            .option(StringBuilder::new("token", "Delete your stored ListenBrainz token (keeps your history)").required(false).choices([
+            .option(StringBuilder::new("token", "Delete your saved ListenBrainz token").required(false).choices([
                 ("Delete stored token", "delete"),
             ]))
             .build(),
-        cmd("remove", "Delete your account and all your data").build(),
+        cmd("remove", "Delete your account and all data").build(),
         cmd("help", "List of commands").build(),
-        cmd("timezone", "Set the time zone your days and hours are counted in")
+        cmd("timezone", "Set your time zone for daily stats")
             .option(StringBuilder::new("zone", "City or time zone, e.g. Istanbul").required(false).autocomplete(true))
             .build(),
     ];
@@ -585,35 +585,35 @@ const KIND_CHOICES: [(&str, &str); 3] = [("Artists", "artist"), ("Albums", "albu
 
 /// Slash versions of the history commands: (name, description).
 const HIST_SLASH: [(&str, &str); 29] = [
-    ("topdays", "Your busiest listening days, ranked by play count"),
-    ("overview", "Your last days: plays, genres and top artist, album and track per day"),
+    ("topdays", "Your busiest listening days"),
+    ("overview", "Recent days: plays, genres and top picks"),
     ("streak", "Your current artist, album and track streak"),
     ("streaks", "Your longest streaks"),
-    ("gaps", "What you came back to after the longest break"),
-    ("discoveries", "Artists, albums or tracks you discovered recently"),
+    ("gaps", "Longest breaks before returning to an artist, album or track"),
+    ("discoveries", "Artists, albums or tracks you found recently"),
     ("discoverydate", "When you first listened to something"),
     ("lastlistened", "When you last listened to something"),
-    ("pace", "When you'll reach a play count"),
-    ("artistpace", "When you'll reach a play count for an artist"),
-    ("milestone", "Your nth listen"),
+    ("pace", "When you'll hit a play-count goal"),
+    ("artistpace", "When you'll hit a play-count goal for an artist"),
+    ("milestone", "Find your nth listen"),
     ("year", "Your year in music"),
     ("recap", "Summary of a period"),
     ("taste", "Compare your taste with someone"),
     ("affinity", "Who in this server listens most like you"),
-    ("iceberg", "Your artists by how known they are on ListenBrainz"),
+    ("iceberg", "Your artists from mainstream to niche"),
     ("receipt", "Your top tracks as a receipt"),
-    ("overdue", "What you used to play often and haven't lately"),
+    ("overdue", "Favorites you haven't played in a while"),
     ("comebacks", "What you came back to after a break"),
-    ("onthisday", "This day in earlier years, and songs released on it"),
+    ("onthisday", "This day in past years and songs released today"),
     ("movers", "What climbed your all-time top"),
-    ("growth", "Your plays per year, or per month of a year, as a chart"),
-    ("obsessions", "Your biggest days with one song, and one-song artists"),
+    ("growth", "Your plays per year or per month"),
+    ("obsessions", "Biggest single-song days and one-song artists"),
     ("hidden", "Tracks you play that few others on ListenBrainz do"),
-    ("obscurity", "How underground your artists are, and who here is most"),
-    ("decades", "When the music you play came out, as a chart"),
-    ("listeningtime", "How long you listened, by track lengths"),
-    ("clock", "When you listen: weekday and hour, as a chart"),
-    ("unlinked", "Your top tracks ListenBrainz can't match to MusicBrainz"),
+    ("obscurity", "How niche your artists are vs. the server"),
+    ("decades", "When the music you play was released"),
+    ("listeningtime", "Total listening time from track lengths"),
+    ("clock", "When you listen by weekday and hour"),
+    ("unlinked", "Your top tracks ListenBrainz couldn't match"),
 ];
 
 fn parse_slash(data: &CommandData) -> Option<Cmd> {
@@ -1926,7 +1926,7 @@ impl Bot {
                 };
                 let status = match status {
                     SyncStatus::Reconciled => "Reconciled recent edits with ListenBrainz.".to_owned(),
-                    SyncStatus::Current => "The stored row count matches ListenBrainz. Use `,update full` for older edits.".to_owned(),
+                    SyncStatus::Current => "Your history is in sync with ListenBrainz. Use `,update full` for older edits.".to_owned(),
                     SyncStatus::MissingRows(diff) => {
                         if drastic_drift(stored.stored_rows(), stored.stored_rows() + diff).is_some() {
                             reexport_hint(diff)
@@ -2155,7 +2155,7 @@ pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> 
             && self.db().ambiguous_name(kind, id).await?
         {
             if typed {
-                return Ok(Err(reply("That name matches multiple MusicBrainz identities. Run the command without a name while playing the one you mean.")));
+                return Ok(Err(reply("That name matches more than one entry. Run the command without a name while playing the one you mean.")));
             }
             if !has_mapping_mbid(kind, &subject.2.1)
                 && let Some(track) = subject.2.0.as_deref()
@@ -2525,23 +2525,23 @@ impl Bot {
     /// Interactive `/privacy` card showing global WhoKnows visibility and stored-token controls.
     fn privacy_card(&self, owner: i64, hidden: bool, has_token: bool, keep_token: bool, notice: Option<&str>) -> Out {
         let (status, button_label, style) = if hidden {
-            ("You are currently **hidden** from global WhoKnows.", "Show me in global WhoKnows", ButtonStyle::Primary)
+            ("Global WhoKnows: **hidden**.", "Show me in global WhoKnows", ButtonStyle::Primary)
         } else {
-            ("You are currently **visible** in global WhoKnows.", "Hide me from global WhoKnows", ButtonStyle::Secondary)
+            ("Global WhoKnows: **visible**.", "Hide me from global WhoKnows", ButtonStyle::Secondary)
         };
         let token_status = if has_token && keep_token {
-            "ListenBrainz token: **stored encrypted** (for `,update full` & your own rate limit)."
+            "Saved token: **encrypted** (for `,update full` & faster limits)."
         } else if has_token {
-            "ListenBrainz token: **scheduled for deletion** once your current import finishes."
+            "Saved token: **deleting after current import**."
         } else {
-            "ListenBrainz token: **not stored**."
+            "Saved token: **none**."
         };
         let mut desc = format!("{status}\n{token_status}");
         if let Some(note) = notice {
             desc.push_str(&format!("\n\n{note}"));
         }
         desc.push_str(&format!(
-            "\n-# Server WhoKnows visibility is controlled separately via {} / {}.",
+            "\n-# Server visibility: {} / {}.",
             self.cmd_mention("selfblock"), self.cmd_mention("selfunblock"),
         ));
         let embed = reply(desc);
@@ -2582,8 +2582,8 @@ impl Bot {
             "stats" => format!(
                 "**Now Playing & Stats** (most accept `@user` in servers)\n\
                  {} · {} · {}: now playing, recent tracks & profile\n\
-                 {} · {} · {}: paginated top lists · {}: search your library\n\
-                 {} · {} · {}: detailed artist / album / track info · {}: album art\n\
+                 {} · {} · {}: top lists · {}: search your library\n\
+                 {} · {} · {}: artist / album / track info · {}: album art\n\
                  {} · {} · {}: tracks and albums by artist or album\n\
                  {} · {} · {} · {}: play counts\n\
                  -# Tip: Right-click any member → Apps → **Now Playing**, **Listening Profile**, or **Compare Taste**.",
@@ -2599,7 +2599,7 @@ impl Bot {
                  {} · {} · {}: global WhoKnows across the bot\n\
                  {} · {}: server artist crowns & leaderboard\n\
                  {} · {} · {} · {}: server leaderboards\n\
-                 {} · {}: server iceberg & superlative awards\n\
+                 {} · {}: server iceberg & awards\n\
                  {} · {}: compare taste & find your closest server neighbors",
                 m("wk"), m("wkalbum"), m("wktrack"),
                 m("gwk"), m("gwkalbum"), m("gwktrack"),
@@ -2617,8 +2617,8 @@ impl Bot {
                  {} · {} · {} · {} · {}: overdue, comebacks, movers, on this day & obsessions\n\
                  {} · {} · {} · {} · {} · {} · {}: growth, decades, clock, listening time, hidden gems, obscurity & unlinked\n\
                  {} · {} · {} · {} · {}: persona, sessions, loyalty, roast & roulette\n\
-                 {} · {} · {}: ListenBrainz loved/hated feedback, pinned tracks & discovery (fresh releases, map, recs, playlists, radio, color, YIM)\n\
-                 {} · {} · {}: image charts with interactive Edit modal",
+                 {} · {} · {}: loved/hated tracks, pins & discovery (fresh, map, recs, playlists, radio, color, YIM)\n\
+                 {} · {} · {}: image charts (with Edit button)",
                 m("overview"), m("topdays"), m("streak"), m("streaks"), m("gaps"),
                 m("discoveries"), m("discoverydate"), m("lastlistened"),
                 m("pace"), m("artistpace"), m("milestone"),
@@ -2631,10 +2631,10 @@ impl Bot {
             ),
             "settings" => format!(
                 "**Account & Server Settings**\n\
-                 {}: connect your ListenBrainz account (private modal)\n\
-                 {}: fetch your latest listens · {}: set your time zone\n\
-                 {}: visibility & stored token · {} / {}: server visibility\n\
-                 {}: permanently delete your account and data\n\
+                 {}: connect your ListenBrainz account\n\
+                 {}: sync latest listens · {}: set your time zone\n\
+                 {}: global visibility & saved token · {} / {}: server visibility\n\
+                 {}: delete your account and data\n\
                  {} · {} · {} · {} · {}: server settings (Manage Server)",
                 m("login"),
                 m("update"), m("timezone"),

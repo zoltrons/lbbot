@@ -462,13 +462,13 @@ impl Bot {
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::Id).await?;
         let missing: Vec<(i32, u32)> = top.iter().copied().filter(|(t, _)| facts.get(t).is_some_and(|f| f.mbid.is_none())).collect();
         if missing.is_empty() {
-            return Ok(embed(String::new(), format!("All of your top {} tracks have a MusicBrainz recording ID.", top.len())));
+            return Ok(embed(String::new(), format!("All of your top {} tracks are linked on ListenBrainz.", top.len())));
         }
         let shown = &missing[..missing.len().min(15)];
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(t, n)| format!("**{}**: {}", names[t], crate::bot::count(*n, "play")));
         let e = embed(format!("Unlinked tracks: {} of your top {}", missing.len(), top.len()), numbered(lines));
-        Ok(footer(e, "The bot has no verified MusicBrainz recording ID for these tracks. Check their mappings at https://listenbrainz.org/settings/link-listens"))
+        Ok(footer(e, "ListenBrainz couldn't match these tracks yet. Link them at https://listenbrainz.org/settings/link-listens"))
     }
 }
 

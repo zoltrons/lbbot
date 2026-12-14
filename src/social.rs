@@ -25,8 +25,8 @@ use crate::{
 pub(crate) const PAGE_SIZE: usize = 15;
 const LIVE_NOTE: &str = "Straight from ListenBrainz while the history imports.";
 const OUTSIDER_NOTE: &str = "Not on the bot: straight from ListenBrainz.";
-const STATS_NOTE: &str = "From ListenBrainz's stats (updated daily for recent listens; imports and deletions can take up to two weeks), while the history imports.";
-const OUTSIDER_STATS_NOTE: &str = "Not on the bot: from ListenBrainz's stats (updated daily for recent listens; imports and deletions can take up to two weeks).";
+const STATS_NOTE: &str = "Live ListenBrainz stats while importing (imports/deletions can lag up to 2 weeks).";
+const OUTSIDER_STATS_NOTE: &str = "Not on the bot — live ListenBrainz stats (imports/deletions can lag up to 2 weeks).";
 
 // Leave room for 15 ranks, counts and shares, plus the title and import note in a 4000-character card.
 fn list_name(escaped: &str) -> String {
@@ -161,7 +161,7 @@ impl Bot {
         let guild = if global { None } else { ctx.guild };
         let candidates = self.db().namesake_candidates(kind, base_id, guild).await?;
         if candidates.is_empty() {
-            return Ok(reply("That name matches multiple MusicBrainz identities. Run the command without a name while playing the one you mean.").into());
+            return Ok(reply("That name matches more than one entry. Run the command without a name while playing the one you mean.").into());
         }
         let options: Vec<SelectMenuOption> = candidates
             .into_iter()
@@ -193,7 +193,7 @@ impl Bot {
         });
         let embed = embed(
             format!("Multiple matches for {display}"),
-            "This name matches more than one MusicBrainz identity. Pick one below:".into(),
+            "More than one match for this name. Pick one below:".into(),
         )
         .build();
         Ok(Out {

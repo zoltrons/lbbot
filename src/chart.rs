@@ -238,27 +238,27 @@ pub(crate) fn slash_command() -> Command {
     let common = |sub: SubCommandBuilder, what: &str| {
         sub.option(StringBuilder::new("time-period", "Time period (default: weekly)").required(false).choices(choices.clone()))
             .option(StringBuilder::new("size", "Chart size (default: 3x3)").required(false).choices(SIZES))
-            .option(StringBuilder::new("titles", "Title display setting").required(false).choices([
+            .option(StringBuilder::new("titles", "Labels on tiles").required(false).choices([
                 ("Titles", "titles"),
                 ("No titles", "nt"),
                 ("Titles and playcounts", "pc"),
             ]))
             .option(BooleanBuilder::new("skip", format!("Skip {what} without an image")).required(false))
-            .option(UserBuilder::new("user", "The user to show (default: you)").required(false))
+            .option(UserBuilder::new("user", "Server member (default: you)").required(false))
             .option(BooleanBuilder::new("rainbow", "Sort by cover color").required(false))
-            .option(BooleanBuilder::new("private", "Only show the response to you").required(false))
+            .option(BooleanBuilder::new("private", "Only visible to you").required(false))
     };
     let artist = || StringBuilder::new("artist", "Only this artist").required(false).autocomplete(true);
     let decades = (195..=this_year() / 10).map(|d| (format!("{}s", d * 10), d * 10));
-    let albums = SubCommandBuilder::new("albums", "Generates an album image chart")
+    let albums = SubCommandBuilder::new("albums", "Album cover grid")
         .option(artist())
         .option(IntegerBuilder::new("released", "Albums released in this year").min_value(1900).max_value(2100).required(false))
         .option(IntegerBuilder::new("decade", "Albums released in this decade").choices(decades).required(false))
         .option(BooleanBuilder::new("hide-singles", "Hide singles").required(false));
-    CommandBuilder::new("chart", "Image charts of your top albums, artists or tracks", CommandType::ChatInput)
+    CommandBuilder::new("chart", "Image grids of your top albums, artists or tracks", CommandType::ChatInput)
         .option(common(albums, "albums"))
-        .option(common(SubCommandBuilder::new("artists", "Generates an artist image chart"), "artists"))
-        .option(common(SubCommandBuilder::new("tracks", "Generates a track image chart").option(artist()), "tracks"))
+        .option(common(SubCommandBuilder::new("artists", "Artist photo grid"), "artists"))
+        .option(common(SubCommandBuilder::new("tracks", "Track cover grid").option(artist()), "tracks"))
         .build()
 }
 
