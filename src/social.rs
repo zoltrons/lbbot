@@ -448,7 +448,7 @@ impl Bot {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during top list failed");
         }
         let label = o.period.as_ref().map_or("all time".to_owned(), |p| p.1.clone());
-        self.render_top_page(ctx.discord_id, &user, &name, target_guild, kind, days, &label, 0).await
+        self.render_top_page(ctx.discord_id, &user, &name, target_guild, kind, days, &label, page).await
     }
 
     pub(crate) async fn top_turn(&self, ctx: &Ctx, target_user_id: i32, kind: Kind, days: i64, page: usize) -> Result<Out> {

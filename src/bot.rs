@@ -1553,9 +1553,22 @@ impl Bot {
             }
             _ => None,
         };
+        let caller_id = caller.as_ref().map(|u| u.id);
         let fut = Box::pin(self.run_inner(ctx, caller, cmd));
         match user_token {
-            Some(tok) => crate::lb::with_user_token(tok, fut).await,
+            Some(tok) => {
+                let (out, rejected) = crate::lb::with_user_token(tok, fut).await;
+                if rejected && let Some(uid) = caller_id {
+                    tracing::info!(user_id = uid, "clearing revoked ListenBrainz user token after 401");
+                    let defer = self.ingest.is_importing(uid);
+                    if let Err(e) = self.db().clear_stored_token(uid, defer).await {
+                        tracing::warn!(user_id = uid, error = %redacted(e.as_ref()), "couldn't clear revoked user token");
+                    } else if defer && !self.ingest.is_importing(uid) {
+                        let _ = self.db().clear_stored_token(uid, false).await;
+                    }
+                }
+                out
+            }
             None => fut.await,
         }
     }

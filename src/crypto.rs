@@ -22,6 +22,7 @@ const TOKEN_V3: u8 = 3;
 pub struct Crypto {
     tokens_v2: XChaCha20Poly1305,
     tokens_v3_root: Zeroizing<[u8; 32]>,
+    has_enc_key: bool,
     ids: Zeroizing<[u8; 32]>,
 }
 
@@ -41,19 +42,20 @@ impl Crypto {
         };
         let raw = decode32(key, "TOKEN_KEY")?;
         let tokens_v2_key = Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token encryption", raw.as_slice()));
-        let tokens_v3_root = match enc_key.map(str::trim).filter(|s| !s.is_empty()) {
+        let (tokens_v3_root, has_enc_key) = match enc_key.map(str::trim).filter(|s| !s.is_empty()) {
             Some(extra) => {
                 let enc = decode32(extra, "TOKEN_ENC_KEY")?;
                 let mut combined = Zeroizing::new([0u8; 64]);
                 combined[..32].copy_from_slice(raw.as_slice());
                 combined[32..].copy_from_slice(enc.as_slice());
-                Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token v3 split", combined.as_slice()))
+                (Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token v3 split", combined.as_slice())), true)
             }
-            None => Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token v3", raw.as_slice())),
+            None => (Zeroizing::new(blake3::derive_key("lbbot 2026 listenbrainz token v3", raw.as_slice())), false),
         };
         Ok(Self {
             tokens_v2: XChaCha20Poly1305::new(&Key::from(*tokens_v2_key)),
             tokens_v3_root,
+            has_enc_key,
             ids: Zeroizing::new(blake3::derive_key("lbbot 2026 discord id hash", raw.as_slice())),
         })
     }
@@ -68,6 +70,18 @@ impl Crypto {
     /// Identifies `TOKEN_KEY` without revealing it, so a wrong key is caught before it hashes anything.
     pub fn key_check(&self) -> String {
         format!("{:016x}", self.id(0))
+    }
+
+    /// Whether a separate `TOKEN_ENC_KEY` was configured.
+    pub fn has_enc_key(&self) -> bool {
+        self.has_enc_key
+    }
+
+    /// Identifies the active `TOKEN_V3` root key (including `TOKEN_ENC_KEY` when set) without revealing it.
+    pub fn enc_key_check(&self) -> String {
+        let hash = blake3::keyed_hash(&self.tokens_v3_root, b"lbbot-token-v3-check");
+        let n = u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes"));
+        format!("{n:016x}")
     }
 
     /// Short form of `id` for logs.
@@ -225,6 +239,14 @@ mod tests {
         assert_ne!(c.id(id), id);
         assert_ne!(c.id(id), c.id(id + 1));
         assert_ne!(c.id(id), other.id(id), "the hash depends on TOKEN_KEY");
+        let with_enc = super::Crypto::from_base64_with_enc_key(
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            Some("HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo="),
+        ).unwrap();
+        assert!(!c.has_enc_key());
+        assert!(with_enc.has_enc_key());
+        assert_eq!(c.key_check(), with_enc.key_check(), "TOKEN_ENC_KEY does not change Discord ID hashes");
+        assert_ne!(c.enc_key_check(), with_enc.enc_key_check(), "enc_key_check detects missing or changed TOKEN_ENC_KEY");
     }
 
     proptest::proptest! {

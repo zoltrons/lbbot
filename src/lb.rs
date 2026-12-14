@@ -206,9 +206,14 @@ pub enum Prio {
     Background,
 }
 
+struct UserTokenScope {
+    token: zeroize::Zeroizing<String>,
+    rejected: std::sync::atomic::AtomicBool,
+}
+
 tokio::task_local! {
     static BACKGROUND: ();
-    static USER_TOKEN: zeroize::Zeroizing<String>;
+    static USER_TOKEN: UserTokenScope;
 }
 
 /// Runs `f` with all its ListenBrainz requests at `Prio::Background`, also those of lookups commands share (art).
@@ -218,8 +223,16 @@ pub async fn in_background<T>(f: impl std::future::Future<Output = T>) -> T {
 
 /// Runs `f` authenticating ListenBrainz read/metadata requests with the caller's own token
 /// (wiped from RAM on drop), falling back to `LB_TOKEN` if the user revoked their token.
-pub async fn with_user_token<T>(token: zeroize::Zeroizing<String>, f: impl std::future::Future<Output = T>) -> T {
-    USER_TOKEN.scope(token, f).await
+/// Returns `(output, token_rejected)` so the caller can clear a revoked stored token.
+pub async fn with_user_token<T>(token: zeroize::Zeroizing<String>, f: impl std::future::Future<Output = T>) -> (T, bool) {
+    let scope = UserTokenScope { token, rejected: std::sync::atomic::AtomicBool::new(false) };
+    USER_TOKEN
+        .scope(scope, async {
+            let out = f.await;
+            let rejected = USER_TOKEN.with(|s| s.rejected.load(std::sync::atomic::Ordering::Relaxed));
+            (out, rejected)
+        })
+        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,8 +522,10 @@ impl Lb {
         if let Some(t) = token {
             return r.header("Authorization", format!("Token {t}"));
         }
-        if let Ok(header) = USER_TOKEN.try_with(|t| (!t.is_empty()).then(|| format!("Token {}", t.as_str())))
-            && let Some(val) = header
+        if let Ok(header) = USER_TOKEN.try_with(|s| {
+            (!s.token.is_empty() && !s.rejected.load(std::sync::atomic::Ordering::Relaxed))
+                .then(|| format!("Token {}", s.token.as_str()))
+        }) && let Some(val) = header
         {
             return r.header("Authorization", val);
         }
@@ -605,7 +620,6 @@ impl Lb {
                 continue;
             }
             let remaining = header("x-ratelimit-remaining")
-                .or_else(|| header("x-ratelimit-limit"))
                 .unwrap_or(WINDOW_REQUESTS)
                 .min(u64::from(u32::MAX)) as u32;
             self.gate.lock().unwrap().observe(window, remaining, reset, is_probe);
@@ -637,7 +651,7 @@ impl Lb {
             if status == StatusCode::UNAUTHORIZED
                 && !fell_back
                 && !self.service_token.is_empty()
-                && USER_TOKEN.try_with(|t| !t.is_empty()).unwrap_or(false)
+                && USER_TOKEN.try_with(|s| !s.token.is_empty()).unwrap_or(false)
                 && let Some(cloned) = req.try_clone()
                 && let Ok(mut built) = cloned.build()
                 && !built.url().path().starts_with("/1/export")
@@ -645,6 +659,7 @@ impl Lb {
                 && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Token {}", self.service_token))
             {
                 fell_back = true;
+                let _ = USER_TOKEN.try_with(|s| s.rejected.store(true, std::sync::atomic::Ordering::Relaxed));
                 tracing::debug!("stored user token returned 401; falling back to service token for this request");
                 built.headers_mut().insert(reqwest::header::AUTHORIZATION, val);
                 req = RequestBuilder::from_parts(self.http.clone(), built);
@@ -2399,12 +2414,14 @@ pub(crate) mod tests {
             anyhow::Ok(auths)
         });
         let user_tok = zeroize::Zeroizing::new("user-secret-tok".to_owned());
-        let (ok_count, fallback_count, export_err) = super::with_user_token(user_tok, async {
+        let (res, rejected) = super::with_user_token(user_tok, async {
             let a = lb.listen_count("alice", super::Prio::Command).await?;
             let b = lb.listen_count("alice", super::Prio::Command).await?;
             let c = lb.export_status("user-secret-tok", 7).await;
             anyhow::Ok((a, b, c))
-        }).await?;
+        }).await;
+        let (ok_count, fallback_count, export_err) = res?;
+        assert!(rejected, "401 fallback must flag the stored user token as rejected");
         assert_eq!(ok_count, 42);
         assert_eq!(fallback_count, 99);
         assert!(export_err.is_err(), "personal export endpoint must never silently fall back to LB_TOKEN");

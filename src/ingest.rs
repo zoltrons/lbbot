@@ -111,11 +111,18 @@ pub enum SyncStatus {
     Unverified,
 }
 
-/// Returns `Some(diff)` when ListenBrainz's total differs drastically from stored rows (100+ rows, or >=5% with at least 25 rows),
-/// indicating a bulk import, mass deletion, or major history rewrite where incremental sync is insufficient.
+/// Returns `Some(diff)` when ListenBrainz's total differs drastically from stored rows, indicating a bulk import,
+/// mass deletion, or major history rewrite where incremental sync is insufficient.
+/// When ListenBrainz reports *fewer* rows than stored, require at least 1% (and 100+ rows) so normal
+/// 0.05–0.25% ListenBrainz counter lag on large accounts (100k+ listens) does not trigger false warnings.
 pub(crate) fn drastic_drift(stored: i64, upstream: i64) -> Option<i64> {
     let diff = (upstream - stored).abs();
-    (diff >= 100 || (stored > 0 && diff >= 25 && diff * 20 >= stored)).then_some(diff)
+    let is_drastic = if upstream < stored {
+        stored > 0 && diff >= 100 && diff * 100 >= stored
+    } else {
+        diff >= 100 || (stored > 0 && diff >= 25 && diff * 20 >= stored)
+    };
+    is_drastic.then_some(diff)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -267,6 +274,11 @@ impl Ingest {
             && let Err(e) = self.db.drop_unkept_token(user_id).await
         {
             tracing::warn!(user_id, error = %crate::bot::redacted(e.as_ref()), "couldn't drop unkept token after import");
+        } else if force
+            && matches!(&result, Err(e) if token_refused(e))
+            && let Err(e) = self.db.clear_stored_token(user_id, false).await
+        {
+            tracing::warn!(user_id, error = %crate::bot::redacted(e.as_ref()), "couldn't clear revoked token after full rebuild");
         }
         drop(guard);
         if let Err(e) = &result {
@@ -2052,9 +2064,11 @@ mod tests {
         assert_eq!(super::drastic_drift(1000, 1005), None);
         assert_eq!(super::drastic_drift(1000, 990), None);
         assert_eq!(super::drastic_drift(100, 110), None);
-        assert_eq!(super::drastic_drift(400, 425), Some(25), ">=5% and >=25 rows");
-        assert_eq!(super::drastic_drift(10_000, 10_100), Some(100), ">=100 rows");
-        assert_eq!(super::drastic_drift(10_000, 9_850), Some(150));
+        assert_eq!(super::drastic_drift(400, 425), Some(25), ">=5% and >=25 rows upward");
+        assert_eq!(super::drastic_drift(10_000, 10_100), Some(100), ">=100 rows upward");
+        assert_eq!(super::drastic_drift(100_000, 99_800), None, "0.2% LB counter lag on a 100k account is not drastic");
+        assert_eq!(super::drastic_drift(10_000, 9_850), Some(150), "1.5% downward drift with >=100 rows");
+        assert_eq!(super::drastic_drift(100_000, 98_500), Some(1_500), "1.5% downward drift on a 100k account");
     }
 
     #[tokio::test]

@@ -284,6 +284,21 @@ impl Db {
         if keys.is_empty() {
             sqlx::query("INSERT INTO app_state VALUES ($1)").bind(&check).execute(&mut *tx).await?;
         }
+        let enc_check = format!("enc:{}", self.1.enc_key_check());
+        let enc_keys: Vec<String> = sqlx::query_scalar("SELECT name FROM app_state WHERE name LIKE 'enc:%'").fetch_all(&mut *tx).await?;
+        anyhow::ensure!(
+            enc_keys.iter().all(|k| *k == enc_check),
+            "TOKEN_ENC_KEY differs from the key this database was set up with",
+        );
+        if enc_keys.is_empty() {
+            // Record the TOKEN_V3 key fingerprint once TOKEN_ENC_KEY is supplied or any TOKEN_V3 row exists.
+            let has_v3: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE lb_token IS NOT NULL AND get_byte(lb_token, 0) = 3)",
+            ).fetch_one(&mut *tx).await?;
+            if self.1.has_enc_key() || has_v3 {
+                sqlx::query("INSERT INTO app_state VALUES ($1)").bind(&enc_check).execute(&mut *tx).await?;
+            }
+        }
         let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'hashed_ids')").fetch_one(&mut *tx).await?;
         // `refuse_unconverted_ids` already turned away a database with rows and no marker.
         if !done {
@@ -1155,7 +1170,7 @@ impl Db {
         sqlx::query("UPDATE users SET indexed = true,
                             lb_token = CASE WHEN keep_token THEN lb_token ELSE NULL END,
                             export_id = NULL, export_requested_at = NULL, reexport_needed = false,
-                            export_boundary_verified = $2, counting_version = $3, credits_scanned = true WHERE id = $1")
+                            export_boundary_verified = $2, counting_version = $3 WHERE id = $1")
             .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).execute(&mut **tx).await?;
         // Lock guilds in the same order for concurrent imports.
         let held: Vec<(i64, i32)> = sqlx::query_as(
