@@ -10,7 +10,7 @@ When you run `/login`:
 
 - A keyed hash of your Discord user ID, never the ID itself. The hash is made with the bot's secret key, so without that key nobody can tell which Discord account a row belongs to.
 - Your ListenBrainz username.
-- Your ListenBrainz user token, encrypted (see [SECURITY.md](SECURITY.md)), and the pending export ID. The bot deletes them once it verifies the import. After a failed import it keeps the encrypted token for a retry with `,update`. You can delete it by removing your account. It then tells you, as a reply to your `/login` or, after 15 minutes, in a direct message. Your Discord ID is only kept in memory for that message.
+- Your ListenBrainz user token, encrypted (see [SECURITY.md](SECURITY.md)), and the pending export ID. By default the bot deletes your token once it verifies the import. During `/login` you can optionally choose **Keep encrypted** so `,update full` can request official ListenBrainz exports in one command without logging in again; you can switch back anytime by re-running `/login` with **Delete after import**, deleting your account with `/remove`, or revoking the token on ListenBrainz. After a failed import the encrypted token is kept for a retry with `,update`. It then tells you, as a reply to your `/login` or, after 15 minutes, in a direct message. Your Discord ID is only kept in memory for that message.
 
 After login, the bot downloads your ListenBrainz history and keeps:
 

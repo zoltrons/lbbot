@@ -193,12 +193,21 @@ impl Ingest {
 
     /// Hold the same claim from account changes through the import. Failures that a later attempt can fix
     /// (ListenBrainz down, a slow or failed export) are retried before they are reported.
-    pub(crate) async fn index_now(self: &Arc<Self>, user_id: i32, mut guard: BusyGuard) -> Result<Option<i32>> {
+    pub(crate) async fn index_now(self: &Arc<Self>, user_id: i32, guard: BusyGuard) -> Result<Option<i32>> {
+        self.run_index(user_id, guard, false).await
+    }
+
+    /// Re-import an already-indexed account through ListenBrainz's official Export API (requires a stored token).
+    pub(crate) async fn index_full(self: &Arc<Self>, user_id: i32, guard: BusyGuard) -> Result<Option<i32>> {
+        self.run_index(user_id, guard, true).await
+    }
+
+    async fn run_index(self: &Arc<Self>, user_id: i32, mut guard: BusyGuard, force: bool) -> Result<Option<i32>> {
         let discord_hash = guard.1;
         self.progress.lock().unwrap().insert(user_id, (Phase::Requesting, crate::hist::now()));
         let mut retries = 0;
         let result = loop {
-            let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET).await;
+            let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, force).await;
             match result {
                 Err(e) if retries < self.retry.0 && !token_refused(&e) && !account_gone(&e) => {
                     retries += 1;
@@ -249,10 +258,10 @@ impl Ingest {
         Some(format!("Step: {}. Started <t:{started}:R>.", phase.describe()))
     }
 
-    async fn index(&self, user_id: i32, export_budget: Duration, verification_budget: Duration) -> Result<Option<i32>> {
+    async fn index(&self, user_id: i32, export_budget: Duration, verification_budget: Duration, force: bool) -> Result<Option<i32>> {
         self.recent.invalidate(&user_id);
         let user = self.db.user(user_id).await?;
-        if user.indexed || user.lb_token.is_none() {
+        if (!force && user.indexed) || user.lb_token.is_none() {
             return Ok(None);
         }
         let token = self.db.token(&user)?.context("no token stored; run /login again")?;
@@ -449,26 +458,6 @@ impl Ingest {
         tx.commit().await?;
         self.mark_recent(user.id);
         Ok(counted)
-    }
-
-    pub async fn full_sync(self: &Arc<Self>, user: &User) -> Result<Option<usize>> {
-        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
-        let Some(user) = self.db.indexed_account(user).await? else { return Ok(None) };
-        let _permit = self.heavy.acquire().await?;
-        let before = self.lb.listen_count(&user.lb_name, Prio::Command).await?;
-        let (entries, complete) = self.read_pages(&user.lb_name, 0, false, Prio::Command,
-            Some(tokio::time::Instant::now() + EXPORT_VERIFICATION_BUDGET), &mut None, usize::MAX).await;
-        match complete {
-            Ok(true) => {}
-            Ok(false) => return Ok(None),
-            Err(e) if e.is::<PagingLimit>() => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        let after = self.lb.listen_count(&user.lb_name, Prio::Command).await?;
-        if before != after || entries.len() as i64 != after {
-            return Ok(None);
-        }
-        Ok(Some(self.replace_checked(&user, entries).await?))
     }
 
     async fn update(self: &Arc<Self>, user: &User, prio: Prio) -> Result<Refresh> {
@@ -807,102 +796,6 @@ impl Pager {
 }
 
 /// Like fmbot, twice a day: fetches new listens for users who don't run commands, so WhoKnows lists show
-/// everyone's current counts. Users who ran a command meanwhile only cost one request.
-/// Rebuilds, one account at a time, histories stored before the current counting rules (`db::COUNTING_VERSION`).
-/// Listens are public, so this needs no token: accounts keep working on their old history until theirs is done.
-/// An account busy with a login, update or command is tried again on the next pass; one that failed (paging came
-/// back short, or a second held more listens than a page) keeps its old history until the next start.
-pub async fn rebuild_loop(ingest: Arc<Ingest>) {
-    let mut failed = std::collections::HashSet::new();
-    loop {
-        let users = match ingest.db.outdated_users().await {
-            Ok(users) => users.into_iter().filter(|id| !failed.contains(id)).collect::<Vec<_>>(),
-            Err(error) => return tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "rebuild: listing users failed"),
-        };
-        if users.is_empty() {
-            return;
-        }
-        for user_id in users {
-            match ingest.rebuild(user_id).await {
-                Ok(Some(counted)) => tracing::info!(user_id, counted, "rebuilt history with the current counting rules"),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(user_id, error = %crate::bot::redacted(error.as_ref()), "history rebuild failed");
-                    failed.insert(user_id);
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(600)).await;
-    }
-}
-
-/// Once per account indexed before credits were stored: reads its listens from ListenBrainz again, only so that
-/// `Db::intern` stores the tracks' credited artists (migration 0016). History and counters aren't touched: the
-/// counters read the credits when queried. An account that fails is tried again on the next start.
-pub async fn credits_loop(ingest: Arc<Ingest>) {
-    let users = match ingest.db.unscanned_credit_users().await {
-        Ok(users) => users,
-        Err(error) => return tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "credits: listing users failed"),
-    };
-    for user_id in users {
-        match ingest.scan_credits(user_id).await {
-            Ok(read) => tracing::info!(user_id, read, "read credited artists"),
-            Err(error) => tracing::warn!(user_id, error = %crate::bot::redacted(error.as_ref()), "reading credited artists failed"),
-        }
-    }
-}
-
-impl Ingest {
-    async fn scan_credits(&self, user_id: i32) -> Result<usize> {
-        let user = self.db.user(user_id).await?;
-        let _permit = self.heavy.acquire().await?;
-        let (mut cursor, mut read) = (0, 0);
-        loop {
-            let (entries, complete) = self.read_pages(&user.lb_name, cursor, false, Prio::Background, None, &mut None, usize::MAX).await;
-            read += entries.len();
-            match complete {
-                // A second that fills a page: read the one page the API gives for it, then go on after it. The rest of
-                // that second is only in an export, which needs the account's token, long gone after its import.
-                // After `cursor = ts` the second's fractional listens can fill a page again: then step one more
-                // second, so the cursor always moves on. The pager drops listens in the cursor's own second, so
-                // that second's fractional listens are read here; its whole-second ones no request can return.
-                Err(error) if let Some(&PagingLimit::SaturatedSecond(ts)) = error.downcast_ref() => {
-                    let page = self.lb.listens_after(&user.lb_name, cursor.max(ts - 1), Prio::Background, &mut None).await?;
-                    read += self.db.intern(&page).await?.len();
-                    tracing::warn!(user_id, second = ts, "credited artists: read only the first page of a full second");
-                    cursor = if ts > cursor { ts } else {
-                        let next = self.lb.listens_after(&user.lb_name, cursor + 1, Prio::Background, &mut None).await?;
-                        read += self.db.intern(&next).await?.len();
-                        cursor + 1
-                    };
-                }
-                result => { result?; break; }
-            }
-        }
-        self.db.mark_credits_scanned(user_id).await?;
-        Ok(read)
-    }
-
-    async fn rebuild(self: &Arc<Self>, user_id: i32) -> Result<Option<usize>> {
-        let user = self.db.user(user_id).await?;
-        if !user.indexed || user.counting_version >= crate::db::COUNTING_VERSION {
-            return Ok(None);
-        }
-        // Re-read the account under the claim in case a new login completed during lookup.
-        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
-        let Some(user) = self.db.indexed_account(&user).await? else { return Ok(None) };
-        if user.counting_version >= crate::db::COUNTING_VERSION { return Ok(None); }
-        let _permit = self.heavy.acquire().await?;
-        // Paging a long history takes minutes and the account may scrobble meanwhile, which only adds rows; LB's
-        // counter runs a little behind the rows it returns, so the rows must at least reach the starting count.
-        let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-        let (entries, complete) = self.read_pages(&user.lb_name, 0, false, Prio::Background, None, &mut None, usize::MAX).await;
-        complete?;
-        anyhow::ensure!(entries.len() as i64 >= before, "paging returned {} of {before} listens", entries.len());
-        Ok(Some(self.replace_checked(&user, entries).await?))
-    }
-}
-
 pub async fn refresh_loop(ingest: Arc<Ingest>) {
     loop {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -1491,26 +1384,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_update_checks_counts_before_replacement() -> anyhow::Result<()> {
+    async fn kept_token_survives_import_and_powers_full_export_rebuild() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(91371, "full-check", "tok").await?;
+        let id = db.upsert_user_opt(91371, "full-export-user", "secret-tok", true).await?;
         db.store(id, db.intern(&[listen(50, 1)]).await?, true).await?;
         db.finish_index(id).await?;
-        const ONE: &str = r#"{"payload":{"count":1}}"#;
-        const TWO: &str = r#"{"payload":{"count":2}}"#;
-        const PAGE_ONE: &str = r#"{"payload":{"listens":[{"listened_at":100,"track_metadata":{"artist_name":"A","track_name":"Changed"}}]}}"#;
-        let (addr, server) = crate::lb::tests::fake_lb(&[
-            (200, 20, ONE), (200, 19, PAGE_ONE), (200, 18, TWO),
-            (200, 17, ONE), (200, 16, PAGE_ONE), (200, 15, ONE),
-        ]).await;
-        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
         let user = db.user(id).await?;
-        assert_eq!(ingest.full_sync(&user).await?, None);
-        assert_eq!(db.user(id).await?.last_ts, 50);
-        assert_eq!(ingest.full_sync(&user).await?, Some(1));
-        assert_eq!(db.user(id).await?.last_ts, 100);
-        assert_eq!(server.await?.len(), 6);
+        assert!(user.keep_token && user.lb_token.is_some(), "opt-in keeps the encrypted token");
+        assert_eq!(db.token(&user)?.as_deref(), Some("secret-tok"));
+
+        // Rebuilding an already-indexed account uses the Export API rather than scraping /listens.
+        db.set_export_id(id, Some(77)).await?;
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        archive.start_file("listens/2026/01.jsonl", zip::write::SimpleFileOptions::default())?;
+        writeln!(archive, r#"{{"listened_at":100,"track_metadata":{{"artist_name":"A","track_name":"Changed"}}}}"#)?;
+        let bytes = archive.finish()?.into_inner();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let replies = [
+                ("GET /1/export/77 ", "application/json", br#"{"export_id":77,"status":"completed"}"#.to_vec()),
+                ("GET /1/export/77/download ", "application/zip", bytes),
+                ("GET /1/user/full-export-user/listen-count ", "application/json", br#"{"payload":{"count":1}}"#.to_vec()),
+                ("GET /1/user/full-export-user/listens?count=1000&min_ts=99 ", "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
+                ("GET /1/user/full-export-user/listen-count ", "application/json", br#"{"payload":{"count":1}}"#.to_vec()),
+            ];
+            for (prefix, mime, body) in replies {
+                let (mut socket, _) = listener.accept().await?;
+                let mut req = [0; 2048];
+                let n = socket.read(&mut req).await?;
+                assert!(req[..n].starts_with(prefix.as_bytes()), "expected {prefix}, got {}", String::from_utf8_lossy(&req[..n.min(80)]));
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
+                socket.write_all(&body).await?;
+            }
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let guard = ingest.claim(user.discord_hash).expect("claim");
+        assert_eq!(ingest.index_full(id, guard).await?, Some(1));
+        let rebuilt = db.user(id).await?;
+        assert_eq!(rebuilt.last_ts, 100);
+        assert!(rebuilt.lb_token.is_some(), "kept token survives full export rebuild");
+        server.await??;
+        // Re-logging with keep_token=false deletes the token after completion.
+        db.upsert_user_opt(91371, "full-export-user", "secret-tok", false).await?;
+        db.finish_index(id).await?;
+        assert!(db.user(id).await?.lb_token.is_none());
         db.delete_user(id).await?;
         Ok(())
     }
@@ -1582,42 +1503,6 @@ mod tests {
         Ok(())
     }
 
-    /// A second that fills a page, then its fractional listens filling another: the credit scan reads the page the
-    /// API gives for each, goes on after them, and marks the account done.
-    #[tokio::test]
-    async fn credit_scan_reads_on_past_full_seconds() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let page = |ts: &str| -> &'static str {
-            let listen = format!(r#"{{"listened_at":{ts},"track_metadata":{{"artist_name":"Full Second","track_name":"Same"}}}}"#);
-            Box::leak(format!(r#"{{"payload":{{"listens":[{}]}}}}"#, vec![listen; crate::lb::PAGE].join(",")).into_boxed_str())
-        };
-        // In the second after the cursor steps to: the pager alone would drop it.
-        const LAST: &str = r#"{"payload":{"listens":[{"listened_at":101.5,"track_metadata":{"artist_name":"Scan Main","track_name":"After",
-            "mbid_mapping":{"artists":[{"artist_credit_name":"Scan Main"},{"artist_credit_name":"Scan Guest"}],
-            "recording_name":"After","recording_mbid":"5da64f24-f9a1-4800-aaee-000000000301"}}}]}}"#;
-        let (whole, fraction) = (page("100"), page("100.5"));
-        // Reads: the second fills a page (twice, as the pager meets it), its one page; the fraction, its one page, the
-        // next second's page; the rest.
-        let responses: &'static [(u16, u32, &'static str)] = Box::leak(Box::new([(200, 50, whole), (200, 50, whole),
-            (200, 50, whole), (200, 50, fraction), (200, 50, fraction), (200, 50, LAST), (200, 50, LAST)]));
-        let (addr, server) = crate::lb::tests::fake_lb(responses).await;
-        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        // Credits outlive accounts: a row from an earlier run would make the check below pass without a read.
-        sqlx::query("DELETE FROM track_credits WHERE recording = '5da64f24-f9a1-4800-aaee-000000000301'").execute(&db.0).await?;
-        let id = db.upsert_user(354, "credit-scan", "token").await?;
-        db.finish_index(id).await?;
-        sqlx::query("UPDATE users SET credits_scanned = false WHERE id = $1").bind(id).execute(&db.0).await?;
-        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
-        ingest.scan_credits(id).await?;
-        assert!(!db.unscanned_credit_users().await?.contains(&id));
-        let credited: i64 = sqlx::query_scalar("SELECT count(*) FROM track_credits WHERE recording = '5da64f24-f9a1-4800-aaee-000000000301'")
-            .fetch_one(&db.0).await?;
-        assert_eq!(credited, 1, "the listen after the full seconds was read");
-        assert_eq!(server.await?.len(), 7);
-        db.delete_user(id).await?;
-        Ok(())
-    }
-
     /// Imports a real export and prints what counts: `EXPORT_ZIP=… cargo test -- --ignored real_export --nocapture`
     #[tokio::test]
     #[ignore]
@@ -1632,43 +1517,6 @@ mod tests {
         tx.commit().await?;
         let user = db.user(id).await?;
         println!("rows {} counted {} skipped {} duplicates {}", user.stored_rows(), user.listens, user.skipped, user.duplicates);
-        db.delete_user(id).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn rebuild_rewrites_an_old_history_from_public_listens() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(408, "rebuilt-history", "token").await?;
-        let old = db.intern(&[listen(10, 1), listen(11, 2)]).await?;
-        db.store(id, old, true).await?;
-        db.finish_index(id).await?;
-        sqlx::query("UPDATE users SET counting_version = 0 WHERE id = $1").bind(id).execute(&db.0).await?;
-        // The same play from two scrobblers, then a skip from Spotify's history.
-        let page = serde_json::json!({"payload": {"listens": [
-            {"listened_at": 300, "recording_msid": "c", "track_metadata": {"artist_name": "R", "track_name": "Skipped",
-                "additional_info": {"submission_client": "ListenBrainz Archive Importer", "ms_played": 5000, "duration_ms": 200_000}}},
-            {"listened_at": 105, "recording_msid": "b", "track_metadata": {"artist_name": "R", "track_name": "Song"}},
-            {"listened_at": 100, "recording_msid": "a", "track_metadata": {"artist_name": "R", "track_name": "Song"}},
-        ]}}).to_string().leak();
-        let count = r#"{"payload":{"count":3}}"#;
-        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, count), (200, 20, &*page)]))).await;
-        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
-        assert_eq!(db.outdated_users().await?, [id]);
-        assert_eq!(ingest.rebuild(id).await?, Some(1));
-        let user = db.user(id).await?;
-        assert_eq!((user.listens, user.skipped, user.duplicates, user.counting_version), (1, 1, 1, crate::db::COUNTING_VERSION));
-        assert!(db.outdated_users().await?.is_empty());
-        assert!(server.await?[1].1.contains("min_ts=1"));
-        assert_eq!(ingest.rebuild(id).await?, None, "a current history is left alone");
-        // Paging that comes back short keeps the old history.
-        sqlx::query("UPDATE users SET counting_version = 0 WHERE id = $1").bind(id).execute(&db.0).await?;
-        let more = r#"{"payload":{"count":4}}"#;
-        let (addr, _server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, more), (200, 20, &*page)]))).await;
-        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
-        assert!(ingest.rebuild(id).await.is_err());
-        assert_eq!(db.user(id).await?.counting_version, 0);
         db.delete_user(id).await?;
         Ok(())
     }
@@ -1800,7 +1648,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), ingest.index(
-            id, std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET,
+            id, std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET, false,
         )).await?;
         assert!(result.unwrap_err().to_string().contains("lookup or creation exceeded its deadline"));
         let user = db.user(id).await?;
@@ -1866,7 +1714,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5),
-            ingest.index(id, super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET)).await?;
+            ingest.index(id, super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET, false)).await?;
         assert!(result.is_err());
         let user = db.user(id).await?;
         assert_eq!(user.export_id, None);
@@ -1932,7 +1780,7 @@ mod tests {
             let ingest = super::Ingest::new(database.clone(), lb);
             let guard = ingest.claim(database.user(id).await?.discord_hash).unwrap();
             if stalled {
-                let result = ingest.index(id, super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500)).await;
+                let result = ingest.index(id, super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500), false).await;
                 assert!(result.unwrap_err().to_string().contains("verification exceeded"));
                 let user = database.user(id).await?;
                 assert!(!user.indexed && user.lb_token.is_some() && user.export_id == Some(42));

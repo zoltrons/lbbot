@@ -1258,7 +1258,9 @@ impl Bot {
                 let guard = Self::acknowledge_login(login_guard, self.defer(i.id, &i.token, true)).await?;
                 let out = if let Some(guard) = guard {
                     let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
-                    self.login(&ctx, token.trim(), &i.token, guard).await.unwrap_or_else(error_reply)
+                    let keep_token = data.components.iter().find_map(|c| modal_values(c, "keep_token"))
+                        .and_then(|v| v.into_iter().next()).as_deref() == Some("keep");
+                    self.login(&ctx, token.trim(), keep_token, &i.token, guard).await.unwrap_or_else(error_reply)
                 } else {
                     reply("Your account is already being linked or updated. Try again shortly.")
                 };
@@ -1334,7 +1336,7 @@ impl Bot {
         Ok(guard)
     }
 
-    async fn login(&self, ctx: &Ctx, token: &str, interaction_token: &str, guard: crate::ingest::BusyGuard) -> Result<Embed> {
+    async fn login(&self, ctx: &Ctx, token: &str, keep_token: bool, interaction_token: &str, guard: crate::ingest::BusyGuard) -> Result<Embed> {
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
         }
@@ -1344,7 +1346,7 @@ impl Bot {
         let Some(lb_name) = self.ingest.lb.validate_token(token).await? else {
             return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
         };
-        let user_id = match self.db().upsert_user(ctx.discord_id, &lb_name, token).await {
+        let user_id = match self.db().upsert_user_opt(ctx.discord_id, &lb_name, token, keep_token).await {
             Err(e) if e.is::<crate::db::AlreadyLinked>() => {
                 return Ok(reply("This ListenBrainz account is already linked. Remove the link from the other Discord account first."));
             }
@@ -1357,10 +1359,14 @@ impl Bot {
         {
             tracing::warn!(error = %redacted(e.as_ref()), "couldn't register server membership during login");
         }
-        // Each /login downloads the full history once; the token is deleted when that finishes.
-        self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), ctx.received, Some(guard), notification);
+        self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), ctx.received, Some(guard), notification, false);
+        let retention = if keep_token {
+            "You'll get a message when it's done. Your encrypted token will stay stored so `,update full` can request future ListenBrainz exports in one command (re-run `/login` with **Delete after import** or revoke it at listenbrainz.org/settings anytime)."
+        } else {
+            "You'll get a message when it's done and your token has been deleted."
+        };
         let mut text = format!(
-            "Connected as **{}**. ListenBrainz now prepares an export of your full history, which the bot then imports. This usually takes a few minutes, longer for large accounts or when ListenBrainz is busy. You'll get a message when it's done and your token has been deleted.\n\nUntil then `/np`, `/recent` and `/top` show your listens straight from ListenBrainz, and `/update` shows how far the import is.",
+            "Connected as **{}**. ListenBrainz now prepares an export of your full history, which the bot then imports. This usually takes a few minutes, longer for large accounts or when ListenBrainz is busy. {retention}\n\nUntil then `/np`, `/recent` and `/top` show your listens straight from ListenBrainz, and `/update` shows how far the import is.",
             escape(&lb_name),
         );
         if ctx.guild.is_none() {
@@ -1375,20 +1381,24 @@ impl Bot {
     /// The raw Discord id lives only in this task, never in the database.
     fn notify_when_indexed(
         &self, user_id: i32, discord_id: i64, interaction_token: Option<String>, received: Instant,
-        guard: Option<crate::ingest::BusyGuard>, notification: IndexNotification,
+        guard: Option<crate::ingest::BusyGuard>, notification: IndexNotification, force: bool,
     ) {
         let (ingest, http, app_id) = (self.ingest.clone(), self.http.clone(), self.app_id);
         tokio::spawn(async move {
             let _notification = notification;
             let result = match guard {
+                Some(guard) if force => ingest.index_full(user_id, guard).await,
                 Some(guard) => ingest.index_now(user_id, guard).await,
                 None => ingest.wait_for_index(user_id).await,
             };
-            let note = match ingest.db.user(user_id).await {
-                Ok(user) => user.uncounted_note(),
-                Err(_) => String::new(),
+            let (note, kept_token) = match ingest.db.user(user_id).await {
+                Ok(user) => (user.uncounted_note(), user.keep_token && user.lb_token.is_some()),
+                Err(_) => (String::new(), false),
             };
             let text = match result {
+                Ok(Some(n)) if kept_token => format!(
+                    "Your history is downloaded: **{n}** listens.{note} Your encrypted token remains stored as requested for future `,update full` exports. Revoke it anytime at listenbrainz.org/settings or re-run `/login` to drop it."
+                ),
                 Ok(Some(n)) => format!(
                     "Your history is downloaded: **{n}** listens.{note} Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
                 ),
@@ -1712,7 +1722,7 @@ impl Bot {
                     };
                     let guard = self.ingest.claim(user.discord_hash);
                     let restarted = guard.is_some();
-                    self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, guard, notification);
+                    self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, guard, notification, false);
                     return Ok(reply(if restarted {
                         "Restarted the import of your history. You'll get a DM when it finishes.".to_owned()
                     } else {
@@ -1723,10 +1733,20 @@ impl Bot {
                     return Ok(reply("Your history is downloading now. It will be up to date when it finishes."));
                 }
                 if matches!(cmd, Cmd::FullUpdate) {
-                    return Ok(reply(match self.ingest.full_sync(&user).await? {
-                        Some(n) => format!("Rebuilt your history with **{}** counted listens.", num(n as i64)),
-                        None => "Could not verify the full history. No replacement was made. Retry or use /login for a fresh export.".to_owned(),
-                    }));
+                    if user.lb_token.is_none() {
+                        return Ok(reply(format!(
+                            "Full history rebuilds use ListenBrainz's official Export API instead of paging `/listens`. Your token was deleted after your last import, so run {} to request a fresh export — or choose **Keep encrypted** during `/login` to run `,update full` in one command next time.",
+                            self.cmd_mention("login"),
+                        )));
+                    }
+                    let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
+                        return Ok(reply("A full export import is already pending; you'll get a DM when it finishes."));
+                    };
+                    let Some(guard) = self.ingest.claim(user.discord_hash) else {
+                        return Ok(reply("Your history is updating right now. Try again shortly."));
+                    };
+                    self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, Some(guard), notification, true);
+                    return Ok(reply("Requested a fresh ListenBrainz export of your full history. Your existing history stays usable while it downloads; you'll get a DM when it finishes."));
                 }
                 use crate::ingest::SyncStatus;
                 let (n, status) = self.ingest.sync(&user).await?;
@@ -2096,7 +2116,7 @@ fn login_modal() -> InteractionResponse {
     };
     let help = TextDisplay {
         content: format!(
-            "Copy your **User token** from {SETTINGS}. It's stored encrypted, used once to download your history, and deleted when that's done."
+            "Copy your **User token** from {SETTINGS}.\n\n**Token retention:**\n• **Delete after import (default):** Best privacy — token is deleted once the initial export finishes. Con: full rebuilds (`,update full`) need `/login` again.\n• **Keep encrypted:** Stored with XChaCha20-Poly1305 so `,update full` runs official ListenBrainz exports in one command. Con: bot holds an encrypted credential until you re-login with Delete or revoke it on ListenBrainz."
         ),
         id: None,
     };
@@ -2106,7 +2126,45 @@ fn login_modal() -> InteractionResponse {
         id: None,
         label: "ListenBrainz token".into(),
     };
-    ModalBuilder::new("login", "Connect to ListenBrainz", [Component::TextDisplay(help), Component::Label(label)]).build()
+    let retention = SelectMenu {
+        channel_types: None,
+        custom_id: "keep_token".into(),
+        default_values: None,
+        disabled: false,
+        id: None,
+        kind: SelectMenuType::Text,
+        max_values: Some(1),
+        min_values: Some(1),
+        options: Some(vec![
+            SelectMenuOption {
+                default: true,
+                description: Some("Pro: no token stored. Con: full rebuilds need /login again.".into()),
+                emoji: None,
+                label: "Delete after import (Recommended)".into(),
+                value: "delete".into(),
+            },
+            SelectMenuOption {
+                default: false,
+                description: Some("Pro: 1-cmd ,update full via Export. Con: encrypted token kept.".into()),
+                emoji: None,
+                label: "Keep encrypted for full exports".into(),
+                value: "keep".into(),
+            },
+        ]),
+        placeholder: None,
+        required: Some(true),
+    };
+    let retention_label = Label {
+        component: Box::new(Component::SelectMenu(retention)),
+        description: Some("You can change this anytime by running /login again.".into()),
+        id: None,
+        label: "After initial import".into(),
+    };
+    ModalBuilder::new(
+        "login",
+        "Connect to ListenBrainz",
+        [Component::TextDisplay(help), Component::Label(label), Component::Label(retention_label)],
+    ).build()
 }
 
 /// The answer of the form field `id`: a text, or the picked options.
@@ -2598,7 +2656,7 @@ pub(crate) mod tests {
         });
         let ctx = Ctx { received: Instant::now(), discord_id: 9142, guild: None, name: "Login caller".into() };
         let guard = bot.ingest.claim(db.1.id(ctx.discord_id)).unwrap();
-        let out = bot.login(&ctx, "token", "login-token", guard).await?;
+        let out = bot.login(&ctx, "token", false, "login-token", guard).await?;
         assert!(out.description.unwrap().contains("Connected as"));
         let user = db.user_by_discord(ctx.discord_id).await?.unwrap();
         for _ in 0..3 {
@@ -3147,7 +3205,7 @@ pub(crate) mod tests {
         removal().await?;
         let guard = Bot::acknowledge_login(Some(guard), removal()).await?.expect("login owns the account");
         let (login, fake) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(bot.login(&ctx, "invalid", "", guard), reply_after(listener, removal(), r#"{"valid":false}"#))
+            tokio::join!(bot.login(&ctx, "invalid", false, "", guard), reply_after(listener, removal(), r#"{"valid":false}"#))
         }).await?;
         fake?;
         assert!(login?.description.unwrap().contains("Invalid token"));
@@ -3521,7 +3579,7 @@ pub(crate) mod tests {
 
         let empty_prefix = bot.run(&server, Cmd::Prefix(None)).await.unwrap().embed.description.unwrap();
         assert!(empty_prefix.contains("1 to 5"));
-        let bad_login = bot.login(&dm, "not\nvalid", "tok", bot.ingest.claim(999).unwrap()).await.unwrap().description.unwrap();
+        let bad_login = bot.login(&dm, "not\nvalid", false, "tok", bot.ingest.claim(999).unwrap()).await.unwrap().description.unwrap();
         assert!(bad_login.contains("Invalid token"));
 
         let registered_dm = Ctx { received: Instant::now(), discord_id: 912, guild: None, name: "DM user".into() };

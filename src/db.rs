@@ -38,6 +38,8 @@ pub struct User {
     pub duplicates: i32,
     /// `COUNTING_VERSION` once the history follows the current counting rules.
     pub counting_version: i16,
+    /// Opt-in during `/login`: keep the encrypted token after import for future Export API rebuilds.
+    pub keep_token: bool,
 }
 
 /// Bumped when the rules that decide which rows count change; older histories are rebuilt.
@@ -302,28 +304,17 @@ impl Db {
             .bind(user.id).bind(&user.lb_name).fetch_optional(&self.0).await?)
     }
 
-    /// Indexed accounts whose stored history predates the current counting rules.
-    pub async fn outdated_users(&self) -> Result<Vec<i32>> {
-        Ok(sqlx::query_scalar("SELECT id FROM users WHERE indexed AND counting_version < $1 ORDER BY id")
-            .bind(COUNTING_VERSION).fetch_all(&self.0).await?)
-    }
-
-    /// Indexed accounts whose listens haven't been read for their credited artists yet (see migration 0016).
-    pub async fn unscanned_credit_users(&self) -> Result<Vec<i32>> {
-        Ok(sqlx::query_scalar("SELECT id FROM users WHERE indexed AND NOT credits_scanned ORDER BY id").fetch_all(&self.0).await?)
-    }
-
-    pub async fn mark_credits_scanned(&self, user_id: i32) -> Result<()> {
-        sqlx::query("UPDATE users SET credits_scanned = true WHERE id = $1").bind(user_id).execute(&self.0).await?;
-        Ok(())
-    }
-
     pub async fn unindexed_users(&self) -> Result<Vec<i32>> {
         Ok(sqlx::query_scalar("SELECT id FROM users WHERE NOT indexed AND lb_token IS NOT NULL").fetch_all(&self.0).await?)
     }
 
     /// New user, or a switch to another LB account: the history is indexed from scratch.
     pub async fn upsert_user(&self, discord_id: i64, lb_name: &str, token: &str) -> Result<i32> {
+        self.upsert_user_opt(discord_id, lb_name, token, false).await
+    }
+
+    /// Same as `upsert_user`, with optional retention of the encrypted token after import finishes.
+    pub async fn upsert_user_opt(&self, discord_id: i64, lb_name: &str, token: &str, keep_token: bool) -> Result<i32> {
         let hash = self.1.id(discord_id);
         let token = self.1.encrypt(token, hash);
         let mut tx = self.0.begin().await?;
@@ -335,10 +326,10 @@ impl Db {
             return Err(AlreadyLinked.into());
         }
         let inserted: Option<i32> = sqlx::query_scalar(
-            "INSERT INTO users (discord_hash, lb_name, lb_token) VALUES ($1, $2, $3)
+            "INSERT INTO users (discord_hash, lb_name, lb_token, keep_token) VALUES ($1, $2, $3, $4)
              ON CONFLICT (discord_hash) DO NOTHING RETURNING id",
         )
-        .bind(hash).bind(lb_name).bind(&token).fetch_optional(&mut *tx).await?;
+        .bind(hash).bind(lb_name).bind(&token).bind(keep_token).fetch_optional(&mut *tx).await?;
         let id = match inserted {
             Some(id) => id,
             None => {
@@ -348,8 +339,8 @@ impl Db {
                     sqlx::query("DELETE FROM guild_crowns WHERE user_id = $1").bind(old.id).execute(&mut *tx).await?;
                     clear_listening_data(&mut tx, old.id).await?;
                 }
-                sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, indexed = false, export_id = NULL, export_requested_at = NULL WHERE id = $1")
-                    .bind(old.id).bind(lb_name).bind(&token).execute(&mut *tx).await?;
+                sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, keep_token = $4, indexed = false, export_id = NULL, export_requested_at = NULL WHERE id = $1")
+                    .bind(old.id).bind(lb_name).bind(&token).bind(keep_token).execute(&mut *tx).await?;
                 old.id
             }
         };
@@ -1085,7 +1076,9 @@ impl Db {
     }
 
     pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool) -> Result<()> {
-        sqlx::query("UPDATE users SET indexed = true, lb_token = NULL, export_id = NULL, export_requested_at = NULL,
+        sqlx::query("UPDATE users SET indexed = true,
+                            lb_token = CASE WHEN keep_token THEN lb_token ELSE NULL END,
+                            export_id = NULL, export_requested_at = NULL,
                             export_boundary_verified = $2, counting_version = $3, credits_scanned = true WHERE id = $1")
             .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).execute(&mut **tx).await?;
         // Lock guilds in the same order for concurrent imports.
@@ -2353,13 +2346,7 @@ mod tests {
         // Shares compare with all artist plays: 3 listens, each also counted for two other credited artists.
         db.add_members(9022, &[(9021, "Credited".into())]).await?;
         assert_eq!(db.member_artist_plays(9022, &[composer]).await?, [(id, "Credited".into(), 9, composer, 3)]);
-        // A full import read every listen, so the account needs no credit scan; one indexed before does.
         db.finish_index(id).await?;
-        assert!(!db.unscanned_credit_users().await?.contains(&id));
-        sqlx::query("UPDATE users SET credits_scanned = false WHERE id = $1").bind(id).execute(&db.0).await?;
-        assert!(db.unscanned_credit_users().await?.contains(&id));
-        db.mark_credits_scanned(id).await?;
-        assert!(!db.unscanned_credit_users().await?.contains(&id));
 
         // "Song (feat. Guest)" shares the track row of the solo "Song" but not its credits: the guest gets only its
         // own recording's plays.
