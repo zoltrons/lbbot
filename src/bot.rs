@@ -1587,6 +1587,32 @@ impl Bot {
         };
         let Some((t, played_at, mapping)) = now? else { return Ok(reply("No listens yet.").into()) };
         let album = t.release_name.as_deref().filter(|a| !a.is_empty());
+        let mut mapping = Self::with_spotify(mapping, &t);
+        if user.is_some()
+            && (!has_mapping_mbid(Kind::Artist, &mapping) || !has_mapping_mbid(Kind::Track, &mapping))
+            && let Ok(Some((artist_id, _))) = self.db().find(Kind::Artist, &t.artist_name, None).await
+            && matches!(self.db().ambiguous_name(Kind::Artist, artist_id).await, Ok(true))
+        {
+            // Check track first so a player tag carrying only artist_mbid still triggers a lookup for an ambiguous track.
+            let resolve_kind = if !has_mapping_mbid(Kind::Track, &mapping)
+                && matches!(
+                    self.db().find(Kind::Track, &t.artist_name, Some(&t.track_name)).await,
+                    Ok(Some((track_id, _))) if matches!(self.db().ambiguous_name(Kind::Track, track_id).await, Ok(true))
+                )
+            {
+                Some(Kind::Track)
+            } else if !has_mapping_mbid(Kind::Artist, &mapping) {
+                Some(Kind::Artist)
+            } else {
+                None
+            };
+            if let Some(kind) = resolve_kind {
+                self.resolve_ambiguous_mapping(
+                    kind, t.artist_mbid.as_deref(), t.recording_mbid.as_deref(),
+                    &t.artist_name, &t.track_name, album, &mut mapping,
+                ).await;
+            }
+        }
         let plays = async {
             let Some(user) = &user else { return Ok([None; 3]) };
             // Like fmbot's default footer: the artist, album and track plays.
@@ -1604,8 +1630,7 @@ impl Bot {
             })
         };
         let art = async {
-            let art_mapping = Self::with_spotify(mapping.clone(), &t);
-            let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), art_mapping).await;
+            let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()).await;
             let accent = self.accent_color(&art);
             (art, accent)
         };
@@ -1845,25 +1870,51 @@ impl Bot {
 pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> Value {
     for (key, id) in [("spotify_album", &t.spotify_album), ("spotify_artist", &t.spotify_artist), ("played_release", &t.release_mbid)] {
         let Some(id) = id.as_deref().filter(|s| !s.is_empty()) else { continue };
-        if mapping.is_null() {
-            mapping = serde_json::json!({});
-        }
-        if let Some(obj) = mapping.as_object_mut() {
-            obj.insert(key.into(), Value::String(id.to_owned()));
-        }
+        set_mapping_field(&mut mapping, key, Value::String(id.to_owned()));
     }
     mapping
 }
+
+    /// Fills missing MBIDs for an ambiguous listen: player-supplied `additional_info` IDs first, then
+    /// ListenBrainz's `/1/metadata/lookup` when still missing (e.g. `playing-now` without tags).
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_ambiguous_mapping(
+        &self,
+        kind: Kind,
+        player_artist_mbid: Option<&str>,
+        player_recording_mbid: Option<&str>,
+        artist: &str,
+        track: &str,
+        release: Option<&str>,
+        mapping: &mut Value,
+    ) {
+        if !has_mapping_mbid(Kind::Artist, mapping)
+            && let Some(id) = player_artist_mbid
+        {
+            set_mapping_field(mapping, "artist_mbids", serde_json::json!([id]));
+        }
+        if !has_mapping_mbid(Kind::Track, mapping)
+            && let Some(id) = player_recording_mbid
+        {
+            set_mapping_field(mapping, "recording_mbid", Value::String(id.to_owned()));
+        }
+        if !has_mapping_mbid(kind, mapping) {
+            match self.ingest.lb.lookup(artist, track, release).await {
+                Ok(looked) => merge_lookup_mapping(mapping, &looked),
+                Err(e) => tracing::warn!(error = %redacted(e.as_ref()), "metadata lookup failed"),
+            }
+        }
+    }
 
     /// What a command is about: the typed `Artist` or `Artist - Name`, else the playing track's artist, album or track.
     /// Also the playing track's name and mapping, for the cover (empty for a typed query). `Err` is a reply for the user.
     pub(crate) async fn subject(&self, user: &crate::db::User, kind: Kind, query: Option<String>) -> Result<Result<Subject, Embed>> {
         let typed = query.is_some();
-        let subject = match query {
+        let (mut subject, release, player_ids) = match query {
             Some(q) => match kind {
-                Kind::Artist => (q, None, (None, Value::Null)),
+                Kind::Artist => ((q, None, (None, Value::Null)), None, (None, None)),
                 _ => match q.split_once(" - ") {
-                    Some((a, n)) => (a.trim().to_owned(), Some(n.trim().to_owned()), (None, Value::Null)),
+                    Some((a, n)) => ((a.trim().to_owned(), Some(n.trim().to_owned()), (None, Value::Null)), None, (None, None)),
                     None => return Ok(Err(reply("Format: `Artist - Name`"))),
                 },
             },
@@ -1872,15 +1923,17 @@ pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> 
                     return Ok(Err(reply("No listens yet.")));
                 };
                 let mapping = Self::with_spotify(mapping, &t);
+                let release = t.release_name.clone().filter(|a| !a.is_empty());
+                let player_ids = (t.artist_mbid, t.recording_mbid);
                 let name = match kind {
                     Kind::Artist => None,
-                    Kind::Album => match t.release_name.filter(|a| !a.is_empty()) {
+                    Kind::Album => match release.clone() {
                         Some(a) => Some(a),
                         None => return Ok(Err(reply("The playing track has no album."))),
                     },
                     Kind::Track => Some(t.track_name.clone()),
                 };
-                (t.artist_name, name, (Some(t.track_name), mapping))
+                ((t.artist_name, name, (Some(t.track_name), mapping)), release, player_ids)
             }
         };
         if let Some((id, _)) = self.db().find(kind, &subject.0, subject.1.as_deref()).await?
@@ -1888,6 +1941,14 @@ pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> 
         {
             if typed {
                 return Ok(Err(reply("That name matches multiple MusicBrainz identities. Run the command without a name while playing the one you mean.")));
+            }
+            if !has_mapping_mbid(kind, &subject.2.1)
+                && let Some(track) = subject.2.0.as_deref()
+            {
+                self.resolve_ambiguous_mapping(
+                    kind, player_ids.0.as_deref(), player_ids.1.as_deref(),
+                    &subject.0, track, release.as_deref(), &mut subject.2.1,
+                ).await;
             }
             if !matches!(self.db().find_mapped(kind, &subject.0, subject.1.as_deref(), &subject.2.1).await?, IdentityMatch::Found(..)) {
                 return Ok(Err(reply("ListenBrainz has not identified which of the matching artists or recordings this listen belongs to. Try again with a linked listen.")));
@@ -1970,6 +2031,45 @@ pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> 
             .title(title.chars().take(256).collect::<String>())
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(footer))
+    }
+}
+
+fn has_mapping_mbid(kind: Kind, mapping: &Value) -> bool {
+    match kind {
+        Kind::Artist => crate::names::uuid(&mapping["artist_mbids"][0]).is_some()
+            || crate::names::uuid(&mapping["artists"][0]["artist_mbid"]).is_some(),
+        Kind::Track => crate::names::uuid(&mapping["recording_mbid"]).is_some(),
+        Kind::Album => true,
+    }
+}
+
+fn set_mapping_field(mapping: &mut Value, key: &str, value: Value) {
+    if mapping.is_null() {
+        *mapping = serde_json::json!({});
+    }
+    if let Some(dst) = mapping.as_object_mut() {
+        dst.insert(key.into(), value);
+    }
+}
+
+fn merge_lookup_mapping(mapping: &mut Value, looked: &Value) {
+    let Some(src) = looked.as_object() else { return };
+    if src.is_empty() {
+        return;
+    }
+    if mapping.is_null() {
+        *mapping = serde_json::json!({});
+    }
+    let Some(dst) = mapping.as_object_mut() else { return };
+    for (k, v) in src {
+        let missing = dst.get(k).is_none_or(|cur| {
+            cur.is_null()
+                || cur.as_str().is_some_and(str::is_empty)
+                || cur.as_array().is_some_and(Vec::is_empty)
+        });
+        if !v.is_null() && missing {
+            dst.insert(k.clone(), v.clone());
+        }
     }
 }
 
@@ -2633,6 +2733,172 @@ pub(crate) mod tests {
         assert!(!text.contains("No one"), "{text}");
         assert_eq!(server.await?.len(), 1);
         db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playing_now_resolves_multi_recording_tracks_and_ambiguous_namesakes() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+
+        // 1) One artist with two recording MBIDs of the same song: playing-now (no mbid_mapping)
+        // resolves straight to the shared track in /gwktrack and /np without a lookup call.
+        let u1 = db.upsert_user(9_990_021_000 + i64::from(tag), &format!("pn-u1-{tag}"), "tok").await?;
+        let u2 = db.upsert_user(9_990_021_500 + i64::from(tag), &format!("pn-u2-{tag}"), "tok").await?;
+        let artist = format!("Floyd Single {tag}");
+        let track = format!("Numb Test {tag}");
+        let artist_mbid = format!("83d91898-1111-4000-8000-{tag:012x}");
+        let rec_a = format!("9ffabbe4-1111-4000-8000-{tag:012x}");
+        let rec_b = format!("d3528f95-1111-4000-8000-{tag:012x}");
+        let mk = |ts: f64, a: &str, t: &str, am: &str, rm: &str| crate::lb::Listen {
+            listened_at: ts,
+            recording_msid: Some(format!("msid-{ts}-{rm}")),
+            track_metadata: crate::lb::TrackMetadata {
+                artist_name: a.into(),
+                track_name: t.into(),
+                release_name: Some("The Wall".into()),
+                artist_mbid: Some(am.into()),
+                recording_mbid: Some(rm.into()),
+                ..Default::default()
+            },
+        };
+        let e1 = db.intern(&[mk(100.0, &artist, &track, &artist_mbid, &rec_a)]).await?;
+        let e2 = db.intern(&[mk(200.0, &artist, &track, &artist_mbid, &rec_b)]).await?;
+        db.store(u1, vec![e1[0]], true).await?;
+        db.store(u2, vec![e2[0]], true).await?;
+        db.finish_index(u1).await?;
+        db.finish_index(u2).await?;
+
+        let make_server = |playing: String, lookup: String| async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_bg = seen.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { continue };
+                    let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("").to_owned();
+                    seen_bg.lock().unwrap().push(path.clone());
+                    let body = if path.contains("/playing-now") {
+                        playing.as_str()
+                    } else if path.contains("/metadata/lookup/") {
+                        lookup.as_str()
+                    } else if path.contains("/listens") {
+                        r#"{"payload":{"listens":[]}}"#
+                    } else {
+                        "{}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 20\r\nx-ratelimit-reset-in: 1\r\n\
+                         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (addr, seen, handle)
+        };
+
+        let playing_now = format!(
+            r#"{{"payload":{{"listens":[{{"playing_now":true,"track_metadata":{{"artist_name":"{artist}","track_name":"{track}","release_name":"The Wall"}}}}]}}}}"#
+        );
+        let (addr, _seen, srv) = make_server(playing_now.clone(), "{}".into()).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into()));
+        let user1 = db.user(u1).await?;
+        let ctx = Ctx { received: Instant::now(), discord_id: 9_990_021_000 + i64::from(tag), guild: None, name: "Zoltron".into() };
+        let gwk = bot.wk_cmd(&ctx, &user1, Kind::Track, true, None).await?;
+        let desc = gwk.embed.description.unwrap();
+        assert!(desc.contains(&format!("pn-u1-{tag}")), "{desc}");
+        assert!(desc.contains(&format!("pn-u2-{tag}")), "{desc}");
+        let np = bot.np(&ctx, &user1, None, None).await?;
+        let footer = np.embed.footer.unwrap().text;
+        assert!(footer.contains("1 track play"), "np footer should include track plays: {footer}");
+        srv.abort();
+
+        // 2) True namesake artists sharing a name and track title: playing-now without mbid_mapping
+        // resolves via /1/metadata/lookup in both /gwktrack and /np, and player-supplied MBIDs resolve directly.
+        let ns_artist = format!("True Namesakes {tag}");
+        let ns_track = format!("Shared Song {tag}");
+        let am1 = format!("11111111-2222-4000-8000-{tag:012x}");
+        let am2 = format!("22222222-2222-4000-8000-{tag:012x}");
+        let rm1 = format!("33333333-2222-4000-8000-{tag:012x}");
+        let rm2 = format!("44444444-2222-4000-8000-{tag:012x}");
+        let n1 = db.intern(&[mk(300.0, &ns_artist, &ns_track, &am1, &rm1)]).await?;
+        let n2 = db.intern(&[mk(400.0, &ns_artist, &ns_track, &am2, &rm2)]).await?;
+        db.append_listens(u1, vec![n1[0]]).await?;
+        db.append_listens(u2, vec![n2[0]]).await?;
+
+        let ns_playing = format!(
+            r#"{{"payload":{{"listens":[{{"playing_now":true,"track_metadata":{{"artist_name":"{ns_artist}","track_name":"{ns_track}","release_name":"The Wall"}}}}]}}}}"#
+        );
+        let lookup_body = format!(
+            r#"{{"artist_credit_name":"{ns_artist}","artist_mbids":["{am2}"],"recording_mbid":"{rm2}","recording_name":"{ns_track}"}}"#
+        );
+        let (addr, seen, srv) = make_server(ns_playing, lookup_body).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into()));
+        let user1 = db.user(u1).await?;
+        let user2 = db.user(u2).await?;
+        let gwk_ns = bot.wk_cmd(&ctx, &user1, Kind::Track, true, None).await?;
+        let desc = gwk_ns.embed.description.unwrap();
+        assert!(desc.contains(&format!("pn-u2-{tag}")), "lookup should select namesake #2: {desc}");
+        assert!(!desc.contains(&format!("pn-u1-{tag}")), "namesake #1 must stay isolated: {desc}");
+        assert!(seen.lock().unwrap().iter().any(|p| p.contains("/metadata/lookup/")), "expected lookup for unmapped namesake");
+
+        seen.lock().unwrap().clear();
+        let ctx2 = Ctx { received: Instant::now(), discord_id: 9_990_021_500 + i64::from(tag), guild: None, name: "User2".into() };
+        let np_ns = bot.np(&ctx2, &user2, None, None).await?;
+        let np_footer = np_ns.embed.footer.unwrap().text;
+        assert!(np_footer.contains("1 artist play"), "np should resolve namesake artist via lookup: {np_footer}");
+        assert!(np_footer.contains("1 track play"), "np should resolve namesake track via lookup: {np_footer}");
+        assert!(seen.lock().unwrap().iter().any(|p| p.contains("/metadata/lookup/")), "expected np lookup for unmapped namesake");
+        srv.abort();
+
+        // Player-supplied additional_info MBIDs resolve directly without a lookup request.
+        let tagged_playing = format!(
+            r#"{{"payload":{{"listens":[{{"playing_now":true,"track_metadata":{{"artist_name":"{ns_artist}","track_name":"{ns_track}","additional_info":{{"artist_names":["{ns_artist}"],"artist_mbids":["{am1}"],"recording_mbid":"{rm1}"}}}}}}]}}}}"#
+        );
+        let (addr, seen, srv) = make_server(tagged_playing, "{}".into()).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into()));
+        let gwk_tagged = bot.wk_cmd(&ctx, &user1, Kind::Track, true, None).await?;
+        let desc = gwk_tagged.embed.description.unwrap();
+        assert!(desc.contains(&format!("pn-u1-{tag}")), "tagged playing-now should select namesake #1: {desc}");
+        assert!(!desc.contains(&format!("pn-u2-{tag}")), "namesake #2 must stay isolated: {desc}");
+        assert!(!seen.lock().unwrap().iter().any(|p| p.contains("/metadata/lookup/")), "tagged playing-now must not need lookup");
+        srv.abort();
+
+        // 3) Unambiguous artist stored without MBIDs still resolves on playing-now even when the player sends file tags.
+        let legacy_artist = format!("Unmapped File Tags {tag}");
+        let legacy_track = format!("Tagged Song {tag}");
+        let legacy_entry = db.intern(&[crate::lb::Listen {
+            listened_at: 500.0,
+            recording_msid: Some(format!("msid-legacy-{tag}")),
+            track_metadata: crate::lb::TrackMetadata {
+                artist_name: legacy_artist.clone(),
+                track_name: legacy_track.clone(),
+                ..Default::default()
+            },
+        }]).await?;
+        db.append_listens(u1, vec![legacy_entry[0]]).await?;
+        let tagged_legacy = format!(
+            r#"{{"payload":{{"listens":[{{"playing_now":true,"track_metadata":{{"artist_name":"{legacy_artist}","track_name":"{legacy_track}","additional_info":{{"artist_names":["{legacy_artist}"],"artist_mbids":["55555555-2222-4000-8000-{tag:012x}"],"recording_mbid":"66666666-2222-4000-8000-{tag:012x}"}}}}}}]}}}}"#
+        );
+        let (addr, _seen, srv) = make_server(tagged_legacy, "{}".into()).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into()));
+        let user1 = db.user(u1).await?;
+        let gwk_legacy = bot.wk_cmd(&ctx, &user1, Kind::Artist, true, None).await?;
+        assert!(gwk_legacy.embed.description.unwrap().contains(&format!("pn-u1-{tag}")));
+        let np_legacy = bot.np(&ctx, &user1, None, None).await?;
+        let legacy_footer = np_legacy.embed.footer.unwrap().text;
+        assert!(legacy_footer.contains("1 artist play"), "{legacy_footer}");
+        assert!(legacy_footer.contains("1 track play"), "{legacy_footer}");
+        srv.abort();
+
+        db.delete_user(u1).await?;
+        db.delete_user(u2).await?;
         Ok(())
     }
 

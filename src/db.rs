@@ -138,6 +138,11 @@ pub enum Kind {
     Track,
 }
 
+/// SQL predicate: whether `tracks` row `t` belongs to an artist name that matches multiple MusicBrainz artists.
+macro_rules! ambiguous_track_artist {
+    () => { "(SELECT count(DISTINCT a.mbid) > 1 FROM artists a WHERE a.id = t.artist_id OR a.base_id = t.artist_id)" };
+}
+
 #[derive(Debug, PartialEq)]
 pub enum IdentityMatch {
     Missing,
@@ -1128,28 +1133,45 @@ impl Db {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let table = if kind == Kind::Artist { "artists" } else { "tracks" };
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT v.id, CASE WHEN EXISTS (SELECT 1 FROM {table} other
-                 WHERE (other.base_id = v.base_id OR other.id = v.base_id) AND other.mbid <> v.mbid)
-                 THEN v.id ELSE v.base_id END FROM {table} v WHERE v.id = ANY($1) AND v.base_id IS NOT NULL"
-        ))).bind(ids).fetch_all(&self.0).await?.into_iter().collect())
+        let sql = match kind {
+            Kind::Artist => "SELECT v.id, CASE WHEN EXISTS (SELECT 1 FROM artists other
+                     WHERE (other.base_id = v.base_id OR other.id = v.base_id) AND other.mbid <> v.mbid)
+                     THEN v.id ELSE v.base_id END
+                 FROM artists v WHERE v.id = ANY($1) AND v.base_id IS NOT NULL",
+            // Different recordings of one artist's title (remasters, album vs single edits) are one track;
+            // only keep recording identities separate when the artist name itself matches multiple artists.
+            Kind::Track => concat!(
+                "SELECT t.id, CASE WHEN EXISTS (SELECT 1 FROM tracks other
+                     WHERE (other.base_id = t.base_id OR other.id = t.base_id) AND other.mbid <> t.mbid)
+                     AND ", ambiguous_track_artist!(), "
+                     THEN t.id ELSE t.base_id END
+                 FROM tracks t WHERE t.id = ANY($1) AND t.base_id IS NOT NULL"
+            ),
+            Kind::Album => return Ok(HashMap::new()),
+        };
+        Ok(sqlx::query_as(sql).bind(ids).fetch_all(&self.0).await?.into_iter().collect())
     }
 
     pub async fn ambiguous_name(&self, kind: Kind, id: i32) -> Result<bool> {
-        if kind == Kind::Album { return Ok(false); }
-        let table = if kind == Kind::Artist { "artists" } else { "tracks" };
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT count(DISTINCT mbid) > 1 FROM {table} WHERE id = $1 OR base_id = $1"
-        ))).bind(id).fetch_one(&self.0).await?)
+        match kind {
+            Kind::Album => Ok(false),
+            Kind::Artist => Ok(sqlx::query_scalar(
+                "SELECT count(DISTINCT mbid) > 1 FROM artists WHERE id = $1 OR base_id = $1",
+            ).bind(id).fetch_one(&self.0).await?),
+            Kind::Track => Ok(sqlx::query_scalar(concat!(
+                "SELECT (SELECT count(DISTINCT mbid) > 1 FROM tracks WHERE id = $1 OR base_id = $1)
+                    AND EXISTS (SELECT 1 FROM tracks t WHERE t.id = $1 AND ", ambiguous_track_artist!(), ")"
+            )).bind(id).fetch_one(&self.0).await?),
+        }
     }
 
     /// Use the playing listen's identity instead of combining known namesakes.
     pub async fn find_mapped(&self, kind: Kind, artist: &str, name: Option<&str>, mapping: &serde_json::Value) -> Result<IdentityMatch> {
         let Some((base, title)) = self.find(kind, artist, name).await? else { return Ok(IdentityMatch::Missing) };
+        let artist_mbid = crate::names::uuid(&mapping["artist_mbids"][0])
+            .or_else(|| crate::names::uuid(&mapping["artists"][0]["artist_mbid"]));
         let mbid = match kind {
-            Kind::Artist => crate::names::uuid(&mapping["artist_mbids"][0])
-                .or_else(|| crate::names::uuid(&mapping["artists"][0]["artist_mbid"])),
+            Kind::Artist => artist_mbid.clone(),
             Kind::Track => crate::names::uuid(&mapping["recording_mbid"]),
             Kind::Album => None,
         };
@@ -1159,10 +1181,30 @@ impl Db {
         let table = if kind == Kind::Artist { "artists" } else { "tracks" };
         let exact: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE (base_id = $1 OR id = $1) AND mbid = $2::uuid ORDER BY (base_id IS NULL), id LIMIT 1"
-        ))).bind(base).bind(mbid).fetch_optional(&self.0).await?;
-        let Some(exact) = exact else { return Ok(IdentityMatch::Unresolved) };
+        ))).bind(base).bind(&mbid).fetch_optional(&self.0).await?;
+        let Some(exact) = exact else {
+            // Another recording (remaster, single edit) of a track by the same unambiguous artist is still the same track.
+            if kind == Kind::Track
+                && let Some(artist_mbid) = artist_mbid.as_deref()
+                && self.track_matches_unambiguous_artist(base, artist_mbid).await?
+            {
+                return Ok(IdentityMatch::Found(base, title));
+            }
+            return Ok(IdentityMatch::Unresolved);
+        };
         let resolved = self.history_identities(kind, &[exact]).await?.get(&exact).copied().unwrap_or(exact);
         Ok(IdentityMatch::Found(resolved, title))
+    }
+
+    async fn track_matches_unambiguous_artist(&self, track_base_id: i32, artist_mbid: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM tracks t
+                 WHERE t.id = $1
+                   AND NOT ", ambiguous_track_artist!(), "
+                   AND EXISTS (SELECT 1 FROM artists a WHERE (a.id = t.artist_id OR a.base_id = t.artist_id) AND a.mbid = $2::uuid)
+             )"
+        )).bind(track_base_id).bind(artist_mbid).fetch_one(&self.0).await?)
     }
 
     async fn selected_counter(&self, kind: Kind, id: i32) -> Result<(&'static str, &'static str)> {
@@ -3211,6 +3253,112 @@ mod tests {
 
         db.forget_guild(guild).await?;
         db.delete_user(uid).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multiple_recordings_of_one_artist_share_track_counts_and_keep_metadata() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+        let u1 = db.upsert_user(9_990_020_000 + i64::from(tag), &format!("rec-u1-{tag}"), "tok").await?;
+        let u2 = db.upsert_user(9_990_020_500 + i64::from(tag), &format!("rec-u2-{tag}"), "tok").await?;
+        let artist = format!("Single Artist {tag}");
+        let track = format!("Comfortably Shared {tag}");
+        let artist_mbid = format!("83d91898-0000-4000-8000-{tag:012x}");
+        let rec_a = format!("9ffabbe4-0000-4000-8000-{tag:012x}");
+        let rec_b = format!("d3528f95-0000-4000-8000-{tag:012x}");
+        let rec_new = format!("aaaaaaaa-0000-4000-8000-{tag:012x}");
+        let other_artist = format!("bbbbbbbb-0000-4000-8000-{tag:012x}");
+
+        let make = |ts: f64, rec: &str, len: i32| Listen {
+            listened_at: ts,
+            recording_msid: Some(format!("msid-{ts}")),
+            track_metadata: crate::lb::TrackMetadata {
+                artist_name: artist.clone(),
+                track_name: track.clone(),
+                artist_mbid: Some(artist_mbid.clone()),
+                recording_mbid: Some(rec.into()),
+                length_ms: Some(len),
+                ..Default::default()
+            },
+        };
+        let e1 = db.intern(&[make(100.0, &rec_a, 382_280)]).await?;
+        let e2 = db.intern(&[make(200.0, &rec_b, 409_493)]).await?;
+        db.store(u1, vec![e1[0]], true).await?;
+        db.store(u2, vec![e2[0]], true).await?;
+
+        let (base, _) = db.find(Kind::Track, &artist, Some(&track)).await?.unwrap();
+        assert!(!db.ambiguous_name(Kind::Track, base).await?, "one artist with two recording MBIDs is not a namesake");
+        let resolved = db.history_identities(Kind::Track, &[e1[0].recording, e2[0].recording]).await?;
+        assert_eq!(resolved[&e1[0].recording], base);
+        assert_eq!(resolved[&e2[0].recording], base);
+
+        // Unmapped playing-now, artist-only mapping, either stored recording, and an unseen remaster all resolve to base.
+        for mapping in [
+            serde_json::Value::Null,
+            serde_json::json!({"artist_mbids": [&artist_mbid]}),
+            serde_json::json!({"artist_mbids": [&artist_mbid], "recording_mbid": &rec_a}),
+            serde_json::json!({"artist_mbids": [&artist_mbid], "recording_mbid": &rec_b}),
+            serde_json::json!({"artist_mbids": [&artist_mbid], "recording_mbid": &rec_new}),
+        ] {
+            assert!(
+                matches!(db.find_mapped(Kind::Track, &artist, Some(&track), &mapping).await?, IdentityMatch::Found(id, _) if id == base),
+                "expected base track for {mapping}"
+            );
+        }
+        // A different artist MBID sharing the name must still be rejected as unresolved.
+        let namesake_mapping = serde_json::json!({"artist_mbids": [&other_artist], "recording_mbid": &rec_new});
+        assert_eq!(db.find_mapped(Kind::Track, &artist, Some(&track), &namesake_mapping).await?, IdentityMatch::Unresolved);
+
+        // An unambiguous track (single recording MBID) under an ambiguous artist still resolves without a recording MBID.
+        let amb_artist = format!("Dual Artist {tag}");
+        let unique_track = format!("Only One Band Has This {tag}");
+        let am_a = format!("cccccccc-0000-4000-8000-{tag:012x}");
+        let am_b = format!("dddddddd-0000-4000-8000-{tag:012x}");
+        let rm_unique = format!("eeeeeeee-0000-4000-8000-{tag:012x}");
+        let rm_other = format!("ffffffff-0000-4000-8000-{tag:012x}");
+        db.intern(&[
+            Listen {
+                listened_at: 300.0,
+                recording_msid: Some(format!("msid-amb-a-{tag}")),
+                track_metadata: crate::lb::TrackMetadata {
+                    artist_name: amb_artist.clone(),
+                    track_name: unique_track.clone(),
+                    artist_mbid: Some(am_a.clone()),
+                    recording_mbid: Some(rm_unique),
+                    ..Default::default()
+                },
+            },
+            Listen {
+                listened_at: 400.0,
+                recording_msid: Some(format!("msid-amb-b-{tag}")),
+                track_metadata: crate::lb::TrackMetadata {
+                    artist_name: amb_artist.clone(),
+                    track_name: format!("Other Song {tag}"),
+                    artist_mbid: Some(am_b),
+                    recording_mbid: Some(rm_other),
+                    ..Default::default()
+                },
+            },
+        ]).await?;
+        let (unique_base, _) = db.find(Kind::Track, &amb_artist, Some(&unique_track)).await?.unwrap();
+        assert!(!db.ambiguous_name(Kind::Track, unique_base).await?);
+        assert!(matches!(
+            db.find_mapped(Kind::Track, &amb_artist, Some(&unique_track), &serde_json::json!({"artist_mbids": [&am_a]})).await?,
+            IdentityMatch::Found(id, _) if id == unique_base
+        ));
+
+        // Global WhoKnows merges both listeners' plays under the shared track, while per-recording facts stay distinct.
+        let wk = db.who_knows(Kind::Track, base, None).await?;
+        assert_eq!(wk.len(), 2);
+        assert_eq!(wk[0].total, 2);
+        let facts = db.track_facts(&[e1[0].recording, e2[0].recording]).await?;
+        assert_eq!(facts[&e1[0].recording].length_ms, Some(382_280));
+        assert_eq!(facts[&e2[0].recording].length_ms, Some(409_493));
+
+        db.delete_user(u1).await?;
+        db.delete_user(u2).await?;
         Ok(())
     }
 }
