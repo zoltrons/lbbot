@@ -114,6 +114,7 @@ enum Cmd {
     Profile { arg: String },
     Feedback { score: i8, arg: String },
     Pins { arg: String },
+    Explore(crate::explore::ExploreCmd),
     Crowns { arg: String },
     CrownLeaderboard,
     ServerTop { kind: Kind, arg: String },
@@ -336,6 +337,12 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "loved" | "love" | "likes" => Some(Cmd::Feedback { score: 1, arg: rest.to_owned() }),
         "hated" | "hate" | "dislikes" => Some(Cmd::Feedback { score: -1, arg: rest.to_owned() }),
         "pins" | "pin" | "pinned" => Some(Cmd::Pins { arg: rest.to_owned() }),
+        "fresh" | "freshreleases" | "releases" => Some(Cmd::Explore(crate::explore::ExploreCmd::Fresh { days: None, arg: rest.to_owned() })),
+        "map" | "artistmap" | "countries" => Some(Cmd::Explore(crate::explore::ExploreCmd::Map { arg: rest.to_owned() })),
+        "recs" | "recommendations" | "recommend" => Some(Cmd::Explore(crate::explore::ExploreCmd::Recs { arg: rest.to_owned() })),
+        "jams" | "weeklyjams" | "playlists" => Some(Cmd::Explore(crate::explore::ExploreCmd::Playlists { arg: rest.to_owned() })),
+        "radio" | "lbradio" => Some(Cmd::Explore(crate::explore::ExploreCmd::Radio { prompt: rest.to_owned(), mode: "easy".into() })),
+        "yim" | "yearinmusic" => Some(Cmd::Explore(crate::explore::ExploreCmd::Yim { year: None, arg: rest.to_owned() })),
         "crowns" | "cw" => Some(Cmd::Crowns { arg: rest.to_owned() }),
         "crownleaderboard" | "clb" | "crownlb" => Some(Cmd::CrownLeaderboard),
         "serverartists" | "sa" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: rest.to_owned() }),
@@ -415,6 +422,33 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .option(lb_user())
             .build(),
         cmd("pins", "Currently pinned track and pin history on ListenBrainz").option(target_user()).option(lb_user()).build(),
+        cmd("explore", "ListenBrainz discovery: fresh releases, world map, recs, playlists, radio & YIM")
+            .option(
+                SubCommandBuilder::new("fresh", "Recent and upcoming releases from your artists")
+                    .option(IntegerBuilder::new("days", "Days window (1-90, default 14)").min_value(1).max_value(90).required(false))
+                    .option(target_user())
+                    .option(lb_user()),
+            )
+            .option(
+                SubCommandBuilder::new("map", "Countries your listened artists come from")
+                    .option(period())
+                    .option(target_user())
+                    .option(lb_user()),
+            )
+            .option(SubCommandBuilder::new("recs", "Collaborative filtering track recommendations").option(target_user()).option(lb_user()))
+            .option(SubCommandBuilder::new("playlists", "ListenBrainz Weekly Jams, Exploration & Daily Jams").option(target_user()).option(lb_user()))
+            .option(
+                SubCommandBuilder::new("radio", "Generate a playlist with ListenBrainz Radio")
+                    .option(StringBuilder::new("prompt", "Prompt, e.g. artist:Radiohead or tag:shoegaze").required(true))
+                    .option(StringBuilder::new("mode", "Discovery difficulty").required(false).choices([("Easy", "easy"), ("Medium", "medium"), ("Hard", "hard")])),
+            )
+            .option(
+                SubCommandBuilder::new("yim", "Official ListenBrainz Year in Music highlights")
+                    .option(IntegerBuilder::new("year", "Year (default: latest)").min_value(2015).max_value(2100).required(false))
+                    .option(target_user())
+                    .option(lb_user()),
+            )
+            .build(),
         cmd("wk", "Who listens to an artist in this server").option(query("Artist")).build(),
         cmd("wkalbum", "Who listens to an album in this server").option(query("Artist - Album")).build(),
         cmd("wktrack", "Who listens to a track in this server").option(query("Artist - Track")).build(),
@@ -671,6 +705,22 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
             arg: user_and_lb(&data.options),
         }),
         "pins" => Some(Cmd::Pins { arg: user_and_lb(&data.options) }),
+        "explore" => {
+            let (sub, opts) = subcmd()?;
+            use crate::explore::ExploreCmd;
+            Some(Cmd::Explore(match sub {
+                "fresh" => ExploreCmd::Fresh { days: int_in(opts, "days"), arg: user_and_lb(opts) },
+                "map" => ExploreCmd::Map { arg: period_and_user_in(opts) },
+                "recs" => ExploreCmd::Recs { arg: user_and_lb(opts) },
+                "playlists" => ExploreCmd::Playlists { arg: user_and_lb(opts) },
+                "radio" => ExploreCmd::Radio {
+                    prompt: string_in(opts, "prompt").unwrap_or_default(),
+                    mode: string_in(opts, "mode").unwrap_or_else(|| "easy".into()),
+                },
+                "yim" => ExploreCmd::Yim { year: int_in(opts, "year").map(|y| y as i32), arg: user_and_lb(opts) },
+                _ => return None,
+            }))
+        }
         "crowns" => Some(Cmd::Crowns { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
         "crownleaderboard" => Some(Cmd::CrownLeaderboard),
         "server" => {
@@ -1508,6 +1558,10 @@ impl Bot {
                 Some(user) => self.pins_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
+            Cmd::Explore(cmd) => match self.registered(ctx).await? {
+                Some(user) => self.explore(ctx, &user, cmd).await,
+                None => Ok(login_first()),
+            },
             Cmd::Crowns { arg } => match self.registered(ctx).await? {
                 Some(user) => self.crowns(ctx, &user, &arg).await,
                 None => Ok(login_first()),
@@ -1816,7 +1870,7 @@ impl Bot {
             }
             Cmd::Wk { kind, global, query } => Ok(self.wk_cmd(ctx, &user, kind, global, query).await?.embed),
             Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Search(_) | Cmd::Cover(_)
-            | Cmd::Profile { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
+            | Cmd::Profile { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Explore(_) | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
             | Cmd::Login | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
@@ -3500,8 +3554,8 @@ pub(crate) mod tests {
     #[test]
     fn slash_list_and_escape() {
         let cmds = slash_commands(false);
-        assert_eq!(cmds.len(), 71);
-        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 68);
+        assert_eq!(cmds.len(), 72);
+        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 69);
         assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::User).count(), 3);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
@@ -3512,7 +3566,7 @@ pub(crate) mod tests {
     fn slash_command_contexts_and_integrations() {
         for user_install in [false, true] {
             let commands = slash_commands(user_install);
-            assert_eq!(commands.len(), 71);
+            assert_eq!(commands.len(), 72);
             let expected_dm_contexts = if user_install {
                 vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
             } else {

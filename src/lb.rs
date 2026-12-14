@@ -87,6 +87,42 @@ pub struct PinnedRecording {
     pub track_name: Option<String>,
 }
 
+/// One personalized fresh release from `/1/user/{u}/fresh_releases`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshRelease {
+    pub artist_name: String,
+    pub release_name: String,
+    pub release_date: String,
+    pub primary_type: Option<String>,
+    pub release_group_mbid: Option<String>,
+    pub cover: Option<String>,
+}
+
+/// One country row from `/1/stats/user/{u}/artist-map`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountryStat {
+    pub country: String,
+    pub artist_count: i64,
+    pub listen_count: i64,
+}
+
+/// One created-for JSPF playlist summary from `/1/user/{u}/playlists/createdfor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistSummary {
+    pub title: String,
+    pub url: Option<String>,
+    pub date: Option<String>,
+    pub annotation: Option<String>,
+}
+
+/// Generated LB Radio tracklist + Troi feedback from `/1/explore/lb-radio`.
+#[derive(Debug, Clone, Default)]
+pub struct RadioPlaylist {
+    pub title: String,
+    pub tracks: Vec<(String, String, Option<String>)>,
+    pub feedback: Vec<String>,
+}
+
 /// Canonical names, so the same song gets the same key for every user (see `From<RawMetadata>`): the main
 /// artist only, the MusicBrainz track title, no feat./remaster/deluxe suffixes. Raw names are not stored.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1023,6 +1059,110 @@ impl Lb {
         let req = self.req_query(Method::GET, &["1", user, "pins"], &[("count", count)], None);
         let body = self.json(req, Prio::Command).await?;
         Ok(body["pinned_recordings"].as_array().into_iter().flatten().map(parse_pin).collect())
+    }
+
+    /// Personalized upcoming & recent releases for a user's artists (`days` clamped to 1..=90).
+    pub async fn fresh_releases(&self, user: &str, days: i64) -> Result<Vec<FreshRelease>> {
+        let mut url = self.url(&["1", "user", user, "fresh_releases"], &[("days", days.clamp(1, 90))]);
+        url.query_pairs_mut().extend_pairs([("past", "true"), ("future", "true"), ("sort", "release_date")]);
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        Ok(body["payload"]["releases"].as_array().into_iter().flatten().filter_map(|r| {
+            let release_name = r["release_name"].as_str()?.trim().to_owned();
+            let artist_name = r["artist_credit_name"].as_str().unwrap_or("?").trim().to_owned();
+            if release_name.is_empty() { return None; }
+            Some(FreshRelease {
+                artist_name,
+                release_name,
+                release_date: r["release_date"].as_str().unwrap_or("").to_owned(),
+                primary_type: r["release_group_primary_type"].as_str().map(str::to_owned),
+                release_group_mbid: uuid(&r["release_group_mbid"]),
+                cover: cover_url(r),
+            })
+        }).collect())
+    }
+
+    /// Countries of artists listened to by a user (`/1/stats/user/{u}/artist-map`).
+    pub async fn artist_map(&self, user: &str, range: &str) -> Result<Vec<CountryStat>> {
+        let mut url = self.url(&["1", "stats", "user", user, "artist-map"], &[]);
+        url.query_pairs_mut().append_pair("range", range);
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        let mut rows: Vec<CountryStat> = body["payload"]["artist_map"].as_array().into_iter().flatten().filter_map(|r| {
+            let country = r["country"].as_str()?.trim().to_uppercase();
+            let artist_count = r["artist_count"].as_i64().unwrap_or(0);
+            let listen_count = r["listen_count"].as_i64().unwrap_or(0);
+            (artist_count > 0).then_some(CountryStat { country, artist_count, listen_count })
+        }).collect();
+        rows.sort_by(|a, b| b.artist_count.cmp(&a.artist_count).then(b.listen_count.cmp(&a.listen_count)).then(a.country.cmp(&b.country)));
+        Ok(rows)
+    }
+
+    /// Collaborative filtering recording recommendations (`/1/cf/recommendation/user/{u}/recording`).
+    pub async fn cf_recommendations(&self, user: &str, count: i64) -> Result<Vec<(String, f64)>> {
+        let req = self.req_query(Method::GET, &["1", "cf", "recommendation", "user", user, "recording"], &[("count", count)], None);
+        let body = self.json(req, Prio::Command).await?;
+        Ok(body["payload"]["mbids"].as_array().into_iter().flatten().filter_map(|r| {
+            Some((uuid(&r["recording_mbid"])?, r["score"].as_f64().unwrap_or(0.0)))
+        }).collect())
+    }
+
+    /// Resolve recording titles & primary artist names in one bulk POST for up to 1000 recording MBIDs.
+    pub async fn recording_titles(&self, mbids: &[&str]) -> Result<HashMap<String, (String, String)>> {
+        if mbids.is_empty() { return Ok(HashMap::new()); }
+        let req = self.with_auth(self.http.post(self.url(&["1", "metadata", "recording", ""], &[])), None)
+            .json(&serde_json::json!({ "recording_mbids": mbids, "inc": "artist" }));
+        let body = self.json(req, Prio::Command).await?;
+        Ok(body.as_object().into_iter().flatten().filter_map(|(k, v)| {
+            let title = v["recording"]["name"].as_str()?.trim().to_owned();
+            let artist = v["artist"]["name"].as_str().unwrap_or("?").trim().to_owned();
+            Some((k.to_ascii_lowercase(), (title, artist)))
+        }).collect())
+    }
+
+    /// Public ListenBrainz-generated playlists (`Weekly Jams`, `Weekly Exploration`, `Daily Jams`).
+    pub async fn playlists_createdfor(&self, user: &str, count: i64) -> Result<Vec<PlaylistSummary>> {
+        let req = self.req_query(Method::GET, &["1", "user", user, "playlists", "createdfor"], &[("count", count)], None);
+        let body = self.json(req, Prio::Command).await?;
+        Ok(body["playlists"].as_array().into_iter().flatten().filter_map(|item| {
+            let p = &item["playlist"];
+            let title = p["title"].as_str()?.trim().to_owned();
+            if title.is_empty() { return None; }
+            Some(PlaylistSummary {
+                title,
+                url: p["identifier"].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned),
+                date: p["date"].as_str().map(|d| d.chars().take(10).collect()),
+                annotation: p["annotation"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            })
+        }).collect())
+    }
+
+    /// Dynamic playlist generated by ListenBrainz Radio / Troi (`/1/explore/lb-radio`).
+    pub async fn lb_radio(&self, prompt: &str, mode: &str) -> Result<RadioPlaylist> {
+        let mut url = self.url(&["1", "explore", "lb-radio"], &[]);
+        url.query_pairs_mut().extend_pairs([("prompt", prompt), ("mode", mode)]);
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        let playlist = &body["payload"]["jspf"]["playlist"];
+        let title = playlist["title"].as_str().unwrap_or("LB Radio").trim().to_owned();
+        let tracks = playlist["track"].as_array().into_iter().flatten().filter_map(|t| {
+            let name = t["title"].as_str()?.trim().to_owned();
+            let artist = t["creator"].as_str().unwrap_or("?").trim().to_owned();
+            let mbid = t["identifier"].as_array().into_iter().flatten()
+                .filter_map(|v| v.as_str()?.rsplit('/').next())
+                .find_map(|s| crate::names::uuid(&Value::String(s.to_owned())));
+            Some((name, artist, mbid))
+        }).collect();
+        let feedback = body["payload"]["feedback"].as_array().into_iter().flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        Ok(RadioPlaylist { title, tracks, feedback })
+    }
+
+    /// Official ListenBrainz Year in Music stats payload (`/1/stats/user/{u}/year-in-music[/year]`).
+    pub async fn year_in_music(&self, user: &str, year: Option<i32>) -> Result<Value> {
+        let year_str = year.map(|y| y.to_string());
+        let req = match year_str.as_deref() {
+            Some(y) => self.req(Method::GET, &["1", "stats", "user", user, "year-in-music", y], None),
+            None => self.req(Method::GET, &["1", "stats", "user", user, "year-in-music"], None),
+        };
+        self.json(req, Prio::Command).await
     }
 
     async fn exports(&self, token: &str) -> Result<Vec<Export>> {

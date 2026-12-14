@@ -7,6 +7,7 @@ mod creative;
 mod crypto;
 mod db;
 mod draw;
+mod explore;
 mod featured;
 mod fun;
 mod graph;
