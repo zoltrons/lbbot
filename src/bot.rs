@@ -1434,12 +1434,12 @@ impl Bot {
         }
         self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), ctx.received, Some(guard), notification, false);
         let retention = if keep_token {
-            "You'll get a message when it's done. Your encrypted token will stay stored so `,update full` can request future ListenBrainz exports in one command (re-run `/login` with **Delete after import** or revoke it at listenbrainz.org/settings anytime)."
+            "You'll get a message when it's done. Your token stays encrypted for future full syncs (you can delete or revoke it anytime)."
         } else {
             "You'll get a message when it's done and your token has been deleted."
         };
         let mut text = format!(
-            "Connected as **{}**. ListenBrainz now prepares an export of your full history, which the bot then imports. This usually takes a few minutes, longer for large accounts or when ListenBrainz is busy. {retention}\n\nUntil then `/np`, `/recent` and `/top` show your listens straight from ListenBrainz, and `/update` shows how far the import is.",
+            "Connected as **{}**. ListenBrainz is preparing your history — this usually takes a few minutes. {retention}\n\nUntil then `/np`, `/recent` and `/top` read live from ListenBrainz, and `/update` shows progress.",
             escape(&lb_name),
         );
         if ctx.guild.is_none() {
@@ -1470,10 +1470,10 @@ impl Bot {
             };
             let text = match result {
                 Ok(Some(n)) if kept_token => format!(
-                    "Your history is downloaded: **{n}** listens.{note} Your encrypted token remains stored as requested for future `,update full` exports. Revoke it anytime at listenbrainz.org/settings or re-run `/login` to drop it."
+                    "Your history is downloaded: **{n}** listens.{note} Your token stays encrypted for future `,update full` syncs — change this anytime with `/login` or revoke it on ListenBrainz."
                 ),
                 Ok(Some(n)) => format!(
-                    "Your history is downloaded: **{n}** listens.{note} Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
+                    "Your history is downloaded: **{n}** listens.{note} Your token has been deleted; the bot now only reads your public listens."
                 ),
                 Ok(None) => return,
                 Err(e) => format!(
@@ -1858,7 +1858,7 @@ impl Bot {
                 if matches!(cmd, Cmd::FullUpdate) {
                     if user.lb_token.is_none() {
                         return Ok(reply(format!(
-                            "Full history rebuilds use ListenBrainz's official Export API instead of paging `/listens`. Your token was deleted after your last import, so run {} to request a fresh export — or choose **Keep encrypted** during `/login` to run `,update full` in one command next time.",
+                            "Your token wasn't saved after your last import. Run {} to re-import your full history (keep it encrypted to use `,update full` in one command next time).",
                             self.cmd_mention("login"),
                         )));
                     }
@@ -1869,7 +1869,7 @@ impl Bot {
                         return Ok(reply("Your history is updating right now. Try again shortly."));
                     };
                     self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, Some(guard), notification, true);
-                    return Ok(reply("Requested a fresh ListenBrainz export of your full history. Your existing history stays usable while it downloads; you'll get a DM when it finishes."));
+                    return Ok(reply("Requested a fresh export of your full history. Your stats stay usable while it downloads; you'll get a DM when it finishes."));
                 }
                 use crate::ingest::{SyncStatus, drastic_drift};
                 let (n, status) = self.ingest.sync(&user).await?;
@@ -1878,12 +1878,12 @@ impl Bot {
                 let reexport_hint = |diff: i64| {
                     if no_token {
                         format!(
-                            "Your ListenBrainz history changed drastically (**{}** listens differ from what's stored). Because your token isn't stored on the bot, run {} to import a fresh ListenBrainz export (you can also choose **Keep encrypted** during `/login` so future rebuilds work with `,update full`).",
+                            "Your ListenBrainz history changed a lot (**{}** listens differ). Run {} to re-import your full history.",
                             num(diff), self.cmd_mention("login"),
                         )
                     } else {
                         format!(
-                            "Your ListenBrainz history changed drastically (**{}** listens differ from what's stored). Run `,update full` to rebuild from a fresh ListenBrainz export.",
+                            "Your ListenBrainz history changed a lot (**{}** listens differ). Run `,update full` to re-import your full history.",
                             num(diff),
                         )
                     }
@@ -1895,9 +1895,9 @@ impl Bot {
                         if drastic_drift(stored.stored_rows(), stored.stored_rows() + diff).is_some() {
                             reexport_hint(diff)
                         } else if no_token {
-                            format!("ListenBrainz has {} more listens than are stored (a backdated import or older edit). Run {} for a fresh export.", num(diff), self.cmd_mention("login"))
+                            format!("ListenBrainz has {} more listens than are stored. Run {} for a fresh import.", num(diff), self.cmd_mention("login"))
                         } else {
-                            format!("ListenBrainz has {} more listens than are stored (a backdated import or older edit). Run `,update full` for a fresh export.", num(diff))
+                            format!("ListenBrainz has {} more listens than are stored. Run `,update full` for a fresh import.", num(diff))
                         }
                     }
                     SyncStatus::DeletedRows(diff) => {
@@ -1905,17 +1905,17 @@ impl Bot {
                             reexport_hint(diff)
                         } else {
                             format!(
-                                "ListenBrainz's listen counter shows {} fewer than stored (counter lag or older deletions). For older deletions {}.",
+                                "ListenBrainz shows {} fewer listens than stored (counter lag or older deletions). For older deletions {}.",
                                 num(diff),
-                                if no_token { format!("run {} for a fresh export", self.cmd_mention("login")) } else { "use `,update full`".into() },
+                                if no_token { format!("run {} for a fresh import", self.cmd_mention("login")) } else { "use `,update full`".into() },
                             )
                         }
                     }
                     SyncStatus::NeedsExport => {
                         if no_token {
-                            format!("Your history needs a fresh ListenBrainz export, and your token isn't stored on the bot. Run {} to import it.", self.cmd_mention("login"))
+                            format!("Your history needs a full re-import. Run {} to sync it again.", self.cmd_mention("login"))
                         } else {
-                            "Your history needs a fresh ListenBrainz export. Run `,update full` to import it.".to_owned()
+                            "Your history needs a full re-import. Run `,update full` to sync it.".to_owned()
                         }
                     }
                     SyncStatus::Unverified => "The total could not be verified. Run the update again to check.".to_owned(),
@@ -2274,9 +2274,7 @@ fn login_modal() -> InteractionResponse {
         value: None,
     };
     let help = TextDisplay {
-        content: format!(
-            "Copy your **User token** from {SETTINGS}.\n\n**Token retention:**\n• **Keep encrypted (default):** Encrypted with per-token `TOKEN_V3` (XChaCha20-Poly1305 bound to your live Discord ID, never stored in DB) so `,update full` runs official exports in one command and your LB requests use your own token/rate-limit. Con: decrypted briefly in RAM while running your commands; revoke anytime on ListenBrainz or re-login with Delete.\n• **Delete after import (optional):** Maximum privacy — token is deleted once the initial export finishes. Con: full rebuilds (`,update full`) need `/login` again and your requests share the bot's `LB_TOKEN`."
-        ),
+        content: format!("Copy your **User token** from {SETTINGS}."),
         id: None,
     };
     let label = Label {
@@ -2297,16 +2295,16 @@ fn login_modal() -> InteractionResponse {
         options: Some(vec![
             SelectMenuOption {
                 default: true,
-                description: Some("Pro: 1-cmd ,update full & own LB quota. Con: kept encrypted.".into()),
+                description: Some("One-command full syncs & faster limits; stored encrypted".into()),
                 emoji: None,
-                label: "Keep encrypted (Default)".into(),
+                label: "Keep encrypted (Recommended)".into(),
                 value: "keep".into(),
             },
             SelectMenuOption {
                 default: false,
-                description: Some("Pro: zero token stored. Con: full rebuilds need /login again.".into()),
+                description: Some("Most private; future full syncs need /login again".into()),
                 emoji: None,
-                label: "Delete after import (Optional)".into(),
+                label: "Delete after import".into(),
                 value: "delete".into(),
             },
         ]),
@@ -2315,9 +2313,9 @@ fn login_modal() -> InteractionResponse {
     };
     let retention_label = Label {
         component: Box::new(Component::SelectMenu(retention)),
-        description: Some("You can change this anytime by running /login again.".into()),
+        description: Some("Encrypted & tied to your Discord account. Change anytime via /login.".into()),
         id: None,
-        label: "After initial import".into(),
+        label: "Save token after import?".into(),
     };
     ModalBuilder::new(
         "login",
