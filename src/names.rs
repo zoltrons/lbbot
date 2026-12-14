@@ -77,7 +77,7 @@ impl From<RawMetadata> for TrackMetadata {
             // LB's Spotify importer lists the credited artists' links, the main one first.
             spotify_artist: info["spotify_artist_ids"][0].as_str().and_then(|u| spotify_id(u, "artist")),
             length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
-            played_ms: ms("ms_played", "duration_played"),
+            played_ms: ms("duration_played_ms", "duration_played").or_else(|| ms("ms_played", "duration_played")),
             listened_at_is_end: ends,
             heard,
         }
@@ -398,6 +398,10 @@ mod tests {
             "additional_info": {"submission_client": "multi-scrobbler", "duration": duration, "duration_played": played}}));
         assert!(!live(215, 221).skipped() && live(239, 1200).skipped() && !live(240, 1200).skipped());
         assert_eq!(live(215, 221).start_offset(), 0);
+        // Official LB JSON schema alternative: `duration_played_ms` in milliseconds.
+        let played_ms = |played: i64| meta(serde_json::json!({"artist_name": "A", "track_name": "T",
+            "additional_info": {"duration_ms": 180_000, "duration_played_ms": played}}));
+        assert!(played_ms(20_000).skipped() && played_ms(80_000).skipped() && !played_ms(95_000).skipped());
         let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T", "additional_info": {
             "spotify_album_id": "https://open.spotify.com/album/7dUxfVqKIjBK0vqR1GxAjr", "release_mbid": "D0B24C41-8562-47fb-bfe7-5f03397c41c7"}}));
         assert_eq!((m.spotify_album.as_deref(), m.release_mbid.as_deref()), (Some("7dUxfVqKIjBK0vqR1GxAjr"), Some("d0b24c41-8562-47fb-bfe7-5f03397c41c7")));

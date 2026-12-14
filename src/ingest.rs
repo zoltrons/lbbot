@@ -55,6 +55,16 @@ impl Phase {
     }
 }
 
+/// ListenBrainz reported `status: "failed"` for this export; per ListenBrainz's API docs,
+/// clients must stop polling and report the failure rather than automatically creating new exports in a loop.
+#[derive(Debug, thiserror::Error)]
+#[error("ListenBrainz export failed")]
+struct ExportFailed;
+
+fn export_failed(error: &anyhow::Error) -> bool {
+    error.is::<ExportFailed>()
+}
+
 /// ListenBrainz refused the user's token: retrying can't help.
 fn token_refused(error: &anyhow::Error) -> bool {
     let status = error.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()).and_then(reqwest::Error::status);
@@ -68,9 +78,14 @@ fn account_gone(error: &anyhow::Error) -> bool {
 
 /// Why an import failed, in words for the user; `None` when the cause isn't one they can act on.
 pub fn failure_reason(error: &anyhow::Error) -> Option<&'static str> {
+    let status = error.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()).and_then(reqwest::Error::status);
     let text = format!("{error:#}");
     if token_refused(error) {
         Some("ListenBrainz rejected the token, perhaps because it was reset. Copy the current **User token** from your ListenBrainz settings and run `/login` again.")
+    } else if export_failed(error) {
+        Some("ListenBrainz reported that preparing your export failed. Wait a bit and run `/update` to request a new one.")
+    } else if status == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
+        Some("ListenBrainz is currently down for maintenance (HTTP 503).")
     } else if text.contains("still pending after") {
         Some("ListenBrainz didn't finish preparing the export within 2 hours.")
     } else if text.contains("missing listens") {
@@ -209,7 +224,7 @@ impl Ingest {
         let result = loop {
             let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, force).await;
             match result {
-                Err(e) if retries < self.retry.0 && !token_refused(&e) && !account_gone(&e) => {
+                Err(e) if retries < self.retry.0 && !token_refused(&e) && !account_gone(&e) && !export_failed(&e) => {
                     retries += 1;
                     tracing::warn!(user_id, retries, error = %crate::bot::redacted(e.as_ref()), "index failed, retrying");
                     let at = crate::hist::now() + self.retry.1.as_secs() as i64;
@@ -637,7 +652,7 @@ impl Ingest {
                 }
                 "failed" => {
                     self.db.set_export_id(user_id, None).await?;
-                    anyhow::bail!("export {id} failed");
+                    return Err(anyhow::anyhow!("export {id} failed").context(ExportFailed));
                 }
                 "waiting" | "in_progress" => {}
                 status => anyhow::bail!("export {id}: unknown status {status}"),
@@ -1554,14 +1569,28 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), take).await.expect("the failed attempt never freed the claim for its wait")
     }
 
-    /// The export failed (worth another try); the retry finds the token revoked (not worth one).
-    const FAILED_THEN_REVOKED: &[(u16, u32, &str)] =
-        &[(200, 20, r#"{"export_id":42,"status":"failed"}"#), (401, 20, r#"{"error":"invalid token"}"#)];
+    /// The export expired (worth another try); the retry finds the token revoked (not worth one).
+    const EXPIRED_THEN_REVOKED: &[(u16, u32, &str)] =
+        &[(200, 20, r#"{"export_id":42,"status":"completed","available_until":"2000-01-01T00:00:00Z"}"#), (401, 20, r#"{"error":"invalid token"}"#)];
+
+    #[tokio::test]
+    async fn failed_export_stops_without_creating_another_export() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let failed = &[(200, 20, r#"{"export_id":42,"status":"failed"}"#)];
+        let (db, ingest, id, _, server, task) = retrying_import(&url, failed, 106, std::time::Duration::ZERO).await?;
+        let error = task.await?.unwrap_err();
+        assert!(super::failure_reason(&error).unwrap().contains("export failed"));
+        assert!(ingest.import_status(id).is_none());
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, path)| path).collect();
+        assert_eq!(paths, ["/1/export/42"], "must not create another export in a retry loop");
+        db.delete_user(id).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_import_is_retried_until_listenbrainz_refuses_the_token() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let (db, ingest, id, _, server, task) = retrying_import(&url, FAILED_THEN_REVOKED, 103, std::time::Duration::ZERO).await?;
+        let (db, ingest, id, _, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 103, std::time::Duration::ZERO).await?;
         let error = task.await?.unwrap_err();
         assert!(super::failure_reason(&error).unwrap().contains("rejected the token"));
         assert!(ingest.import_status(id).is_none());
@@ -1575,7 +1604,7 @@ mod tests {
     async fn retry_waits_for_whoever_holds_the_claim() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         // A wait long enough that the test surely takes the claim first, even on a loaded machine.
-        let (db, ingest, id, hash, server, task) = retrying_import(&url, FAILED_THEN_REVOKED, 104, std::time::Duration::from_secs(1)).await?;
+        let (db, ingest, id, hash, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 104, std::time::Duration::from_secs(1)).await?;
         let held = take_freed_claim(&ingest, hash).await;
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!task.is_finished(), "the retry gave up instead of waiting for the claim");
@@ -1592,8 +1621,8 @@ mod tests {
     #[tokio::test]
     async fn deleting_the_account_ends_the_retry_wait() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let failed = &[(200, 20, r#"{"export_id":42,"status":"failed"}"#)];
-        let (db, ingest, id, hash, server, task) = retrying_import(&url, failed, 105, std::time::Duration::from_secs(600)).await?;
+        let expired = &[(200, 20, r#"{"export_id":42,"status":"completed","available_until":"2000-01-01T00:00:00Z"}"#)];
+        let (db, ingest, id, hash, server, task) = retrying_import(&url, expired, 105, std::time::Duration::from_secs(600)).await?;
         // `/remove` during the 10-minute wait: the claim is free, and the import stops without telling anyone.
         let removing = take_freed_claim(&ingest, hash).await;
         db.delete_user(id).await?;

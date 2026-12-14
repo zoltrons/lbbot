@@ -25,8 +25,8 @@ use crate::{
 pub(crate) const PAGE_SIZE: usize = 15;
 const LIVE_NOTE: &str = "Straight from ListenBrainz while the history imports.";
 const OUTSIDER_NOTE: &str = "Not on the bot: straight from ListenBrainz.";
-const STATS_NOTE: &str = "From ListenBrainz's stats, which it updates daily, while the history imports.";
-const OUTSIDER_STATS_NOTE: &str = "Not on the bot: from ListenBrainz's stats, which it updates daily.";
+const STATS_NOTE: &str = "From ListenBrainz's stats (updated daily for recent listens; imports and deletions can take up to two weeks), while the history imports.";
+const OUTSIDER_STATS_NOTE: &str = "Not on the bot: from ListenBrainz's stats (updated daily for recent listens; imports and deletions can take up to two weeks).";
 
 // Leave room for 15 ranks, counts and shares, plus the title and import note in a 4000-character card.
 fn list_name(escaped: &str) -> String {

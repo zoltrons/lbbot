@@ -423,12 +423,15 @@ impl Lb {
         self.req_query(method, segments, &[], token)
     }
 
-    fn req_query(&self, method: Method, segments: &[&str], query: &[(&str, i64)], token: Option<&str>) -> RequestBuilder {
-        let r = self.http.request(method, self.url(segments, query));
-        match token {
+    fn with_auth(&self, r: RequestBuilder, token: Option<&str>) -> RequestBuilder {
+        match token.or_else(|| (!self.service_token.is_empty()).then_some(self.service_token.as_str())) {
             Some(t) => r.header("Authorization", format!("Token {t}")),
             None => r,
         }
+    }
+
+    fn req_query(&self, method: Method, segments: &[&str], query: &[(&str, i64)], token: Option<&str>) -> RequestBuilder {
+        self.with_auth(self.http.request(method, self.url(segments, query)), token)
     }
 
     /// Waits for quota and sends the request; retries on 429 and transient 5xx errors.
@@ -510,7 +513,10 @@ impl Lb {
                 }
                 continue;
             }
-            let remaining = header("x-ratelimit-remaining").unwrap_or(WINDOW_REQUESTS).min(u64::from(u32::MAX)) as u32;
+            let remaining = header("x-ratelimit-remaining")
+                .or_else(|| header("x-ratelimit-limit"))
+                .unwrap_or(WINDOW_REQUESTS)
+                .min(u64::from(u32::MAX)) as u32;
             self.gate.lock().unwrap().observe(window, remaining, reset, is_probe);
             self.quota_changed.notify_waiters();
             match status {
@@ -571,7 +577,7 @@ impl Lb {
             Some(r) => {
                 let mut url = self.url(&["1", "stats", "user", user, "release-groups"], &[("count", 50)]);
                 url.query_pairs_mut().append_pair("range", r);
-                self.http.get(url)
+                self.with_auth(self.http.get(url), None)
             }
         };
         Ok(featured_candidates(&self.json(req, Prio::Background).await?))
@@ -655,7 +661,7 @@ impl Lb {
     pub async fn top_stats(&self, user: &str, kind: &str, range: &str, count: i64) -> Result<Vec<(String, String, i64)>> {
         let mut url = self.url(&["1", "stats", "user", user, kind], &[("count", count)]);
         url.query_pairs_mut().append_pair("range", range);
-        let body = self.json(self.http.get(url), Prio::Command).await?;
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
         let rows = body["payload"][kind.replace('-', "_")].as_array().cloned().unwrap_or_default();
         Ok(rows.iter().map(|r| {
             let title = r["release_group_name"].as_str().or(r["track_name"].as_str()).unwrap_or("");
@@ -937,7 +943,8 @@ impl Lb {
     /// Ids LB has no stats for yet are left out.
     pub async fn popularity(&self, entity: &str, mbids: &[&str]) -> Result<HashMap<String, (i64, i64)>> {
         let key = format!("{entity}_mbid");
-        let req = self.http.post(self.url(&["1", "popularity", entity], &[])).json(&serde_json::json!({ format!("{key}s"): mbids }));
+        let req = self.with_auth(self.http.post(self.url(&["1", "popularity", entity], &[])), None)
+            .json(&serde_json::json!({ format!("{key}s"): mbids }));
         let body = self.json(req, Prio::Command).await?;
         let rows = body.as_array().context("popularity: expected a result array")?;
         anyhow::ensure!(rows.len() == mbids.len(), "popularity: unexpected number of results");
