@@ -451,6 +451,19 @@ impl Db {
             .bind(id).bind(private).fetch_one(&self.0).await?)
     }
 
+    /// Drops the user's stored LB token while keeping their account and listening history.
+    /// When `defer` is true (an import is in flight), clears `keep_token` so `finish_index` deletes it on completion.
+    pub async fn clear_stored_token(&self, user_id: i32, defer: bool) -> Result<bool> {
+        let rows = if defer {
+            sqlx::query("UPDATE users SET keep_token = FALSE WHERE id = $1 AND (lb_token IS NOT NULL OR keep_token)")
+                .bind(user_id).execute(&self.0).await?.rows_affected()
+        } else {
+            sqlx::query("UPDATE users SET lb_token = NULL, keep_token = FALSE WHERE id = $1 AND (lb_token IS NOT NULL OR keep_token)")
+                .bind(user_id).execute(&self.0).await?.rows_affected()
+        };
+        Ok(rows > 0)
+    }
+
     /// Turns names into ids and inserts the missing ones. The result is in the same order as `listens`.
     pub async fn intern(&self, listens: &[Listen]) -> Result<Vec<Entry>> {
         let mut artist_names: Vec<String> = listens.iter()

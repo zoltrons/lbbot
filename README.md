@@ -52,7 +52,7 @@ Personal and global commands also work in direct messages with the bot.
 | `/timezone` | The time zone your days and hours are counted in; suggests the one for your Discord language |
 | `,update` | Fetch new listens and check the newest page for edits and deletions |
 | `,update full` | Rebuild via ListenBrainz's official Export API (requires keeping your encrypted token during `/login`; otherwise run `/login` for a fresh export) |
-| `,privacy` | Show or hide yourself in global lists |
+| `,privacy` `,deletetoken` | Show or hide yourself in global lists, or delete your stored token while keeping your history |
 | `,remove` | Delete your account and data |
 | `/admin prefix` | Change the server's prefix (needs Manage Server) |
 | `/admin refreshmembers` | Reload the server's member list (needs Manage Server) |

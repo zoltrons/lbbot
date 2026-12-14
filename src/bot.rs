@@ -129,7 +129,7 @@ enum Cmd {
     Roulette { arg: String },
     Awards,
     Prefix(Option<String>),
-    Privacy { set: Option<bool>, interactive: bool },
+    Privacy { set: Option<bool>, delete_token: bool, interactive: bool },
     Remove { confirm: bool, interactive: bool },
     Help { category: Option<String> },
     RefreshMembers,
@@ -366,7 +366,11 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "globalwhoknowsalbum" | "gwa" | "gwka" | "gwab" | "gwkab" | "globalwka" | "globalwkalbum" => wk(Kind::Album, true),
         "globalwhoknowstrack" | "gwt" | "gwkt" | "gwtr" | "gwktr" | "globalwkt" | "globalwktrack" => wk(Kind::Track, true),
         "prefix" => Some(Cmd::Prefix(None)),
-        "privacy" => Some(Cmd::Privacy { set: None, interactive: false }),
+        "privacy" if matches!(rest, "deletetoken" | "forgettoken" | "removetoken") => {
+            Some(Cmd::Privacy { set: None, delete_token: true, interactive: false })
+        }
+        "privacy" => Some(Cmd::Privacy { set: None, delete_token: false, interactive: false }),
+        "deletetoken" | "forgettoken" | "removetoken" => Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }),
         "remove" | "delete" | "removedata" | "deletedata" | "logout" => Some(Cmd::Remove { confirm: rest == "confirm", interactive: false }),
         "help" => Some(Cmd::Help { category: None }),
         "refreshmembers" => Some(Cmd::RefreshMembers),
@@ -500,10 +504,13 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("roulette", "Spin a forgotten track from your vault or a server member's favorite")
             .option(StringBuilder::new("mode", "Personal vault or server pick").required(false).choices([("My vault", "vault"), ("Server pick", "server")]))
             .build(),
-        cmd("privacy", "View or change your global WhoKnows visibility")
+        cmd("privacy", "View or change your global WhoKnows visibility and stored token")
             .option(StringBuilder::new("visibility", "Show or hide yourself in global WhoKnows").required(false).choices([
                 ("Visible in global WhoKnows", "visible"),
                 ("Hidden from global WhoKnows", "hidden"),
+            ]))
+            .option(StringBuilder::new("token", "Delete your stored ListenBrainz token (keeps your history)").required(false).choices([
+                ("Delete stored token", "delete"),
             ]))
             .build(),
         cmd("remove", "Delete your account and all your data").build(),
@@ -774,7 +781,8 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                 Some("visible") => Some(false),
                 _ => None,
             };
-            Some(Cmd::Privacy { set, interactive: true })
+            let delete_token = string("token").as_deref() == Some("delete");
+            Some(Cmd::Privacy { set, delete_token, interactive: true })
         }
         "remove" => Some(Cmd::Remove { confirm: false, interactive: true }),
         "help" => Some(Cmd::Help { category: None }),
@@ -1204,7 +1212,29 @@ impl Bot {
                     client.create_response(i.id, &i.token, &resp).await?;
                     let out = match self.registered(&ctx).await {
                         Ok(Some(user)) => match self.db().toggle_private(user.id).await {
-                            Ok(hidden) => self.privacy_card(ctx.discord_id, hidden),
+                            Ok(hidden) => self.privacy_card(ctx.discord_id, hidden, user.lb_token.is_some(), user.keep_token, None),
+                            Err(e) => failed(e),
+                        },
+                        Ok(None) => login_first(),
+                        Err(e) => failed(e),
+                    };
+                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
+                if let Some(owner) = parse_delete_token_button(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        return self.ephemeral(i, "Only the person who ran the command can change this setting.").await;
+                    }
+                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+                    client.create_response(i.id, &i.token, &resp).await?;
+                    let out = match self.registered(&ctx).await {
+                        Ok(Some(user)) => match self.delete_stored_token(&user).await {
+                            Ok(notice) => match (self.db().is_private(user.id).await, self.db().user(user.id).await) {
+                                (Ok(hidden), Ok(fresh)) => self.privacy_card(
+                                    ctx.discord_id, hidden, fresh.lb_token.is_some(), fresh.keep_token, Some(notice),
+                                ),
+                                (Err(e), _) | (_, Err(e)) => failed(e),
+                            },
                             Err(e) => failed(e),
                         },
                         Ok(None) => login_first(),
@@ -1434,7 +1464,7 @@ impl Bot {
         }
         self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), ctx.received, Some(guard), notification, false);
         let retention = if keep_token {
-            "You'll get a message when it's done. Your token stays encrypted for future full syncs (you can delete or revoke it anytime)."
+            "You'll get a message when it's done. Your token stays encrypted for future full syncs (delete it anytime in `/privacy`)."
         } else {
             "You'll get a message when it's done and your token has been deleted."
         };
@@ -1470,7 +1500,7 @@ impl Bot {
             };
             let text = match result {
                 Ok(Some(n)) if kept_token => format!(
-                    "Your history is downloaded: **{n}** listens.{note} Your token stays encrypted for future `,update full` syncs — change this anytime with `/login` or revoke it on ListenBrainz."
+                    "Your history is downloaded: **{n}** listens.{note} Your token stays encrypted for future `,update full` syncs — delete it anytime in `/privacy` or revoke it on ListenBrainz."
                 ),
                 Ok(Some(n)) => format!(
                     "Your history is downloaded: **{n}** listens.{note} Your token has been deleted; the bot now only reads your public listens."
@@ -1631,15 +1661,21 @@ impl Bot {
             Cmd::Awards => self.server_awards(ctx).await,
             Cmd::Help { category } => Ok(self.help_card(ctx.discord_id, category.as_deref())),
             Cmd::Prefix(p) => Ok(self.set_prefix(ctx, p.as_deref().unwrap_or_default()).await?.into()),
-            Cmd::Privacy { set, interactive } => match caller {
+            Cmd::Privacy { set, delete_token, interactive } => match caller {
                 Some(user) => {
+                    if delete_token && !interactive {
+                        let msg = self.delete_stored_token(&user).await?;
+                        return Ok(reply(msg).into());
+                    }
+                    let notice = if delete_token { Some(self.delete_stored_token(&user).await?) } else { None };
                     let hidden = match (set, interactive) {
                         (Some(h), _) => self.db().set_private(user.id, h).await?,
                         (None, true) => self.db().is_private(user.id).await?,
                         (None, false) => self.db().toggle_private(user.id).await?,
                     };
                     if interactive {
-                        Ok(self.privacy_card(ctx.discord_id, hidden))
+                        let fresh = if delete_token { self.db().user(user.id).await? } else { user };
+                        Ok(self.privacy_card(ctx.discord_id, hidden, fresh.lb_token.is_some(), fresh.keep_token, notice))
                     } else {
                         Ok(reply(if hidden {
                             "You are now hidden from global WhoKnows."
@@ -2313,7 +2349,7 @@ fn login_modal() -> InteractionResponse {
     };
     let retention_label = Label {
         component: Box::new(Component::SelectMenu(retention)),
-        description: Some("Encrypted & tied to your Discord account. Change anytime via /login.".into()),
+        description: Some("Encrypted & tied to your Discord account. Delete anytime in /privacy.".into()),
         id: None,
         label: "Save token after import?".into(),
     };
@@ -2460,21 +2496,56 @@ fn parse_privacy_button(id: &str) -> Option<i64> {
     id.strip_prefix("priv:")?.parse().ok()
 }
 
+/// Parses `deltok:{owner}`.
+fn parse_delete_token_button(id: &str) -> Option<i64> {
+    id.strip_prefix("deltok:")?.parse().ok()
+}
+
 /// Parses `help:{owner}`.
 fn parse_help_select(id: &str) -> Option<i64> {
     id.strip_prefix("help:")?.parse().ok()
 }
 
 impl Bot {
-    /// Interactive `/privacy` card showing current global WhoKnows visibility and a toggle button.
-    fn privacy_card(&self, owner: i64, hidden: bool) -> Out {
+    /// Deletes the caller's stored ListenBrainz token without touching their account or listening history.
+    async fn delete_stored_token(&self, user: &crate::db::User) -> Result<&'static str> {
+        let guard = self.ingest.claim(user.discord_hash);
+        let defer = !user.indexed || guard.is_none();
+        let had = self.db().clear_stored_token(user.id, defer).await?;
+        drop(guard);
+        Ok(if !had {
+            "No ListenBrainz token is stored on the bot."
+        } else if defer {
+            "An import is running — your token will be deleted as soon as it finishes."
+        } else {
+            "Your stored ListenBrainz token has been deleted. Your history is untouched."
+        })
+    }
+
+    /// Interactive `/privacy` card showing global WhoKnows visibility and stored-token controls.
+    fn privacy_card(&self, owner: i64, hidden: bool, has_token: bool, keep_token: bool, notice: Option<&str>) -> Out {
         let (status, button_label, style) = if hidden {
             ("You are currently **hidden** from global WhoKnows.", "Show me in global WhoKnows", ButtonStyle::Primary)
         } else {
             ("You are currently **visible** in global WhoKnows.", "Hide me from global WhoKnows", ButtonStyle::Secondary)
         };
-        let embed = reply(format!("{status}\n-# Server WhoKnows visibility is controlled separately via {} / {}.", self.cmd_mention("selfblock"), self.cmd_mention("selfunblock")));
-        let toggle = Component::Button(Button {
+        let token_status = if has_token && keep_token {
+            "ListenBrainz token: **stored encrypted** (for `,update full` & your own rate limit)."
+        } else if has_token {
+            "ListenBrainz token: **scheduled for deletion** once your current import finishes."
+        } else {
+            "ListenBrainz token: **not stored**."
+        };
+        let mut desc = format!("{status}\n{token_status}");
+        if let Some(note) = notice {
+            desc.push_str(&format!("\n\n{note}"));
+        }
+        desc.push_str(&format!(
+            "\n-# Server WhoKnows visibility is controlled separately via {} / {}.",
+            self.cmd_mention("selfblock"), self.cmd_mention("selfunblock"),
+        ));
+        let embed = reply(desc);
+        let mut buttons = vec![Component::Button(Button {
             custom_id: Some(format!("priv:{owner}")),
             disabled: false,
             emoji: None,
@@ -2483,10 +2554,22 @@ impl Bot {
             sku_id: None,
             style,
             url: None,
-        });
+        })];
+        if has_token && keep_token {
+            buttons.push(Component::Button(Button {
+                custom_id: Some(format!("deltok:{owner}")),
+                disabled: false,
+                emoji: None,
+                id: None,
+                label: Some("Delete stored token".into()),
+                sku_id: None,
+                style: ButtonStyle::Danger,
+                url: None,
+            }));
+        }
         Out {
             embed,
-            components: vec![Component::ActionRow(ActionRow { components: vec![toggle], id: None })],
+            components: vec![Component::ActionRow(ActionRow { components: buttons, id: None })],
             files: Vec::new(),
         }
     }
@@ -2550,7 +2633,7 @@ impl Bot {
                 "**Account & Server Settings**\n\
                  {}: connect your ListenBrainz account (private modal)\n\
                  {}: fetch your latest listens · {}: set your time zone\n\
-                 {}: global WhoKnows visibility · {} / {}: server visibility\n\
+                 {}: visibility & stored token · {} / {}: server visibility\n\
                  {}: permanently delete your account and data\n\
                  {} · {} · {} · {} · {}: server settings (Manage Server)",
                 m("login"),
@@ -3580,13 +3663,17 @@ pub(crate) mod tests {
             parse_slash(&data("server", vec![("awards", CommandOptionValue::SubCommand(Vec::new()))])),
             Some(Cmd::Awards)
         );
-        assert_eq!(parse_slash(&data("privacy", vec![("visibility", s("hidden"))])), Some(Cmd::Privacy { set: Some(true), interactive: true }));
-        assert_eq!(parse_slash(&data("privacy", Vec::new())), Some(Cmd::Privacy { set: None, interactive: true }));
+        assert_eq!(parse_slash(&data("privacy", vec![("visibility", s("hidden"))])), Some(Cmd::Privacy { set: Some(true), delete_token: false, interactive: true }));
+        assert_eq!(parse_slash(&data("privacy", vec![("token", s("delete"))])), Some(Cmd::Privacy { set: None, delete_token: true, interactive: true }));
+        assert_eq!(parse_slash(&data("privacy", Vec::new())), Some(Cmd::Privacy { set: None, delete_token: false, interactive: true }));
+        assert_eq!(parse_text("deletetoken", ""), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
+        assert_eq!(parse_text("forgettoken", ""), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
         assert_eq!(parse_slash(&data("remove", Vec::new())), Some(Cmd::Remove { confirm: false, interactive: true }));
         assert_eq!(parse_remove_button("rm:confirm:42"), Some(("confirm", 42)));
         assert_eq!(parse_remove_button("rm:cancel:42"), Some(("cancel", 42)));
         assert_eq!(parse_remove_button("rm:other:42"), None);
         assert_eq!(parse_privacy_button("priv:42"), Some(42));
+        assert_eq!(parse_delete_token_button("deltok:42"), Some(42));
         assert_eq!(parse_help_select("help:42"), Some(42));
         assert_eq!(hist(data("discoveries", vec![("time-period", s("year")), ("type", s("album"))])), "year album");
         assert_eq!(hist(data("taste", vec![("user", CommandOptionValue::User(Id::new(5))), ("time-period", s("all"))])), "<@5> all");
@@ -3766,7 +3853,7 @@ pub(crate) mod tests {
         assert!(bad_login.contains("Invalid token"));
 
         let registered_dm = Ctx { received: Instant::now(), discord_id: 912, guild: None, name: "DM user".into() };
-        let u = bot.db().upsert_user(registered_dm.discord_id, "dm-rejection-user", "tok").await?;
+        let u = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok", true).await?;
         for cmd in [
             Cmd::Wk { kind: Kind::Artist, global: false, query: None },
             Cmd::Hist { cmd: Hc::Taste, kind: Kind::Artist, arg: String::new() },
@@ -3776,7 +3863,26 @@ pub(crate) mod tests {
             let reply = bot.run_text(&registered_dm, DEFAULT_PREFIX, cmd).await.0.embed.description.unwrap();
             assert!(reply.contains("only work") || reply.contains("only compares") || reply.contains("only lists"), "{reply}");
         }
-        bot.db().delete_user(u).await?;
+        // Deleting stored token while unindexed defers deletion until finish_index; once indexed it clears immediately.
+        let deferred = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        assert!(deferred.contains("as soon as it finishes"), "{deferred}");
+        let mid = bot.db().user(u).await?;
+        assert!(mid.lb_token.is_some() && !mid.keep_token);
+        bot.db().finish_index(u).await?;
+        assert!(bot.db().user(u).await?.lb_token.is_none());
+
+        // Re-store token on indexed user, then delete immediately via `,deletetoken` without losing the account.
+        let u2 = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok2", true).await?;
+        bot.db().finish_index(u2).await?;
+        assert!(bot.db().user(u2).await?.lb_token.is_some());
+        let deleted = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        assert!(deleted.contains("has been deleted"), "{deleted}");
+        let after = bot.db().user(u2).await?;
+        assert!(after.lb_token.is_none() && !after.keep_token);
+        let again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        assert!(again.contains("No ListenBrainz token"), "{again}");
+
+        bot.db().delete_user(u2).await?;
         Ok(())
     }
 
