@@ -519,6 +519,9 @@ impl Bot {
 mod tests {
     use super::*;
 
+    /// Serializes DB tests that share the singleton `featured_avatar` row.
+    static AVATAR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn sample_album(rg: &str, cover: &str, album: &str, artist: &str) -> crate::lb::FeaturedAlbum {
         crate::lb::FeaturedAlbum {
             release_group: rg.into(),
@@ -567,6 +570,7 @@ mod tests {
     #[tokio::test]
     async fn restores_only_the_avatar_still_displayed_by_discord() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _guard = AVATAR_LOCK.lock().await;
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let hash = "0123456789abcdef0123456789abcdef";
@@ -588,6 +592,7 @@ mod tests {
     #[tokio::test]
     async fn featured_and_featuredlog_end_to_end() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _guard = AVATAR_LOCK.lock().await;
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id() as i64;
