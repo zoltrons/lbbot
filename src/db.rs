@@ -87,6 +87,30 @@ impl User {
     }
 }
 
+/// One row from `featured_log`, enriched with the user's current account/privacy info and optional server display name.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct FeaturedEntry {
+    pub featured_at: i64,
+    pub user_id: Option<i32>,
+    pub lb_name: Option<String>,
+    pub private: bool,
+    pub member_name: Option<String>,
+    pub mode: i16,
+    pub release_group: String,
+    pub album_name: String,
+    pub artist_name: String,
+    pub artist_mbid: Option<String>,
+    pub cover_url: String,
+    pub total: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FeaturedScope {
+    Global,
+    User(i32),
+    Guild(i64),
+}
+
 /// What the stats commands know about a track (see migration 0005).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackFacts {
@@ -371,6 +395,7 @@ impl Db {
                     .bind(hash).fetch_one(&mut *tx).await?;
                 if !old.lb_name.eq_ignore_ascii_case(lb_name) {
                     sqlx::query("DELETE FROM guild_crowns WHERE user_id = $1").bind(old.id).execute(&mut *tx).await?;
+                    sqlx::query("UPDATE featured_log SET user_id = NULL WHERE user_id = $1").bind(old.id).execute(&mut *tx).await?;
                     clear_listening_data(&mut tx, old.id).await?;
                 }
                 sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, keep_token = $4, indexed = false, export_id = NULL, export_requested_at = NULL WHERE id = $1")
@@ -414,20 +439,80 @@ impl Db {
         ).bind(minute).bind(playing).fetch_all(&self.0).await?)
     }
 
-    /// A random user for the bot's avatar: indexed, not private, listened in the last 30 days.
-    /// Also returns a random number 0..4 for the pick mode.
-    pub async fn featured_user(&self) -> Result<Option<(String, i32)>> {
+    /// A random user for the bot's avatar: indexed, not private, listened in the last 30 days, excluding `tried`.
+    /// Prefers users not featured in the last 24 hours; also returns a random number 0..4 for the pick mode.
+    pub async fn featured_user(&self, tried: &[i32]) -> Result<Option<(i32, String, i32)>> {
         Ok(sqlx::query_as(
-            "SELECT lb_name, floor(random() * 4)::int FROM ranked_users
+            "SELECT id, lb_name, floor(random() * 4)::int FROM ranked_users
              WHERE indexed AND NOT private AND last_ts > extract(epoch FROM now())::bigint - 30 * 86400
-             ORDER BY random() LIMIT 1",
+               AND NOT (id = ANY($1))
+             ORDER BY EXISTS (
+                 SELECT 1 FROM featured_log fl
+                 WHERE fl.user_id = ranked_users.id
+                   AND fl.featured_at > extract(epoch FROM now())::bigint - 86400
+             ) ASC, random()
+             LIMIT 1",
         )
+        .bind(tried)
         .fetch_optional(&self.0).await?)
+    }
+
+    /// Number of users currently eligible to be picked as featured (hourly odds denominator).
+    pub async fn featured_odds(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM ranked_users
+             WHERE indexed AND NOT private AND last_ts > extract(epoch FROM now())::bigint - 30 * 86400",
+        )
+        .fetch_one(&self.0).await?)
     }
 
     pub async fn featured_blocked(&self) -> Result<HashSet<String>> {
         let rows: Vec<String> = sqlx::query_scalar("SELECT release_group FROM featured_block").fetch_all(&self.0).await?;
         Ok(rows.into_iter().collect())
+    }
+
+    /// Release groups featured within the last `window_secs` seconds (28-day non-repeat guard).
+    pub async fn featured_recent_groups(&self, window_secs: i64) -> Result<HashSet<String>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT release_group FROM featured_log
+             WHERE featured_at > extract(epoch FROM now())::bigint - $1",
+        )
+        .bind(window_secs)
+        .fetch_all(&self.0).await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Atomically records a featured rotation in `featured_log` and updates (or clears) `featured_avatar`.
+    pub async fn save_featured(
+        &self, featured_at: i64, user_id: i32, mode: i16, album: &crate::lb::FeaturedAlbum, avatar_hash: Option<&str>,
+    ) -> Result<i32> {
+        let mut tx = self.0.begin().await?;
+        let log_id: i32 = sqlx::query_scalar(
+            "INSERT INTO featured_log (featured_at, user_id, mode, release_group, album_name, artist_name, artist_mbid, cover_url)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id",
+        )
+        .bind(featured_at)
+        .bind(user_id)
+        .bind(mode)
+        .bind(&album.release_group)
+        .bind(&album.album)
+        .bind(&album.artist)
+        .bind(album.artist_mbid.as_deref())
+        .bind(&album.cover)
+        .fetch_one(&mut *tx).await?;
+        match avatar_hash {
+            Some(hash) => {
+                sqlx::query(
+                    "INSERT INTO featured_avatar (release_group, avatar_hash, log_id) VALUES ($1, $2, $3)
+                     ON CONFLICT (singleton) DO UPDATE SET release_group = $1, avatar_hash = $2, log_id = $3",
+                )
+                .bind(&album.release_group).bind(hash).bind(log_id).execute(&mut *tx).await?;
+            }
+            None => { sqlx::query("DELETE FROM featured_avatar").execute(&mut *tx).await?; }
+        }
+        tx.commit().await?;
+        Ok(log_id)
     }
 
     pub async fn featured_avatar(&self) -> Result<Option<(String, String)>> {
@@ -438,13 +523,104 @@ impl Db {
     pub async fn set_featured_avatar(&self, current: Option<(&str, &str)>) -> Result<()> {
         match current {
             Some((release_group, hash)) => {
-                sqlx::query("INSERT INTO featured_avatar (release_group, avatar_hash) VALUES ($1, $2)
-                     ON CONFLICT (singleton) DO UPDATE SET release_group = $1, avatar_hash = $2")
-                    .bind(release_group).bind(hash).execute(&self.0).await?;
+                sqlx::query(
+                    "INSERT INTO featured_avatar (release_group, avatar_hash, log_id) VALUES ($1, $2, NULL)
+                     ON CONFLICT (singleton) DO UPDATE SET release_group = $1, avatar_hash = $2, log_id = NULL",
+                )
+                .bind(release_group).bind(hash).execute(&self.0).await?;
             }
             None => { sqlx::query("DELETE FROM featured_avatar").execute(&self.0).await?; }
         }
         Ok(())
+    }
+
+    /// Currently active featured album with its log entry (if not blocked).
+    pub async fn current_featured(&self) -> Result<Option<FeaturedEntry>> {
+        Ok(sqlx::query_as(
+            "SELECT fl.featured_at, fl.user_id, u.lb_name, COALESCE(u.private, false) AS private,
+                    NULL::text AS member_name, fl.mode, fl.release_group, fl.album_name, fl.artist_name,
+                    fl.artist_mbid, fl.cover_url, 1::bigint AS total
+             FROM featured_avatar fa
+             JOIN featured_log fl ON fl.id = fa.log_id
+             LEFT JOIN users u ON u.id = fl.user_id
+             WHERE fa.singleton
+               AND NOT EXISTS (SELECT 1 FROM featured_block fb WHERE fb.release_group = fl.release_group)",
+        )
+        .fetch_optional(&self.0).await?)
+    }
+
+    /// Paginated featured history for a scope, newest first, excluding blocked release groups.
+    /// Runs a single query with `count(*) OVER ()` on the common path; if `offset > 0` lands past a
+    /// shrinking list, fetches the count once so the caller can clamp to the last page.
+    pub async fn featured_log_page(&self, scope: FeaturedScope, limit: i64, offset: i64) -> Result<(Vec<FeaturedEntry>, i64)> {
+        const COLS: &str = "fl.featured_at, fl.user_id, u.lb_name, COALESCE(u.private, false) AS private";
+        const TAIL: &str = "fl.mode, fl.release_group, fl.album_name, fl.artist_name, fl.artist_mbid, fl.cover_url, count(*) OVER () AS total";
+        const UNBLOCKED: &str = "NOT EXISTS (SELECT 1 FROM featured_block fb WHERE fb.release_group = fl.release_group)";
+        let (member_col, from_where, bind_key) = match scope {
+            FeaturedScope::Global => (
+                "NULL::text",
+                format!("FROM featured_log fl LEFT JOIN users u ON u.id = fl.user_id WHERE {UNBLOCKED}"),
+                None,
+            ),
+            FeaturedScope::User(uid) => (
+                "NULL::text",
+                format!("FROM featured_log fl LEFT JOIN users u ON u.id = fl.user_id WHERE fl.user_id = $3 AND {UNBLOCKED}"),
+                Some(uid as i64),
+            ),
+            FeaturedScope::Guild(guild) => (
+                "gm.name",
+                format!(
+                    "FROM featured_log fl
+                     JOIN guild_members gm ON gm.guild_hash = $3 AND gm.user_id = fl.user_id
+                     LEFT JOIN users u ON u.id = fl.user_id
+                     WHERE NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $3 AND gb.user_id = gm.user_id)
+                       AND {UNBLOCKED}"
+                ),
+                Some(self.1.id(guild)),
+            ),
+        };
+        let sql = format!("SELECT {COLS}, {member_col} AS member_name, {TAIL} {from_where} ORDER BY fl.featured_at DESC, fl.id DESC LIMIT $1 OFFSET $2");
+        let q = sqlx::query_as::<_, FeaturedEntry>(AssertSqlSafe(sql)).bind(limit).bind(offset);
+        let rows = match (scope, bind_key) {
+            (FeaturedScope::User(uid), _) => q.bind(uid).fetch_all(&self.0).await?,
+            (FeaturedScope::Guild(_), Some(gh)) => q.bind(gh).fetch_all(&self.0).await?,
+            _ => q.fetch_all(&self.0).await?,
+        };
+        if let Some(total) = rows.first().map(|r| r.total) {
+            return Ok((rows, total));
+        }
+        if offset == 0 {
+            return Ok((rows, 0));
+        }
+        let count_sql = format!("SELECT count(*) {}", from_where.replace("$3", "$1"));
+        let cq = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
+        let total = match (scope, bind_key) {
+            (FeaturedScope::User(uid), _) => cq.bind(uid).fetch_one(&self.0).await?,
+            (FeaturedScope::Guild(_), Some(gh)) => cq.bind(gh).fetch_one(&self.0).await?,
+            _ => cq.fetch_one(&self.0).await?,
+        };
+        Ok((rows, total))
+    }
+
+    /// Number of times a user has been featured (non-blocked entries), for `/profile`.
+    pub async fn user_featured_count(&self, user_id: i32) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM featured_log fl
+             WHERE fl.user_id = $1
+               AND NOT EXISTS (SELECT 1 FROM featured_block fb WHERE fb.release_group = fl.release_group)",
+        )
+        .bind(user_id).fetch_one(&self.0).await?)
+    }
+
+    /// Display name of a member in a server only if they are not blocked/self-blocked there.
+    pub async fn visible_member_name(&self, guild: i64, user_id: i32) -> Result<Option<String>> {
+        let gh = self.1.id(guild);
+        Ok(sqlx::query_scalar(
+            "SELECT gm.name FROM guild_members gm
+             WHERE gm.guild_hash = $1 AND gm.user_id = $2
+               AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)",
+        )
+        .bind(gh).bind(user_id).fetch_optional(&self.0).await?)
     }
 
     pub async fn block_featured(&self, release_group: &str) -> Result<()> {

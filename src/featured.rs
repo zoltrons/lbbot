@@ -1,8 +1,9 @@
-//! Changes the bot's avatar every hour to an album cover from a random user, like fmbot's "featured".
+//! Changes the bot's avatar every hour to an album cover from a random user, like fmbot's "featured",
+//! and serves `/featured` and `/featuredlog`.
 //! Mode is picked at random: the user's recent listens, or their top albums of the week, month or all time.
 
 use std::{
-    collections::VecDeque,
+    collections::HashSet,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,15 +11,31 @@ use std::{
 use anyhow::Result;
 use tokio::sync::Mutex;
 use twilight_http::Client;
+use twilight_model::channel::message::{
+    Component,
+    component::{ActionRow, SelectMenu, SelectMenuOption, SelectMenuType},
+};
+use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder, ImageSource};
 
-use crate::ingest::Ingest;
+use crate::{
+    bot::{Bot, COLOR, Ctx, Out, count, escape, link_text, login_first, num, reply},
+    db::{FeaturedEntry, FeaturedScope, User},
+    hist::{extract_mention, member_missing, roster_pending},
+    ingest::Ingest,
+};
 
-const MODES: [(Option<&str>, &str); 4] =
-    [(None, "recent listens"), (Some("week"), "top albums this week"), (Some("month"), "top albums this month"), (Some("all_time"), "top albums of all time")];
+const MODES: [(Option<&str>, &str); 4] = [
+    (None, "Recent listens"),
+    (Some("week"), "Weekly albums"),
+    (Some("month"), "Monthly albums"),
+    (Some("all_time"), "Overall albums"),
+];
 /// fmbot doesn't feature the same album again within 28 days.
-const RECENT: usize = 28 * 24;
+const RECENT_SECS: i64 = 28 * 86_400;
 /// Users tried per hour before giving up until the next hour.
 const TRIES: usize = 5;
+/// Entries shown per page in `/featuredlog`, matching fmbot.
+const LOG_PAGE_SIZE: usize = 5;
 
 /// Shared with the bot for `,featured block`. One lock, so the hourly change and the command never run at once.
 #[derive(Default)]
@@ -26,8 +43,6 @@ pub struct Featured(Mutex<State>);
 
 #[derive(Default)]
 struct State {
-    // shortcut: kept in memory, so a restart may feature a recent album again; store it in the DB if that matters.
-    recent: VecDeque<String>,
     /// Release group of the current avatar.
     current: Option<String>,
 }
@@ -41,6 +56,67 @@ impl State {
         }
         Ok(())
     }
+}
+
+pub fn mode_label(mode: i16) -> &'static str {
+    MODES.get(mode as usize).map_or("Featured", |(_, label)| *label)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeaturedView {
+    User,
+    Server,
+    Global,
+}
+
+impl FeaturedView {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::User => "u",
+            Self::Server => "s",
+            Self::Global => "g",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "u" | "user" | "self" => Some(Self::User),
+            "s" | "server" | "members" | "member" | "m" | "guild" => Some(Self::Server),
+            "g" | "global" | "all" => Some(Self::Global),
+            _ => None,
+        }
+    }
+}
+
+/// Parses prefix arguments for `,featuredlog` / `,fl`: optional view keyword and/or `@user` mention.
+pub fn parse_log_arg(arg: &str) -> (FeaturedView, Option<i64>) {
+    let (target, rest) = extract_mention(arg);
+    let view = rest
+        .split_whitespace()
+        .find_map(|w| FeaturedView::from_code(&w.to_ascii_lowercase()))
+        .unwrap_or(FeaturedView::User);
+    let target = if view == FeaturedView::User { target } else { None };
+    (view, target)
+}
+
+/// Parses `fls:{owner}:{target_uid}` for the `/featuredlog` view switcher.
+pub fn parse_log_select(id: &str) -> Option<(i64, i32)> {
+    let mut p = id.strip_prefix("fls:")?.split(':');
+    let parsed = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    p.next().is_none().then_some(parsed)
+}
+
+/// Parses `flp:{owner}:{view_code}:{target_uid}:{page}:{slot}` for `/featuredlog` pagination.
+pub fn parse_log_button(id: &str) -> Option<(i64, FeaturedView, i32, usize)> {
+    let mut p = id.strip_prefix("flp:")?.split(':');
+    let parsed = (
+        p.next()?.parse().ok()?,
+        FeaturedView::from_code(p.next()?)?,
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+    );
+    let _slot: usize = p.next()?.parse().ok()?;
+    p.next().is_none().then_some(parsed)
 }
 
 pub async fn run(featured: Arc<Featured>, http: Arc<Client>, ingest: Arc<Ingest>) {
@@ -93,14 +169,14 @@ impl Featured {
 
 /// Picks the first fresh, unblocked album whose cover downloads cleanly.
 async fn pick_cover<'a, F, Fut>(
-    state: &State, blocked: &std::collections::HashSet<String>, albums: &'a [crate::lb::FeaturedAlbum],
+    recent: &HashSet<String>, blocked: &HashSet<String>, albums: &'a [crate::lb::FeaturedAlbum],
     user: &str, mut fetch: F,
 ) -> Option<(&'a crate::lb::FeaturedAlbum, String)>
 where
     F: FnMut(&'a str) -> Fut,
     Fut: std::future::Future<Output = Result<String>>,
 {
-    let fresh = |a: &&crate::lb::FeaturedAlbum| !state.recent.contains(&a.release_group) && !blocked.contains(&a.release_group);
+    let fresh = |a: &&crate::lb::FeaturedAlbum| !recent.contains(&a.release_group) && !blocked.contains(&a.release_group);
     for album in albums.iter().filter(fresh) {
         match fetch(&album.cover).await {
             Ok(data) => return Some((album, data)),
@@ -114,12 +190,18 @@ where
 async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Option<String>> {
     // shortcut: no automatic check for explicit covers (fmbot keeps a hand-made list too); the owner blocks them.
     let blocked = ingest.db.featured_blocked().await?;
+    let recent = ingest.db.featured_recent_groups(RECENT_SECS).await?;
+    let mut tried = Vec::with_capacity(TRIES);
     for _ in 0..TRIES {
-        let Some((user, mode)) = ingest.db.featured_user().await? else {
-            tracing::info!("featured: no eligible user");
+        let Some((user_id, user, mode)) = ingest.db.featured_user(&tried).await? else {
+            if tried.is_empty() {
+                tracing::info!("featured: no eligible user");
+            }
             return Ok(None);
         };
-        let (range, mode_name) = MODES[mode as usize % MODES.len()];
+        tried.push(user_id);
+        let mode_idx = (mode as usize) % MODES.len();
+        let (range, mode_name) = MODES[mode_idx];
         let albums = match ingest.lb.featured_albums(&user, range).await {
             Ok(albums) => albums,
             Err(error) => {
@@ -127,23 +209,19 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
                 continue;
             }
         };
-        let Some((album, data)) = pick_cover(state, &blocked, &albums, &user, |url| ingest.lb.image_data_uri(url, 8 << 20)).await else {
+        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| ingest.lb.image_data_uri(url, 8 << 20)).await else {
             continue;
         };
         let me = http.update_current_user().avatar(Some(&data)).await?.model().await?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         tracing::info!(%user, mode = mode_name, album = %album.label, release_group = %album.release_group, "featured avatar changed");
-        if state.recent.len() == RECENT {
-            state.recent.pop_front();
+        let hash = me.avatar.as_ref().map(ToString::to_string);
+        if hash.is_none() {
+            tracing::warn!("Discord returned no avatar after updating it");
         }
-        state.recent.push_back(album.release_group.clone());
-        state.current = Some(album.release_group.clone());
-        match me.avatar.as_ref().map(ToString::to_string) {
-            Some(hash) => {
-                if let Err(error) = ingest.db.set_featured_avatar(Some((&album.release_group, &hash))).await {
-                    tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "couldn't save featured release group");
-                }
-            }
-            None => tracing::warn!("Discord returned no avatar after updating it"),
+        state.current = hash.as_ref().map(|_| album.release_group.clone());
+        if let Err(error) = ingest.db.save_featured(now, user_id, mode_idx as i16, album, hash.as_deref()).await {
+            tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "couldn't save featured log entry");
         }
         return Ok(Some(album.label.clone()));
     }
@@ -151,21 +229,337 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
     Ok(None)
 }
 
+fn format_album_artist(entry: &FeaturedEntry, sep: &str) -> String {
+    let album = if uuid::Uuid::try_parse(&entry.release_group).is_ok() {
+        format!("**[{}]({})**", link_text(&entry.album_name), crate::lb::page_url("album", &entry.release_group))
+    } else {
+        format!("**{}**", escape(&entry.album_name))
+    };
+    let artist = match entry.artist_mbid.as_deref().filter(|s| uuid::Uuid::try_parse(s).is_ok()) {
+        Some(mbid) => format!("**[{}]({})**", link_text(&entry.artist_name), crate::lb::page_url("artist", mbid)),
+        None => format!("**{}**", escape(&entry.artist_name)),
+    };
+    format!("{album}{sep}{artist}")
+}
+
+fn format_user_link(display: &str, lb_name: Option<&str>) -> String {
+    match lb_name {
+        Some(lb) => format!("**[{}]({})**", link_text(display), crate::lb::profile_url(lb)),
+        None => format!("**{}**", escape(display)),
+    }
+}
+
+fn format_log_entry(entry: &FeaturedEntry, view: FeaturedView) -> String {
+    let mut lines = vec![format_album_artist(entry, " by ")];
+    let mut meta = mode_label(entry.mode).to_owned();
+    let display_user = match view {
+        FeaturedView::User => None,
+        FeaturedView::Server => entry.member_name.as_deref(),
+        FeaturedView::Global => (!entry.private).then_some(entry.lb_name.as_deref()).flatten(),
+    };
+    if let Some(name) = display_user {
+        meta.push_str(&format!(" from {}", format_user_link(name, entry.lb_name.as_deref())));
+    }
+    lines.push(meta);
+    lines.push(format!("<t:{0}:f> · <t:{0}:R>", entry.featured_at));
+    lines.join("\n")
+}
+
+fn view_select_menu(owner: i64, target_uid: i32, active: FeaturedView, in_guild: bool) -> Component {
+    let mut options = vec![SelectMenuOption {
+        default: active == FeaturedView::User,
+        description: Some("Personal featured history".into()),
+        emoji: None,
+        label: "User".into(),
+        value: FeaturedView::User.code().into(),
+    }];
+    if in_guild {
+        options.push(SelectMenuOption {
+            default: active == FeaturedView::Server,
+            description: Some("Members of this server featured globally".into()),
+            emoji: None,
+            label: "Members".into(),
+            value: FeaturedView::Server.code().into(),
+        });
+    }
+    options.push(SelectMenuOption {
+        default: active == FeaturedView::Global,
+        description: Some("Everyone featured globally".into()),
+        emoji: None,
+        label: "Global".into(),
+        value: FeaturedView::Global.code().into(),
+    });
+    Component::ActionRow(ActionRow {
+        components: vec![Component::SelectMenu(SelectMenu {
+            channel_types: None,
+            custom_id: format!("fls:{owner}:{target_uid}"),
+            default_values: None,
+            disabled: false,
+            id: None,
+            kind: SelectMenuType::Text,
+            max_values: Some(1),
+            min_values: Some(1),
+            options: Some(options),
+            placeholder: Some("Select featured view".into()),
+            required: None,
+        })],
+        id: None,
+    })
+}
+
+impl Bot {
+    /// `/featured` / `,featured` — shows the currently featured album (and the bot's avatar).
+    pub(crate) async fn featured_cmd(&self, ctx: &Ctx, caller: Option<&User>) -> Result<Out> {
+        let Some(entry) = self.db().current_featured().await? else {
+            return Ok(reply("Nothing is currently featured yet. Check back at the top of the hour.").into());
+        };
+        let is_self = matches!((caller, entry.user_id), (Some(u), Some(uid)) if u.id == uid);
+        let member_name = match (ctx.guild, entry.user_id) {
+            (Some(g), Some(uid)) if !is_self => self
+                .roster_read(Some(g), self.db().visible_member_name(g, uid))
+                .await?
+                .flatten(),
+            _ => None,
+        };
+        let show_user = is_self || member_name.is_some() || !entry.private;
+
+        let mut source_line = mode_label(entry.mode).to_owned();
+        if show_user && let Some(lb) = entry.lb_name.as_deref() {
+            source_line.push_str(&format!(" from {}", format_user_link(lb, Some(lb))));
+        }
+
+        let mut desc = format!("{}\n\n{source_line}", format_album_artist(&entry, "\nby "));
+        if is_self {
+            let next_hour = (entry.featured_at / 3600 + 1) * 3600;
+            desc.push_str(&format!("\n\n🥳 Congratulations, it's you! You'll be featured until <t:{next_hour}:t>."));
+        } else if let Some(name) = member_name {
+            desc.push_str(&format!("\n\n🥳 Congratulations! This user is in this server as **{}**.", escape(&name)));
+        } else {
+            desc.push_str(&format!("\n\n-# View your featured history with {}", self.cmd_mention("featuredlog")));
+        }
+
+        let accent = self.chart_cache.cached_accent(&entry.cover_url).unwrap_or(COLOR);
+        let mut eb = EmbedBuilder::new()
+            .color(accent)
+            .title("Featured")
+            .description(desc);
+        if let Some(url) = crate::lb::safe_https_url(&entry.cover_url)
+            && let Ok(thumb) = ImageSource::url(url)
+        {
+            eb = eb.thumbnail(thumb);
+        }
+        let odds = self.db().featured_odds().await?;
+        if odds > 0 {
+            eb = eb.footer(EmbedFooterBuilder::new(format!("Changes hourly · 1 in {} chance each hour", num(odds))));
+        }
+        Ok(eb.build().into())
+    }
+
+    /// `/featuredlog` / `,fl` — shows featured history for a user, server members, or globally.
+    pub(crate) async fn featuredlog_cmd(
+        &self, ctx: &Ctx, caller: Option<&User>, view: FeaturedView, target_discord: Option<i64>,
+    ) -> Result<Out> {
+        let target_uid = match view {
+            FeaturedView::User => {
+                let Some(caller) = caller else { return Ok(login_first()) };
+                let (target, _, _) = match self.resolve_target(ctx, caller, target_discord).await? {
+                    Ok(r) => r,
+                    Err(e) => return Ok(e.into()),
+                };
+                if target.id == caller.id { 0 } else { target.id }
+            }
+            FeaturedView::Server | FeaturedView::Global => 0,
+        };
+        self.featuredlog_render(ctx, caller, view, target_uid, 0).await
+    }
+
+    /// Handles `/featuredlog` view switches and pagination clicks.
+    pub(crate) async fn featuredlog_turn(
+        &self, ctx: &Ctx, view: FeaturedView, target_uid: i32, page: usize,
+    ) -> Result<Out> {
+        let caller = self.registered(ctx).await?;
+        self.featuredlog_render(ctx, caller.as_ref(), view, target_uid, page).await
+    }
+
+    async fn featuredlog_render(
+        &self, ctx: &Ctx, caller: Option<&User>, view: FeaturedView, target_uid: i32, page: usize,
+    ) -> Result<Out> {
+        let title;
+        let mut title_url: Option<String> = None;
+        let mut footer_lines: Vec<String> = Vec::new();
+        let (rows, total, empty_body): (Vec<FeaturedEntry>, i64, String);
+
+        match view {
+            FeaturedView::User => {
+                let Some(caller) = caller else { return Ok(login_first()) };
+                let (target, display_name, is_other) = if target_uid > 0 && target_uid != caller.id {
+                    let Some(guild) = ctx.guild else { return Ok(member_missing().into()) };
+                    let Some(name) = self.roster_read(Some(guild), self.db().member_name(guild, target_uid)).await? else {
+                        return Ok(roster_pending().into());
+                    };
+                    let Some(name) = name else { return Ok(member_missing().into()) };
+                    let Ok(user) = self.db().user(target_uid).await else { return Ok(reply("That account is gone.").into()) };
+                    (user, name, true)
+                } else {
+                    (caller.clone(), ctx.name.clone(), false)
+                };
+                title = format!("Featured history · {display_name}");
+                title_url = Some(crate::lb::profile_url(&target.lb_name));
+                let (fetched, count_total) = self.load_featured_page(FeaturedScope::User(target.id), page).await?;
+                if count_total == 0 {
+                    let mut msg = if is_other {
+                        format!("**{}** hasn't been featured yet.", escape(&display_name))
+                    } else {
+                        "You haven't been featured yet.".to_owned()
+                    };
+                    if !is_other && self.db().is_private(target.id).await? {
+                        msg.push_str(&format!("\n\nYou have {} enabled, so you won't be picked for featured.", self.cmd_mention("privacy")));
+                    } else if !is_other && !target.indexed {
+                        msg.push_str("\n\nYou'll become eligible once your history finishes importing.");
+                    } else {
+                        let odds = self.db().featured_odds().await?;
+                        if odds > 0 {
+                            msg.push_str(&format!(
+                                "\n\nEvery hour there's a **1 in {}** chance {} might be picked.",
+                                num(odds),
+                                if is_other { "they" } else { "you" },
+                            ));
+                        }
+                    }
+                    empty_body = msg;
+                } else {
+                    empty_body = String::new();
+                    let odds = if count_total == 1 { self.db().featured_odds().await? } else { 0 };
+                    let summary = match (is_other, count_total) {
+                        (false, 1) if odds > 0 => format!("You've been featured once · 1 in {} hourly chance", num(odds)),
+                        (true, 1) if odds > 0 => format!("Featured once · 1 in {} hourly chance", num(odds)),
+                        (false, n) => format!("You've been featured {}", count(n, "time")),
+                        (true, n) => format!("Featured {}", count(n, "time")),
+                    };
+                    footer_lines.push(summary);
+                }
+                rows = fetched;
+                total = count_total;
+            }
+            FeaturedView::Server => {
+                let Some(guild) = ctx.guild else {
+                    return Ok(reply("Server featured history only works in servers.").into());
+                };
+                let gname = self.guild_names.read().unwrap().get(&guild).cloned();
+                title = match gname {
+                    Some(name) => format!("Members of {name} featured"),
+                    None => "Server members featured".into(),
+                };
+                let Some((fetched, count_total)) = self.roster_read(Some(guild), self.load_featured_page(FeaturedScope::Guild(guild), page)).await? else {
+                    return Ok(roster_pending().into());
+                };
+                rows = fetched;
+                total = count_total;
+                empty_body = "No members of this server have been featured yet.".into();
+            }
+            FeaturedView::Global => {
+                title = "🌐 Global featured history".into();
+                let (fetched, count_total) = self.load_featured_page(FeaturedScope::Global, page).await?;
+                rows = fetched;
+                total = count_total;
+                empty_body = "Nobody has been featured yet.".into();
+            }
+        }
+
+        let pages = ((total as usize).max(1)).div_ceil(LOG_PAGE_SIZE);
+        let clamped_page = page.min(pages - 1);
+        let description = if rows.is_empty() {
+            empty_body
+        } else {
+            rows.iter().map(|e| format_log_entry(e, view)).collect::<Vec<_>>().join("\n\n")
+        };
+
+        let mut footer = Vec::new();
+        if total > 0 {
+            if pages > 1 {
+                footer.push(format!("Page {}/{} · {} total", clamped_page + 1, pages, num(total)));
+            } else if footer_lines.is_empty() {
+                footer.push(format!("{} total", num(total)));
+            }
+        }
+        footer.extend(footer_lines);
+
+        let mut eb = EmbedBuilder::new()
+            .color(COLOR)
+            .title(title)
+            .description(description);
+        if let Some(url) = title_url {
+            eb = eb.url(url);
+        }
+        if !footer.is_empty() {
+            eb = eb.footer(EmbedFooterBuilder::new(footer.join("\n")));
+        }
+
+        let mut components = vec![view_select_menu(ctx.discord_id, target_uid, view, ctx.guild.is_some())];
+        if pages > 1 {
+            let prefix = format!("flp:{}:{}:{target_uid}", ctx.discord_id, view.code());
+            components.push(crate::social::pager_row(&prefix, clamped_page, pages));
+        }
+        Ok(Out { embed: eb.build(), components, files: Vec::new() })
+    }
+
+    async fn load_featured_page(&self, scope: FeaturedScope, page: usize) -> Result<(Vec<FeaturedEntry>, i64)> {
+        let limit = LOG_PAGE_SIZE as i64;
+        let offset = page.saturating_mul(LOG_PAGE_SIZE).min(i64::MAX as usize) as i64;
+        let (rows, total) = self.db().featured_log_page(scope, limit, offset).await?;
+        if total > 0 && rows.is_empty() && page > 0 {
+            let last_page = (total as usize - 1) / LOG_PAGE_SIZE;
+            return self.db().featured_log_page(scope, limit, (last_page * LOG_PAGE_SIZE) as i64).await;
+        }
+        Ok((rows, total))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_album(rg: &str, cover: &str, album: &str, artist: &str) -> crate::lb::FeaturedAlbum {
+        crate::lb::FeaturedAlbum {
+            release_group: rg.into(),
+            cover: cover.into(),
+            album: album.into(),
+            artist: artist.into(),
+            artist_mbid: Some("00000000-0000-0000-0000-000000000010".into()),
+            label: format!("{album} - {artist}"),
+        }
+    }
+
+    #[test]
+    fn parse_featuredlog_args_and_ids() {
+        assert_eq!(parse_log_arg(""), (FeaturedView::User, None));
+        assert_eq!(parse_log_arg("<@42>"), (FeaturedView::User, Some(42)));
+        assert_eq!(parse_log_arg("global"), (FeaturedView::Global, None));
+        assert_eq!(parse_log_arg("members"), (FeaturedView::Server, None));
+        assert_eq!(parse_log_arg("server"), (FeaturedView::Server, None));
+        assert_eq!(parse_log_arg("global <@42>"), (FeaturedView::Global, None));
+        assert_eq!(parse_log_select("fls:42:7"), Some((42, 7)));
+        assert_eq!(parse_log_select("fls:42:7:extra"), None);
+        assert_eq!(parse_log_select("fls:bad"), None);
+        assert_eq!(parse_log_button("flp:42:g:0:3:2"), Some((42, FeaturedView::Global, 0, 3)));
+        assert_eq!(parse_log_button("flp:42:s:5:1:0"), Some((42, FeaturedView::Server, 5, 1)));
+        assert_eq!(parse_log_button("flp:42:u:5:0:0"), Some((42, FeaturedView::User, 5, 0)));
+        assert_eq!(parse_log_button("flp:42:u:5:0"), None);
+        assert_eq!(parse_log_button("flp:42:u:5:0:0:extra"), None);
+    }
+
     #[tokio::test]
-    async fn rotate_skips_failing_cover() -> Result<()> {
-        let state = State::default();
-        let blocked = std::collections::HashSet::new();
+    async fn rotate_skips_failing_and_db_recent_covers() -> Result<()> {
+        let recent = HashSet::from(["rg-recent".to_owned()]);
+        let blocked = HashSet::new();
         let albums = vec![
-            crate::lb::FeaturedAlbum { label: "Broken - A".into(), cover: "https://invalid.example/broken.jpg".into(), release_group: "rg-broken".into() },
-            crate::lb::FeaturedAlbum { label: "Working - A".into(), cover: "https://valid.example/ok.jpg".into(), release_group: "rg-working".into() },
+            sample_album("rg-recent", "https://valid.example/recent.jpg", "Recent", "A"),
+            sample_album("rg-broken", "https://invalid.example/broken.jpg", "Broken", "A"),
+            sample_album("rg-working", "https://valid.example/ok.jpg", "Working", "A"),
         ];
-        let (picked, data) = pick_cover(&state, &blocked, &albums, "tester", |url| async move {
+        let (picked, data) = pick_cover(&recent, &blocked, &albums, "tester", |url| async move {
             if url.contains("broken") { anyhow::bail!("404") } else { Ok("data:image/png;base64,AA==".into()) }
-        }).await.expect("second album succeeds");
+        }).await.expect("third album succeeds");
         assert_eq!((picked.release_group.as_str(), data.as_str()), ("rg-working", "data:image/png;base64,AA=="));
         Ok(())
     }
@@ -188,6 +582,129 @@ mod tests {
         changed.restore(&db, Some(&other)).await?;
         assert!(changed.current.is_none(), "a manually replaced avatar must not block the old album");
         db.set_featured_avatar(None).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn featured_and_featuredlog_end_to_end() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id() as i64;
+        let d1 = 9_991_000_000 + tag;
+        let d2 = 9_991_001_000 + tag;
+        let d_unreg = 9_991_003_000 + tag;
+        let guild = 9_991_002_000 + tag;
+        let u1 = db.upsert_user(d1, &format!("feat-u1-{tag}"), "tok").await?;
+        let u2 = db.upsert_user(d2, &format!("feat-u2-{tag}"), "tok").await?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        for uid in [u1, u2] {
+            db.finish_index(uid).await?;
+            sqlx::query("UPDATE users SET last_ts = $2 WHERE id = $1").bind(uid).bind(now).execute(&db.0).await?;
+        }
+        db.add_members(guild, &[(d1, "Alice".into()), (d2, "Bob".into())]).await?;
+
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        bot.roster_gate.lock().unwrap().mark_ready(guild);
+        let rg = "11111111-1111-4000-8000-000000000001";
+        let album = sample_album(rg, "https://coverartarchive.org/release/11111111-1111-4000-8000-000000000002/1-1200.jpg", "OK Computer", "Radiohead");
+        let hash = "0123456789abcdef0123456789abcdef";
+        let mut log_ids = Vec::new();
+        for i in (1..6).rev() {
+            let a = sample_album(
+                &format!("11111111-1111-4000-8000-00000000010{i}"),
+                "https://coverartarchive.org/release/11111111-1111-4000-8000-000000000002/1-1200.jpg",
+                &format!("Album {i}"),
+                "Artist",
+            );
+            log_ids.push(db.save_featured(now - i * 3600, u1, (i % 4) as i16, &a, Some(hash)).await?);
+        }
+        log_ids.push(db.save_featured(now, u1, 1, &album, Some(hash)).await?);
+
+        // Recent groups from DB includes the saved album.
+        assert!(db.featured_recent_groups(RECENT_SECS).await?.contains(rg));
+        // featured_user skips `tried` and deprioritizes u1 (featured in last 24h) in favor of u2.
+        let picked = db.featured_user(&[]).await?.expect("eligible user");
+        if picked.0 == u1 || picked.0 == u2 {
+            // If only our test users are active, u2 must win over recently-featured u1.
+            assert_eq!(picked.0, u2);
+        }
+        assert_ne!(db.featured_user(&[u1]).await?.map(|x| x.0), Some(u1));
+
+        let ctx_u1 = Ctx { received: std::time::Instant::now(), discord_id: d1, guild: Some(guild), name: "Alice".into() };
+        let ctx_u2 = Ctx { received: std::time::Instant::now(), discord_id: d2, guild: Some(guild), name: "Bob".into() };
+        let ctx_unreg = Ctx { received: std::time::Instant::now(), discord_id: d_unreg, guild: None, name: "Guest".into() };
+        let user1 = db.user(u1).await?;
+        let user2 = db.user(u2).await?;
+
+        // 1. /featured shows congratulations for self and server-member callout for another member.
+        let out_self = bot.featured_cmd(&ctx_u1, Some(&user1)).await?;
+        twilight_validate::message::components(&out_self.card(), true)?;
+        assert!(out_self.embed.description.as_deref().unwrap().contains("Congratulations, it's you!"));
+        let out_other = bot.featured_cmd(&ctx_u2, Some(&user2)).await?;
+        twilight_validate::message::components(&out_other.card(), true)?;
+        assert!(out_other.embed.description.as_deref().unwrap().contains("Alice"));
+        // Unregistered guest can still view /featured and /featuredlog Global, while User view prompts login.
+        let out_guest = bot.featured_cmd(&ctx_unreg, None).await?;
+        twilight_validate::message::components(&out_guest.card(), true)?;
+        assert!(out_guest.embed.description.as_deref().unwrap().contains("OK Computer"));
+        let log_guest_user = bot.featuredlog_cmd(&ctx_unreg, None, FeaturedView::User, None).await?;
+        assert!(log_guest_user.embed.description.as_deref().unwrap().contains("Connect your ListenBrainz account"));
+
+        // 2. /featuredlog User (paginated + huge page clamp), Server, and Global views all render valid V2 cards.
+        let log_u1 = bot.featuredlog_cmd(&ctx_u1, Some(&user1), FeaturedView::User, None).await?;
+        twilight_validate::message::components(&log_u1.card(), true)?;
+        assert!(log_u1.embed.description.as_deref().unwrap().contains("OK Computer"));
+        assert_eq!(log_u1.components.len(), 2, "select menu + pager row on 6 entries");
+        let log_u1_p2 = bot.featuredlog_turn(&ctx_u1, FeaturedView::User, 0, 1).await?;
+        twilight_validate::message::components(&log_u1_p2.card(), true)?;
+        assert!(log_u1_p2.embed.description.as_deref().unwrap().contains("Album 5"));
+        let log_clamped = bot.featuredlog_turn(&ctx_u1, FeaturedView::User, 0, usize::MAX).await?;
+        twilight_validate::message::components(&log_clamped.card(), true)?;
+        assert!(log_clamped.embed.description.as_deref().unwrap().contains("Album 5"));
+        assert!(log_clamped.embed.footer.as_ref().unwrap().text.contains("Page 2/2"));
+
+        let log_u2 = bot.featuredlog_cmd(&ctx_u2, Some(&user2), FeaturedView::User, None).await?;
+        twilight_validate::message::components(&log_u2.card(), true)?;
+        assert!(log_u2.embed.description.as_deref().unwrap().contains("haven't been featured yet"));
+        let log_srv = bot.featuredlog_cmd(&ctx_u2, Some(&user2), FeaturedView::Server, None).await?;
+        twilight_validate::message::components(&log_srv.card(), true)?;
+        assert!(log_srv.embed.description.as_deref().unwrap().contains("Alice"));
+        let log_glb = bot.featuredlog_cmd(&ctx_u2, Some(&user2), FeaturedView::Global, None).await?;
+        twilight_validate::message::components(&log_glb.card(), true)?;
+        assert!(log_glb.embed.description.as_deref().unwrap().contains(&user1.lb_name));
+
+        // 3. Enabling /privacy hides username from global view, while user count remains.
+        db.set_private(u1, true).await?;
+        let log_glb_priv = bot.featuredlog_cmd(&ctx_u2, Some(&user2), FeaturedView::Global, None).await?;
+        assert!(!log_glb_priv.embed.description.as_deref().unwrap().contains(&user1.lb_name));
+        assert_eq!(db.user_featured_count(u1).await?, 6);
+
+        // 4. Blocking release group hides it from /featured and /featuredlog.
+        db.block_featured(rg).await?;
+        assert!(db.current_featured().await?.is_none());
+        assert_eq!(db.user_featured_count(u1).await?, 5);
+
+        // 5. Switching LB account unlinks prior featured_log rows so they aren't attributed to the new account.
+        db.upsert_user(d1, &format!("feat-u1-new-{tag}"), "tok2").await?;
+        assert_eq!(db.user_featured_count(u1).await?, 0);
+
+        // 6. save_featured with avatar_hash = None clears featured_avatar so stale covers never linger.
+        let id_no_av = db.save_featured(now + 10, u2, 0, &album, None).await?;
+        log_ids.push(id_no_av);
+        assert!(db.featured_avatar().await?.is_none());
+
+        // 7. Deleting a user unlinks their featured_log entries via ON DELETE SET NULL.
+        db.delete_user(u2).await?;
+        let orphaned: Option<i32> = sqlx::query_scalar("SELECT user_id FROM featured_log WHERE id = $1")
+            .bind(id_no_av).fetch_one(&db.0).await?;
+        assert_eq!(orphaned, None);
+
+        // Clean up test rows.
+        db.set_featured_avatar(None).await?;
+        sqlx::query("DELETE FROM featured_log WHERE id = ANY($1)").bind(&log_ids).execute(&db.0).await?;
+        sqlx::query("DELETE FROM featured_block WHERE release_group = $1").bind(rg).execute(&db.0).await?;
+        db.delete_user(u1).await?;
         Ok(())
     }
 }

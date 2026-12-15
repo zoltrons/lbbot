@@ -1609,11 +1609,14 @@ fn date_number(s: &str) -> Option<i32> {
     ((1000..=9999).contains(&y) && (0..=12).contains(&m) && (0..=31).contains(&d)).then_some(y * 10_000 + m * 100 + d)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FeaturedAlbum {
     /// One album has many releases, each with its own cover URL; repeats are checked by release group.
     pub release_group: String,
     pub cover: String,
+    pub album: String,
+    pub artist: String,
+    pub artist_mbid: Option<String>,
     /// "Album - Artist", for the log.
     pub label: String,
 }
@@ -1623,10 +1626,18 @@ fn featured_candidates(body: &Value) -> Vec<FeaturedAlbum> {
     // Only the cover LB itself picked (caa_id); `release_mbid` alone may have no front image.
     let album = |v: &Value, album: &Value, artist: &Value| {
         v["caa_id"].as_i64()?;
+        let album_name = album.as_str()?.trim();
+        let artist_name = artist.as_str()?.trim();
+        if album_name.is_empty() || artist_name.is_empty() {
+            return None;
+        }
         Some(FeaturedAlbum {
             release_group: v["release_group_mbid"].as_str()?.to_owned(),
             cover: cover_url(v)?,
-            label: format!("{} - {}", album.as_str()?, artist.as_str()?),
+            album: album_name.to_owned(),
+            artist: artist_name.to_owned(),
+            artist_mbid: v["artist_mbids"].as_array().and_then(|a| a.first()).and_then(uuid),
+            label: format!("{album_name} - {artist_name}"),
         })
     };
     let listens = body["payload"]["listens"].as_array().into_iter().flatten().filter_map(|l| {
@@ -2306,22 +2317,26 @@ pub(crate) mod tests {
     #[test]
     fn featured_candidates_need_a_cover() {
         let (r1, r2, r3) = ("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003");
+        let a1 = "00000000-0000-0000-0000-000000000010";
         let listens = serde_json::json!({"payload": {"listens": [
-            {"track_metadata": {"artist_name": "A", "release_name": "X", "mbid_mapping": {"caa_id": 7, "caa_release_mbid": r1, "release_group_mbid": "g1"}}},
+            {"track_metadata": {"artist_name": "A", "release_name": "X", "mbid_mapping": {"caa_id": 7, "caa_release_mbid": r1, "release_group_mbid": "g1", "artist_mbids": [a1]}}},
             {"track_metadata": {"artist_name": "A", "release_name": "X", "mbid_mapping": {"caa_id": 7, "caa_release_mbid": r1}}},
             {"track_metadata": {"artist_name": "B", "release_name": "Y", "mbid_mapping": {"release_mbid": r2}}},
             {"track_metadata": {"artist_name": "C", "track_name": "Z"}},
         ]}});
-        let album = |g: &str, r: &str, id: i64, label: &str| super::FeaturedAlbum {
+        let album = |g: &str, r: &str, id: i64, album: &str, artist: &str, artist_mbid: Option<&str>| super::FeaturedAlbum {
             release_group: g.into(),
             cover: format!("https://coverartarchive.org/release/{r}/{id}-1200.jpg"),
-            label: label.into(),
+            album: album.into(),
+            artist: artist.into(),
+            artist_mbid: artist_mbid.map(str::to_owned),
+            label: format!("{album} - {artist}"),
         };
-        assert_eq!(super::featured_candidates(&listens), [album("g1", r1, 7, "X - A")]);
+        assert_eq!(super::featured_candidates(&listens), [album("g1", r1, 7, "X", "A", Some(a1))]);
         let stats = serde_json::json!({"payload": {"release_groups": [
             {"artist_name": "P", "release_group_name": "Q", "caa_id": 9, "caa_release_mbid": r3, "release_group_mbid": "g3"},
         ]}});
-        assert_eq!(super::featured_candidates(&stats), [album("g3", r3, 9, "Q - P")]);
+        assert_eq!(super::featured_candidates(&stats), [album("g3", r3, 9, "Q", "P", None)]);
         assert!(super::featured_candidates(&serde_json::Value::Null).is_empty());
     }
 

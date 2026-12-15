@@ -824,6 +824,10 @@ impl Bot {
         {
             extras.push(format!("Server crowns: 👑 **{}**", num(crowns)));
         }
+        let featured = self.db().user_featured_count(user.id).await?;
+        if featured > 0 {
+            extras.push(format!("Featured: ⭐ {}", bold_count(featured, "time")));
+        }
         if !extras.is_empty() {
             lines.push(extras.join(" · "));
         }

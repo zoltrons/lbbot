@@ -135,6 +135,10 @@ enum Cmd {
     RefreshMembers,
     /// Show (`None`) or set the time zone the history commands use.
     Timezone(Option<String>),
+    /// Currently featured album (and the bot's avatar).
+    Featured,
+    /// Featured history for a user, server members, or globally.
+    FeaturedLog { view: crate::featured::FeaturedView, target: Option<i64> },
     /// Owner only, text only: ban the current avatar's album and pick another one.
     FeaturedBlock,
     /// Commands computed from the stored history; `arg` is the rest of the text, parsed by each command.
@@ -375,6 +379,11 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "help" => Some(Cmd::Help { category: None }),
         "refreshmembers" => Some(Cmd::RefreshMembers),
         "featured" if rest == "block" => Some(Cmd::FeaturedBlock),
+        "featured" if rest.is_empty() => Some(Cmd::Featured),
+        "featuredlog" | "featuredhistory" | "recentfeatured" | "rf" | "recentlyfeatured" | "fl" | "flog" => {
+            let (view, target) = crate::featured::parse_log_arg(rest);
+            Some(Cmd::FeaturedLog { view, target })
+        }
         _ => None,
     }
 }
@@ -515,6 +524,15 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .build(),
         cmd("remove", "Delete your account and all data").build(),
         cmd("help", "List of commands").build(),
+        cmd("featured", "Shows what is currently featured (and the bot's avatar)").build(),
+        cmd("featuredlog", "Shows you or someone else's featured history")
+            .option(StringBuilder::new("view", "Type of log you want to view").required(false).choices([
+                ("User", "user"),
+                ("Members", "server"),
+                ("Global", "global"),
+            ]))
+            .option(target_user())
+            .build(),
         cmd("timezone", "Set your time zone for daily stats")
             .option(StringBuilder::new("zone", "City or time zone, e.g. Istanbul").required(false).autocomplete(true))
             .build(),
@@ -786,6 +804,14 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
         }
         "remove" => Some(Cmd::Remove { confirm: false, interactive: true }),
         "help" => Some(Cmd::Help { category: None }),
+        "featured" => Some(Cmd::Featured),
+        "featuredlog" => {
+            let view = string("view")
+                .and_then(|v| crate::featured::FeaturedView::from_code(&v))
+                .unwrap_or(crate::featured::FeaturedView::User);
+            let target = if view == crate::featured::FeaturedView::User { user_opt("user") } else { None };
+            Some(Cmd::FeaturedLog { view, target })
+        }
         "timezone" => Some(Cmd::Timezone(string("zone"))),
         "chart" => {
             let (sub, options) = subcmd()?;
@@ -895,6 +921,8 @@ impl Cmd {
             Cmd::Login | Cmd::Help { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers
                 | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
                 | Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::Awards | Cmd::FeaturedBlock
+                | Cmd::Featured
+                | Cmd::FeaturedLog { view: crate::featured::FeaturedView::Server | crate::featured::FeaturedView::Global, .. }
                 | Cmd::Explore(crate::explore::ExploreCmd::Radio { .. } | crate::explore::ExploreCmd::Color { .. })
         )
     }
@@ -1323,6 +1351,29 @@ impl Bot {
                     client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
                     return Ok(());
                 }
+                if let Some((owner, target_uid)) = crate::featured::parse_log_select(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        return self.ephemeral(i, "Only the person who ran the command can switch this view.").await;
+                    }
+                    let Some(view) = data.values.first().and_then(|v| crate::featured::FeaturedView::from_code(v)) else {
+                        return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
+                    };
+                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+                    client.create_response(i.id, &i.token, &resp).await?;
+                    let out = self.featuredlog_turn(&ctx, view, target_uid, 0).await.unwrap_or_else(failed);
+                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
+                if let Some((owner, view, target_uid, page)) = crate::featured::parse_log_button(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
+                    }
+                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+                    client.create_response(i.id, &i.token, &resp).await?;
+                    let out = self.featuredlog_turn(&ctx, view, target_uid, page).await.unwrap_or_else(failed);
+                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+                    return Ok(());
+                }
                 if let Some((owner, today, page, target_uid)) = crate::hist::overview_button(&data.custom_id) {
                     if owner != ctx.discord_id {
                         return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
@@ -1670,6 +1721,8 @@ impl Bot {
                 None => Ok(login_first()),
             },
             Cmd::Awards => self.server_awards(ctx).await,
+            Cmd::Featured => self.featured_cmd(ctx, caller.as_ref()).await,
+            Cmd::FeaturedLog { view, target } => self.featuredlog_cmd(ctx, caller.as_ref(), view, target).await,
             Cmd::Help { category } => Ok(self.help_card(ctx.discord_id, category.as_deref())),
             Cmd::Prefix(p) => Ok(self.set_prefix(ctx, p.as_deref().unwrap_or_default()).await?.into()),
             Cmd::Privacy { set, delete_token, interactive } => match caller {
@@ -1986,7 +2039,7 @@ impl Bot {
             | Cmd::Profile { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Explore(_) | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
-            | Cmd::Login | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
+            | Cmd::Login | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::Featured | Cmd::FeaturedLog { .. } | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
                 unreachable!("handled above")
             }
         }
@@ -2630,13 +2683,15 @@ impl Bot {
                  {} · {}: server artist crowns & leaderboard\n\
                  {} · {} · {} · {}: server leaderboards\n\
                  {} · {}: server iceberg & awards\n\
-                 {} · {}: compare taste & find your closest server neighbors",
+                 {} · {}: compare taste & find your closest server neighbors\n\
+                 {} · {}: hourly featured album & history",
                 m("wk"), m("wkalbum"), m("wktrack"),
                 m("gwk"), m("gwkalbum"), m("gwktrack"),
                 m("crowns"), m("crownleaderboard"),
                 m("server artists"), m("server albums"), m("server tracks"), m("server members"),
                 m("server iceberg"), m("server awards"),
                 m("taste"), m("affinity"),
+                m("featured"), m("featuredlog"),
             ),
             "history" => format!(
                 "**History, Charts & Fun**\n\
@@ -3572,7 +3627,12 @@ pub(crate) mod tests {
         assert_eq!(parse_text("remove", ""), Some(Cmd::Remove { confirm: false, interactive: false }));
         assert_eq!(parse_text("hello", ""), None);
         assert_eq!(parse_text("featured", "block"), Some(Cmd::FeaturedBlock));
-        assert_eq!(parse_text("featured", ""), None);
+        assert_eq!(parse_text("featured", ""), Some(Cmd::Featured));
+        assert_eq!(parse_text("featured", "other"), None);
+        assert_eq!(parse_text("fl", ""), Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: None }));
+        assert_eq!(parse_text("fl", "global"), Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::Global, target: None }));
+        assert_eq!(parse_text("featuredlog", "members"), Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::Server, target: None }));
+        assert_eq!(parse_text("rf", "<@42>"), Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: Some(42) }));
         assert_eq!(parse_text("fm", ""), None, "renamed to np");
         assert_eq!(parse_text("np", ""), Some(Cmd::Np { target: None, lb: None }));
         assert_eq!(parse_text("np", "<@42>"), Some(Cmd::Np { target: Some(42), lb: None }));
@@ -3699,6 +3759,23 @@ pub(crate) mod tests {
         assert_eq!(parse_text("deletetoken", ""), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
         assert_eq!(parse_text("forgettoken", ""), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
         assert_eq!(parse_text("privacy", "DeleteToken"), Some(Cmd::Privacy { set: None, delete_token: true, interactive: false }));
+        assert_eq!(parse_slash(&data("featured", Vec::new())), Some(Cmd::Featured));
+        assert_eq!(
+            parse_slash(&data("featuredlog", Vec::new())),
+            Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: None })
+        );
+        assert_eq!(
+            parse_slash(&data("featuredlog", vec![("view", s("global")), ("user", CommandOptionValue::User(Id::new(5)))])),
+            Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::Global, target: None })
+        );
+        assert_eq!(
+            parse_slash(&data("featuredlog", vec![("view", s("server"))])),
+            Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::Server, target: None })
+        );
+        assert_eq!(
+            parse_slash(&data("featuredlog", vec![("user", CommandOptionValue::User(Id::new(5)))])),
+            Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: Some(5) })
+        );
         assert_eq!(parse_slash(&data("remove", Vec::new())), Some(Cmd::Remove { confirm: false, interactive: true }));
         assert_eq!(parse_remove_button("rm:confirm:42"), Some(("confirm", 42)));
         assert_eq!(parse_remove_button("rm:cancel:42"), Some(("cancel", 42)));
@@ -3738,8 +3815,8 @@ pub(crate) mod tests {
     #[test]
     fn slash_list_and_escape() {
         let cmds = slash_commands(false);
-        assert_eq!(cmds.len(), 72);
-        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 69);
+        assert_eq!(cmds.len(), 74);
+        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 71);
         assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::User).count(), 3);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
@@ -3750,7 +3827,7 @@ pub(crate) mod tests {
     fn slash_command_contexts_and_integrations() {
         for user_install in [false, true] {
             let commands = slash_commands(user_install);
-            assert_eq!(commands.len(), 72);
+            assert_eq!(commands.len(), 74);
             let expected_dm_contexts = if user_install {
                 vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
             } else {
@@ -3861,6 +3938,10 @@ pub(crate) mod tests {
         assert!(!Cmd::Explore(crate::explore::ExploreCmd::Radio { prompt: "artist:Radiohead".into(), mode: "easy".into() }).requires_account());
         assert!(!Cmd::Explore(crate::explore::ExploreCmd::Color { hex: "eb743b".into() }).requires_account());
         assert!(Cmd::Explore(crate::explore::ExploreCmd::Fresh { days: None, arg: String::new() }).requires_account());
+        assert!(!Cmd::Featured.requires_account());
+        assert!(!Cmd::FeaturedLog { view: crate::featured::FeaturedView::Global, target: None }.requires_account());
+        assert!(!Cmd::FeaturedLog { view: crate::featured::FeaturedView::Server, target: None }.requires_account());
+        assert!(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: None }.requires_account());
     }
 
     #[tokio::test]

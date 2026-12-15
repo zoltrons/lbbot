@@ -41,7 +41,7 @@ Anyone using the bot can see your ListenBrainz username and play counts in globa
 
 If you ran `,obscurity` for all time, people in your servers see your score, next to your display name there, when they run it. `,servericeberg` shows a server's top artists summed over its members, without names.
 
-Every hour the bot changes its avatar to an album cover from a random user's recent or top albums. It only picks users who haven't turned on `/privacy` and who listened in the last 30 days. The cover is the only thing shown. Your name isn't.
+Every hour the bot changes its avatar to an album cover from a random user's recent or top albums. It only picks users who haven't turned on `/privacy` and who listened in the last 30 days. The featured album, pick mode, timestamp and a link to the user's account are stored in `featured_log` so `/featured` and `/featuredlog` can show what is currently featured and past featured history (including your server display name in servers you share). Turning on `/privacy` excludes you from future picks and hides your username in global featured views; `/remove` unlinks your past entries right away.
 
 ## What the bot sends to other services
 

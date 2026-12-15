@@ -49,6 +49,7 @@ Personal and global commands also work in direct messages with the bot.
 | `,unlinked` | Your top tracks without a verified MusicBrainz recording ID |
 | `,loved` `,hated` `,pins` | ListenBrainz loved/hated recording feedback and pinned tracks with blurbs (slash: `/feedback`, `/pins`) |
 | `,fresh` `,map` `,recs` `,jams` `,radio` `,color` `,yim` | ListenBrainz discovery: fresh releases, artist country map, CF recommendations, Weekly Jams, LB Radio, cover color search & Year in Music (slash: `/explore`) |
+| `/featured` · `/featuredlog` (`,fl`, `,rf`) | Show the currently featured album (the bot's hourly avatar) and User / Members / Global featured history |
 | `/timezone` | The time zone your days and hours are counted in; suggests the one for your Discord language |
 | `,update` | Fetch new listens and check the newest page for edits and deletions |
 | `,update full` | Rebuild via ListenBrainz's official Export API (requires keeping your encrypted token during `/login`; otherwise run `/login` for a fresh export) |
