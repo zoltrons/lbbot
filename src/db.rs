@@ -2006,9 +2006,21 @@ impl Db {
 
     /// The bot was removed from a server: drop its member list, crowns, blocks and prefix.
     pub async fn forget_guild(&self, guild: i64) -> Result<()> {
+        self.forget_guild_hash(self.1.id(guild)).await
+    }
+
+    /// Hashes of the servers anything is stored for.
+    pub async fn stored_guilds(&self) -> Result<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT guild_hash FROM guilds UNION SELECT guild_hash FROM guild_members
+             UNION SELECT guild_hash FROM guild_crowns UNION SELECT guild_hash FROM guild_blocks",
+        ).fetch_all(&self.0).await?)
+    }
+
+    /// `forget_guild` for a server known only by its hash.
+    pub async fn forget_guild_hash(&self, gh: i64) -> Result<()> {
         let mut tx = self.0.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(self.1.id(guild)).execute(&mut *tx).await?;
-        let gh = self.1.id(guild);
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM guild_blocks WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM guild_members WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;

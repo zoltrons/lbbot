@@ -297,6 +297,31 @@ impl Bot {
                 tracing::warn!(guild = %self.db().1.log_id(guild), error = %crate::bot::redacted(error.as_ref()), "couldn't discard stale server after READY");
             }
         }
+        // shortcut: only with one shard, whose READY lists every server; with more, do it once all shards are ready.
+        // An empty list is more likely a hiccup than the bot having left every server, and crowns can't be rebuilt.
+        if shard_total == 1 && !live_guilds.is_empty() {
+            let forget = async {
+                let departed = self.departed_guilds(live_guilds).await?;
+                for &guild in &departed {
+                    self.db().forget_guild_hash(guild).await?;
+                }
+                anyhow::Ok(departed.len())
+            };
+            match forget.await {
+                Ok(0) => {}
+                Ok(servers) => tracing::info!(servers, "discarded servers left while offline"),
+                Err(error) => tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "couldn't discard servers left while offline"),
+            }
+        }
+    }
+
+    /// Hashes of stored servers the bot is no longer in: it was removed while it was offline.
+    async fn departed_guilds(&self, live_guilds: &HashSet<i64>) -> Result<Vec<i64>> {
+        let stored = self.db().stored_guilds().await?;
+        // Read after the stored ones: a server joined since READY has its name here before anything is stored for it.
+        let names = self.guild_names.read().unwrap();
+        let live: HashSet<i64> = live_guilds.iter().chain(names.keys()).map(|&g| self.db().1.id(g)).collect();
+        Ok(stored.into_iter().filter(|g| !live.contains(g)).collect())
     }
 
     async fn forget_guild(&self, guild: i64) -> Result<()> {
@@ -412,6 +437,33 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn servers_left_while_offline_are_found_by_their_hash() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        let (live, joined, left, left_member_only) = (380, 381, 382, 383);
+        for guild in [live, joined, left] {
+            db.set_prefix(guild, "!").await?;
+        }
+        let user = db.upsert_user(384, "left-while-offline", "tok").await?;
+        db.add_members(left_member_only, &[(384, "Member".into())]).await?;
+        bot.guild_names.write().unwrap().insert(joined, "Joined after READY".into());
+        // Other tests' servers are in the list too, so only these four are checked and forgotten.
+        let departed = bot.departed_guilds(&HashSet::from([live])).await?;
+        assert_eq!([live, joined, left, left_member_only].map(|g| departed.contains(&db.1.id(g))), [false, false, true, true]);
+        db.forget_guild_hash(db.1.id(left)).await?;
+        db.forget_guild_hash(db.1.id(left_member_only)).await?;
+        assert!(db.prefix(left).await?.is_none() && !db.is_member(left_member_only, user).await?);
+        bot.reconcile_ready(0, 1, &HashSet::new()).await;
+        assert!(db.prefix(live).await?.is_some(), "an empty READY must not wipe every server");
+        for guild in [live, joined] {
+            db.forget_guild(guild).await?;
+        }
+        db.delete_user(user).await?;
+        Ok(())
+    }
 
     #[test]
     fn overflow_coalesces_events_and_waits_for_queued_work() {
