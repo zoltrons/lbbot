@@ -248,6 +248,8 @@ pub(crate) fn login_first() -> Out {
 }
 
 const LOGIN_BUTTON: &str = "login";
+/// See `Bot::redraw`.
+const TURN_PAGES: &str = "turn its pages";
 
 pub(crate) fn reply(text: impl Into<String>) -> Embed {
     EmbedBuilder::new().color(COLOR).description(text).build()
@@ -1219,55 +1221,28 @@ impl Bot {
                     return Ok(());
                 }
                 if let Some((action, owner)) = parse_remove_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can confirm this.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = if action == "confirm" {
-                        self.run(&ctx, Cmd::Remove { confirm: true, interactive: false }).await.unwrap_or_else(failed)
-                    } else {
-                        reply("Cancelled. Your account and data were kept.").into()
-                    };
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, "confirm this", async {
+                        if action == "confirm" {
+                            self.run(&ctx, Cmd::Remove { confirm: true, interactive: false }).await
+                        } else {
+                            Ok(reply("Cancelled. Your account and data were kept.").into())
+                        }
+                    }).await;
                 }
                 if let Some(owner) = parse_privacy_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can change this setting.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = match self.registered(&ctx).await {
-                        Ok(Some(user)) => match self.db().toggle_private(user.id).await {
-                            Ok(hidden) => self.privacy_card(ctx.discord_id, hidden, &user, None),
-                            Err(e) => failed(e),
-                        },
-                        Ok(None) => login_first(),
-                        Err(e) => failed(e),
-                    };
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, "change this setting", async {
+                        let Some(user) = self.registered(&ctx).await? else { return Ok(login_first()) };
+                        let hidden = self.db().toggle_private(user.id).await?;
+                        Ok(self.privacy_card(ctx.discord_id, hidden, &user, None))
+                    }).await;
                 }
                 if let Some(owner) = parse_delete_token_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can change this setting.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = match self.registered(&ctx).await {
-                        Ok(Some(user)) => match self.delete_stored_token(&user).await {
-                            Ok(notice) => match (self.db().is_private(user.id).await, self.db().user(user.id).await) {
-                                (Ok(hidden), Ok(fresh)) => self.privacy_card(ctx.discord_id, hidden, &fresh, Some(notice)),
-                                (Err(e), _) | (_, Err(e)) => failed(e),
-                            },
-                            Err(e) => failed(e),
-                        },
-                        Ok(None) => login_first(),
-                        Err(e) => failed(e),
-                    };
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, "change this setting", async {
+                        let Some(user) = self.registered(&ctx).await? else { return Ok(login_first()) };
+                        let notice = self.delete_stored_token(&user).await?;
+                        let (hidden, fresh) = (self.db().is_private(user.id).await?, self.db().user(user.id).await?);
+                        Ok(self.privacy_card(ctx.discord_id, hidden, &fresh, Some(notice)))
+                    }).await;
                 }
                 if let Some(owner) = parse_help_select(&data.custom_id) {
                     if owner != ctx.discord_id {
@@ -1288,102 +1263,41 @@ impl Bot {
                     return Ok(());
                 }
                 if let Some(artist_id) = crate::social::parse_np_wk(&data.custom_id) {
+                    // Anyone may press this one; the answer is a new message.
                     if !self.db().is_registered(ctx.discord_id) {
                         return self.ephemeral_out(i, &login_first()).await;
                     }
                     self.defer(i.id, &i.token, false).await?;
-                    let out = match self.registered(&ctx).await {
-                        Ok(Some(user)) => self.wk_by_id(&ctx, &user, Kind::Artist, false, artist_id, 0).await.unwrap_or_else(failed),
-                        Ok(None) => login_first(),
-                        Err(e) => failed(e),
-                    };
+                    let out = self.wk_press(&ctx, Kind::Artist, false, artist_id, 0).await.unwrap_or_else(failed);
                     client.update_response(&i.token).flags(V2).components(Some(&out.card())).await?;
                     return Ok(());
                 }
                 if let Some((owner, kind, global, entity_id, page)) = crate::social::parse_wk_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = match self.registered(&ctx).await {
-                        Ok(Some(user)) => self.wk_by_id(&ctx, &user, kind, global, entity_id, page).await.unwrap_or_else(failed),
-                        Ok(None) => login_first(),
-                        Err(e) => failed(e),
-                    };
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.wk_press(&ctx, kind, global, entity_id, page)).await;
                 }
                 if let Some((owner, target_user_id, kind, days, page)) = crate::social::parse_top_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = self.top_turn(&ctx, target_user_id, kind, days, page).await.unwrap_or_else(failed);
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.top_turn(&ctx, target_user_id, kind, days, page)).await;
                 }
                 if let Some((owner, target_user_id, page)) = crate::social::parse_crowns_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = self.crowns_turn(&ctx, target_user_id, page).await.unwrap_or_else(failed);
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.crowns_turn(&ctx, target_user_id, page)).await;
                 }
                 if let Some((owner, kind, global)) = crate::social::parse_namesake_select(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can pick a match.").await;
-                    }
                     let Some(entity_id) = data.values.first().and_then(|v| v.parse::<i32>().ok()) else {
                         return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
                     };
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = match self.registered(&ctx).await {
-                        Ok(Some(user)) => self.wk_by_id(&ctx, &user, kind, global, entity_id, 0).await.unwrap_or_else(failed),
-                        Ok(None) => login_first(),
-                        Err(e) => failed(e),
-                    };
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, "pick a match", self.wk_press(&ctx, kind, global, entity_id, 0)).await;
                 }
                 if let Some((owner, target_uid)) = crate::featured::parse_log_select(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can switch this view.").await;
-                    }
                     let Some(view) = data.values.first().and_then(|v| crate::featured::FeaturedView::from_code(v)) else {
                         return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
                     };
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = self.featuredlog_turn(&ctx, view, target_uid, 0).await.unwrap_or_else(failed);
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, "switch this view", self.featuredlog_turn(&ctx, view, target_uid, 0)).await;
                 }
                 if let Some((owner, view, target_uid, page)) = crate::featured::parse_log_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = self.featuredlog_turn(&ctx, view, target_uid, page).await.unwrap_or_else(failed);
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.featuredlog_turn(&ctx, view, target_uid, page)).await;
                 }
                 if let Some((owner, today, page, target_uid)) = crate::hist::overview_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can turn its pages.").await;
-                    }
-                    let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                    client.create_response(i.id, &i.token, &resp).await?;
-                    let out = self.overview_turn(&ctx, today, page, target_uid).await.unwrap_or_else(failed);
-                    // `embeds: []` clears the embed of a page sent before the cards.
-                    client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
-                    return Ok(());
+                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.overview_turn(&ctx, today, page, target_uid)).await;
                 }
                 return self.ephemeral(i, "This button or menu is outdated. Please run the command again.").await;
             }
@@ -1423,6 +1337,31 @@ impl Bot {
             }
         }
         Ok(())
+    }
+
+    /// A press that only `owner` may make ("Only the person who ran the command can `what`."): replaces the card with
+    /// the one `run` gives. `run` doesn't start for anyone else.
+    async fn redraw(
+        &self, i: &Interaction, ctx: &Ctx, owner: i64, what: &str, run: impl std::future::Future<Output = Result<Out>>,
+    ) -> Result<()> {
+        if owner != ctx.discord_id {
+            return self.ephemeral(i, &format!("Only the person who ran the command can {what}.")).await;
+        }
+        let client = self.http.interaction(self.app_id);
+        let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+        client.create_response(i.id, &i.token, &resp).await?;
+        let out = run.await.unwrap_or_else(failed);
+        // `embeds: []` clears the embed of a page sent before the cards.
+        client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+        Ok(())
+    }
+
+    /// A WhoKnows page for whoever pressed the button.
+    async fn wk_press(&self, ctx: &Ctx, kind: Kind, global: bool, entity_id: i32, page: usize) -> Result<Out> {
+        match self.registered(ctx).await? {
+            Some(user) => self.wk_by_id(ctx, &user, kind, global, entity_id, page).await,
+            None => Ok(login_first()),
+        }
     }
 
     /// A reply only the person who pressed or typed sees.
@@ -3976,6 +3915,80 @@ pub(crate) mod tests {
         assert_eq!(interaction_guild(&make(Some("42"), serde_json::json!({"1": "4"}))?), None);
         assert_eq!(interaction_guild(&make(None, serde_json::json!({"0": "0"}))?), None);
         assert_eq!(interaction_guild(&make(None, serde_json::json!({"1": "4"}))?), None);
+        Ok(())
+    }
+
+    /// Presses go through `on_interaction` against a fake Discord.
+    #[tokio::test]
+    async fn only_the_person_who_ran_a_command_can_press_its_buttons() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let mut bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        bot.http = Arc::new(Client::builder().proxy(listener.local_addr()?.to_string(), true).ratelimiter(None).build());
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let discord = tokio::spawn({
+            let sent = sent.clone();
+            async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (mut request, mut buffer) = (Vec::new(), [0; 4096]);
+                    let complete = |r: &[u8]| {
+                        let text = String::from_utf8_lossy(r).into_owned();
+                        let (head, body) = text.split_once("\r\n\r\n")?;
+                        let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok());
+                        (body.len() >= length.unwrap_or(0)).then(|| body.to_owned())
+                    };
+                    let body = loop {
+                        let n = socket.read(&mut buffer).await.unwrap();
+                        request.extend_from_slice(&buffer[..n]);
+                        if let Some(body) = complete(&request) { break body }
+                        assert_ne!(n, 0, "request cut short");
+                    };
+                    sent.lock().unwrap().push(body);
+                    socket.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await.unwrap();
+                }
+            }
+        });
+        let (owner, stranger) = (9143_i64, 9144_i64);
+        let id = db.upsert_user_opt(owner, "button-owner", "tok", true).await?;
+        db.finish_index(id).await?;
+        let shard = twilight_gateway::Shard::new(twilight_gateway::ShardId::ONE, String::new(), twilight_gateway::Intents::empty());
+        let press = async |user: i64, custom_id: String, value: &str| -> Result<Vec<String>> {
+            let interaction: Interaction = serde_json::from_value(serde_json::json!({
+                "id": "1", "application_id": "2", "type": 3, "token": "fixture",
+                "attachment_size_limit": 0, "authorizing_integration_owners": {"0": "0"}, "entitlements": [],
+                "data": {"custom_id": custom_id, "component_type": 3, "values": [value]},
+                "user": {"id": user.to_string(), "username": "tester", "discriminator": "0"},
+            }))?;
+            bot.on_interaction(&interaction, &shard.sender(), Instant::now(), None).await?;
+            Ok(std::mem::take(&mut *sent.lock().unwrap()))
+        };
+
+        let o = owner;
+        for (custom_id, value) in [
+            (format!("rm:confirm:{o}"), ""), (format!("rm:cancel:{o}"), ""), (format!("priv:{o}"), ""), (format!("deltok:{o}"), ""),
+            (format!("help:{o}"), "stats"), (format!("wkp:{o}:a:1:1:0:0"), ""), (format!("top:{o}:{id}:a:7:0:0"), ""),
+            (format!("crp:{o}:{id}:0:0"), ""), (format!("ns:{o}:a:1"), "1"), (format!("fls:{o}:0"), "g"),
+            (format!("flp:{o}:g:0:0:0"), ""), (format!("ov:{o}:1:0:0"), ""), (format!("ch:{o}:0:a:3x3:7:1:0:0:0"), ""),
+        ] {
+            let sent = press(stranger, custom_id.clone(), value).await?;
+            assert!(sent.len() == 1 && sent[0].contains("Only the person who ran the command can"), "{custom_id}: {sent:?}");
+        }
+        let untouched = db.user(id).await?;
+        assert!(untouched.lb_token.is_some() && !db.is_private(id).await?, "a stranger's press changed the account");
+
+        // The owner's press is acknowledged, then the card is replaced.
+        let sent = press(owner, format!("priv:{o}"), "").await?;
+        assert!(sent.len() == 2 && sent[0].contains(r#""type":6"#) && sent[1].contains("hidden"), "{sent:?}");
+        assert!(db.is_private(id).await?);
+        let sent = press(owner, format!("deltok:{o}"), "").await?;
+        assert!(sent[1].contains("has been deleted") && db.user(id).await?.lb_token.is_none(), "{sent:?}");
+        let sent = press(owner, format!("rm:cancel:{o}"), "").await?;
+        assert!(sent[1].contains("were kept") && db.user_by_discord(owner).await?.is_some(), "{sent:?}");
+        let sent = press(owner, format!("rm:confirm:{o}"), "").await?;
+        assert!(sent[1].contains("were deleted") && db.user_by_discord(owner).await?.is_none(), "{sent:?}");
+        discord.abort();
         Ok(())
     }
 
