@@ -235,6 +235,9 @@ impl Ingest {
 
     async fn run_index(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, mut guard: BusyGuard, force: bool) -> Result<Option<i32>> {
         let discord_hash = guard.1;
+        // Read before `progress` marks the import as running: a token kept now and not at the end was deleted by its
+        // owner meanwhile (`Bot::delete_stored_token`), which holds whether the import works or not.
+        let was_kept = self.db.user(user_id).await.is_ok_and(|u| u.keep_token);
         self.progress.lock().unwrap().insert(user_id, (Phase::Requesting, crate::hist::now()));
         let mut retries = 0;
         let result = loop {
@@ -270,11 +273,12 @@ impl Ingest {
             }
         };
         self.progress.lock().unwrap().remove(&user_id);
-        if matches!(result, Ok(Some(_)))
+        if (was_kept || matches!(result, Ok(Some(_))))
             && let Err(e) = self.db.drop_unkept_token(user_id).await
         {
             tracing::warn!(user_id, error = %crate::bot::redacted(e.as_ref()), "couldn't drop unkept token after import");
-        } else if force
+        }
+        if force
             && matches!(&result, Err(e) if token_refused(e))
             && let Err(e) = self.db.clear_stored_token(user_id, false).await
         {
@@ -1546,6 +1550,40 @@ mod tests {
         db.upsert_user_opt(91371, "full-export-user", "secret-tok", false).await?;
         db.finish_index(id).await?;
         assert!(db.user(id).await?.lb_token.is_none());
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_token_deleted_during_an_import_goes_even_when_the_import_fails() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user_opt(91374, "deleted-token", "tok", true).await?;
+        for (indexed, keep, deleted) in [(true, true, true), (false, true, true), (true, true, false), (false, false, false)] {
+            db.upsert_user_opt(91374, "deleted-token", "tok", keep).await?;
+            if indexed { db.finish_index(id).await?; }
+            db.set_export_id(id, Some(42)).await?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+            let ingest = super::Ingest::new(db.clone(), lb);
+            let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+            let task = tokio::spawn({
+                let ingest = ingest.clone();
+                async move { ingest.run_index(id, Some(91374), guard, indexed).await }
+            });
+            // The export's status arrives only after the owner's request.
+            let owner = async {
+                if deleted {
+                    assert!(ingest.is_importing(id));
+                    db.clear_stored_token(id, true).await?;
+                    assert_eq!(db.leftover_tokens().await?.contains(&id), indexed, "a restart now would clean it up");
+                }
+                Ok(())
+            };
+            crate::bot::tests::reply_after(listener, owner, r#"{"export_id":42,"status":"failed"}"#).await?;
+            assert!(task.await?.is_err());
+            assert_eq!(db.user(id).await?.lb_token.is_none(), deleted, "indexed {indexed}, keep {keep}, deleted {deleted}");
+        }
         db.delete_user(id).await?;
         Ok(())
     }

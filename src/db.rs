@@ -365,6 +365,11 @@ impl Db {
         Ok(sqlx::query_scalar("SELECT id FROM users WHERE NOT indexed AND lb_token IS NOT NULL").fetch_all(&self.0).await?)
     }
 
+    /// Imported accounts whose token was to be deleted when a full rebuild ended, but the bot stopped first.
+    pub async fn leftover_tokens(&self) -> Result<Vec<i32>> {
+        Ok(sqlx::query_scalar("SELECT id FROM users WHERE indexed AND NOT keep_token AND lb_token IS NOT NULL").fetch_all(&self.0).await?)
+    }
+
     /// New user, or a switch to another LB account: the history is indexed from scratch.
     #[cfg(test)]
     pub async fn upsert_user(&self, discord_id: i64, lb_name: &str, token: &str) -> Result<i32> {
@@ -646,7 +651,7 @@ impl Db {
     }
 
     /// Drops the user's stored LB token while keeping their account and listening history.
-    /// When `defer` is true (an import is in flight), clears `keep_token` so `complete_import` drops it on commit.
+    /// When `defer` is true (an import is in flight), clears `keep_token` so the import drops it when it ends.
     pub async fn clear_stored_token(&self, user_id: i32, defer: bool) -> Result<bool> {
         let rows = if defer {
             sqlx::query("UPDATE users SET keep_token = FALSE WHERE id = $1 AND keep_token")
@@ -658,7 +663,7 @@ impl Db {
         Ok(rows > 0)
     }
 
-    /// Cleans up `lb_token` after an import completes if `keep_token` was cleared while the import was finishing.
+    /// Deletes a token whose `keep_token` was cleared while an import was using it.
     pub async fn drop_unkept_token(&self, user_id: i32) -> Result<()> {
         sqlx::query("UPDATE users SET lb_token = NULL WHERE id = $1 AND NOT keep_token AND lb_token IS NOT NULL")
             .bind(user_id).execute(&self.0).await?;

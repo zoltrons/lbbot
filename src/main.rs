@@ -73,6 +73,9 @@ async fn main() -> Result<()> {
         Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't check LB_TOKEN, ListenBrainz may be down"),
     }
     let ingest = ingest::Ingest::new(db.clone(), lb);
+    for id in db.leftover_tokens().await? {
+        db.drop_unkept_token(id).await?;
+    }
     // Resume any pending history imports using their saved export IDs.
     for id in db.unindexed_users().await? {
         ingest.spawn_index(id);

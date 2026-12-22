@@ -1543,9 +1543,10 @@ impl Bot {
                 Some(guard) => ingest.index_now(user_id, Some(discord_id), guard).await,
                 None => ingest.wait_for_index(user_id).await,
             };
-            let (note, kept_token) = match ingest.db.user(user_id).await {
-                Ok(user) => (user.uncounted_note(), user.keep_token && user.lb_token.is_some()),
-                Err(_) => (String::new(), false),
+            let (note, kept_token, stored_token) = match ingest.db.user(user_id).await {
+                Ok(user) => (user.uncounted_note(), user.keep_token && user.lb_token.is_some(), Some(user.lb_token.is_some())),
+                // Unknown: don't tell anyone their token is gone, or still there.
+                Err(_) => (String::new(), false, None),
             };
             let text = match result {
                 Ok(Some(n)) if kept_token => format!(
@@ -1556,8 +1557,16 @@ impl Bot {
                 ),
                 Ok(None) => return,
                 Err(e) => format!(
-                    "Your history import could not be verified or completed.{} Use `/update` to retry. Your encrypted token is still stored for the retry. Use `/remove` to delete your account data.",
+                    "Your history import could not be verified or completed.{} {} Use `/remove` to delete your account data.",
                     crate::ingest::failure_reason(&e).map(|why| format!(" {why}")).unwrap_or_default(),
+                    match stored_token {
+                        Some(false) => "Your token is no longer stored, so use `/login` to import again.".to_owned(),
+                        stored => format!(
+                            "Use `{}` to retry.{}",
+                            if force { ",update full" } else { "/update" },
+                            if stored.is_some() { " Your encrypted token is still stored for the retry." } else { "" },
+                        ),
+                    },
                 ),
             };
             let card = card(&reply(text), &[]);
@@ -2581,7 +2590,7 @@ impl Bot {
                 "No ListenBrainz token is stored on the bot."
             });
         }
-        // A full import is running: clear keep_token so complete_import (or run_index's post-check) drops lb_token.
+        // A full import is running: clear keep_token so the import (`run_index`) drops lb_token when it ends.
         let changed = self.db().clear_stored_token(user.id, true).await?;
         // Pairs with run_index removing progress before drop_unkept_token, closing the completion race.
         if !self.ingest.is_importing(user.id) {
@@ -2595,7 +2604,7 @@ impl Bot {
         Ok(if changed {
             "An import is running — your token will be deleted as soon as it finishes."
         } else if user.lb_token.is_some() {
-            "An import is running — your token is already set to be deleted when it finishes."
+            "An import is running — your token is already set to be deleted when it succeeds. If it fails, `/privacy` can delete it."
         } else {
             "No ListenBrainz token is stored on the bot."
         })
