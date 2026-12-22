@@ -158,12 +158,15 @@ impl Fields {
     }
 }
 
-/// A URL path with ids, tokens and usernames replaced, e.g. `/1/user/{user}/listens`. One digit is an API version, not an id.
+/// A URL path with ids, tokens and usernames replaced, e.g. `/1/user/{user}/listens` and `/1/{user}/pins`. One digit
+/// is an API version, not an id.
 pub fn route(path: &str) -> String {
     let path = path.split(['?', '#']).next().unwrap_or("");
     let mut after_user = false;
-    let segments: Vec<&str> = path.split('/').map(|segment| {
-        let template = if after_user && !segment.is_empty() {
+    let mut rest = path.split('/').peekable();
+    let segments: Vec<&str> = std::iter::from_fn(|| {
+        let segment = rest.next()?;
+        let template = if (after_user || rest.peek() == Some(&"pins")) && !segment.is_empty() {
             "{user}"
         } else if segment.len() > 1 && segment.bytes().all(|b| b.is_ascii_digit()) {
             "{id}"
@@ -175,7 +178,7 @@ pub fn route(path: &str) -> String {
             segment
         };
         after_user = segment == "user";
-        template
+        Some(template)
     }).collect();
     segments.join("/")
 }
@@ -532,6 +535,8 @@ mod tests {
         assert_eq!(route("/api/v10/interactions/1234567890/aW50ZXJhY3Rpb246MTIzNDU2Nzg5MDpBQkNERUZHSElKS0xNTk9Q/callback"), "/api/v10/interactions/{id}/{token}/callback");
         assert_eq!(route("channels/987/messages"), "channels/{id}/messages");
         assert_eq!(route("/1/user/some user/listens"), "/1/user/{user}/listens");
+        assert_eq!(route("/1/rob/pins/current"), "/1/{user}/pins/current");
+        assert_eq!(route("/1/rob/pins"), "/1/{user}/pins");
         assert_eq!(route("/ws/2/release-group/0383dadf-2a4e-4d10-a46a-e9e041da8eb3"), "/ws/2/release-group/{mbid}");
         assert_eq!(route("/"), "/");
     }
