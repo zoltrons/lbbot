@@ -97,7 +97,7 @@ pub struct CachedPopularity {
 
 
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Cmd {
     Login,
     Update,
@@ -907,13 +907,7 @@ impl Cmd {
     /// A copy of the command when its card is sent quickly and edited once slow lookups finish (`later`).
     /// Only cheap, read-only cards with no files: the enrichment reruns the command.
     fn enrichable(&self) -> Option<Cmd> {
-        Some(match self {
-            Cmd::Np { target, lb } => Cmd::Np { target: *target, lb: lb.clone() },
-            Cmd::Wk { kind, global, query } => Cmd::Wk { kind: *kind, global: *global, query: query.clone() },
-            Cmd::Cover(query) => Cmd::Cover(query.clone()),
-            Cmd::Info { kind, query } => Cmd::Info { kind: *kind, query: query.clone() },
-            _ => return None,
-        })
+        matches!(self, Cmd::Np { .. } | Cmd::Wk { .. } | Cmd::Cover(_) | Cmd::Info { .. }).then(|| self.clone())
     }
 
     /// Whether this command requires a connected ListenBrainz account before it can do work.
@@ -2000,8 +1994,7 @@ impl Bot {
                 self.forget_member_cache(ctx.discord_id).await;
                 Ok(reply("Your account and all your data were deleted."))
             }
-            Cmd::Wk { kind, global, query } => Ok(self.wk_cmd(ctx, &user, kind, global, query).await?.embed),
-            Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Search(_) | Cmd::Cover(_)
+            Cmd::Wk { .. } | Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Search(_) | Cmd::Cover(_)
             | Cmd::Profile { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Explore(_) | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
@@ -3078,8 +3071,8 @@ pub(crate) mod tests {
         let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         let user = db.user(id).await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 9012, guild: None, name: "Legacy".into() };
-        let out = bot.run_embed(&ctx, user, Cmd::Wk { kind: Kind::Artist, global: true, query: None }).await?;
-        let text = out.description.unwrap();
+        let out = bot.wk_cmd(&ctx, &user, Kind::Artist, true, None).await?;
+        let text = out.embed.description.unwrap();
         assert!(text.contains("cannot be verified"), "{text}");
         assert!(!text.contains("No one"), "{text}");
         assert_eq!(server.await?.len(), 1);
@@ -3571,12 +3564,10 @@ pub(crate) mod tests {
         db.store(caller, history.clone(), true).await?;
         db.store(departed, history, true).await?;
         db.add_members(guild, &[(104, ctx.name.clone()), (105, "Departed Listener".into())]).await?;
-        let command = || Cmd::Wk {
-            kind: Kind::Track, global: false, query: Some("Ranking Test Artist - Ranking Test Track".into()),
-        };
         let user = db.user(caller).await?;
+        let command = || bot.wk_cmd(&ctx, &user, Kind::Track, false, Some("Ranking Test Artist - Ranking Test Track".into()));
         let stale = tokio::select! {
-            response = bot.run_embed(&ctx, user.clone(), command()) => response?,
+            response = command() => response?.embed,
             _ = listener.accept() => panic!("WhoKnows tried to fetch artwork with a stale roster"),
         };
         assert_eq!(stale.description, crate::hist::roster_pending().description);
@@ -3589,10 +3580,10 @@ pub(crate) mod tests {
             Ok(())
         };
         let (ranking, fake) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(bot.run_embed(&ctx, user, command()), reply_after(listener, departure, "{}"))
+            tokio::join!(command(), reply_after(listener, departure, "{}"))
         }).await?;
         fake?;
-        let description = ranking?.description.unwrap();
+        let description = ranking?.embed.description.unwrap();
         assert!(description.contains("Ranking Caller"));
         assert!(!description.contains("Departed Listener"));
         db.delete_user(departed).await?;
