@@ -896,13 +896,9 @@ impl Bot {
 
     /// `,loved` / `,hated` — public ListenBrainz love/hate recording feedback.
     pub(crate) async fn feedback_cmd(&self, ctx: &Ctx, caller: &User, score: i8, arg: &str) -> Result<Out> {
-        let (target_id, rest) = extract_mention(arg);
-        let (lb_name, display) = match (target_id, lb_user(&rest)) {
-            (None, Some(lb)) => (lb.clone(), lb),
-            (target, _) => match self.resolve_target(ctx, caller, target).await? {
-                Ok((u, name, _)) => (u.lb_name, name),
-                Err(e) => return Ok(e.into()),
-            },
+        let (lb_name, display) = match self.resolve_lb_target(ctx, caller, arg).await? {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
         };
         let items = match self.ingest.lb.user_feedback(&lb_name, Some(score), 15, 0).await {
             Ok(v) => v,
@@ -935,13 +931,9 @@ impl Bot {
 
     /// `,pins` — active pinned recording (with personal blurb) and pin history from ListenBrainz.
     pub(crate) async fn pins_cmd(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
-        let (target_id, rest) = extract_mention(arg);
-        let (lb_name, display) = match (target_id, lb_user(&rest)) {
-            (None, Some(lb)) => (lb.clone(), lb),
-            (target, _) => match self.resolve_target(ctx, caller, target).await? {
-                Ok((u, name, _)) => (u.lb_name, name),
-                Err(e) => return Ok(e.into()),
-            },
+        let (lb_name, display) = match self.resolve_lb_target(ctx, caller, arg).await? {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
         };
         let pins = match self.ingest.lb.user_pins(&lb_name, 10).await {
             Ok(v) => v,

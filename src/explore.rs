@@ -50,7 +50,9 @@ impl Bot {
         }
     }
 
-    async fn resolve_lb_target(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Result<(String, String), Out>> {
+    /// Whose ListenBrainz page a command reads, as (username, name to show): an `@user` of this server, a typed
+    /// ListenBrainz username (time periods aside), else the caller.
+    pub(crate) async fn resolve_lb_target(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Result<(String, String), Out>> {
         let (target_id, rest) = extract_mention(arg);
         match (target_id, lb_user(&rest)) {
             (None, Some(lb)) => Ok(Ok((lb.clone(), lb))),
@@ -114,16 +116,10 @@ impl Bot {
     }
 
     async fn explore_map(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
-        let (target_id, rest) = extract_mention(arg);
-        let o = opts(&rest);
-        let (range, label) = crate::social::lb_range(o.period.as_ref().and_then(|p| p.0));
-        let rest_without_period: Vec<&str> = rest.split_whitespace().filter(|w| crate::stats::period(w).is_none()).collect();
-        let (lb_name, display) = match (target_id, lb_user(&rest_without_period.join(" "))) {
-            (None, Some(lb)) => (lb.clone(), lb),
-            (target, _) => match self.resolve_target(ctx, caller, target).await? {
-                Ok((u, name, _)) => (u.lb_name, name),
-                Err(e) => return Ok(e.into()),
-            },
+        let (range, label) = crate::social::lb_range(opts(arg).period.and_then(|p| p.0));
+        let (lb_name, display) = match self.resolve_lb_target(ctx, caller, arg).await? {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
         };
         let rows = match self.ingest.lb.artist_map(&lb_name, range).await {
             Ok(v) => v,
