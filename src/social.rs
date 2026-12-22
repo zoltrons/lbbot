@@ -50,6 +50,18 @@ fn format_pin_line(pin: &crate::lb::PinnedRecording) -> String {
     format!("\n📌 **Pinned:** **{}** — {}{blurb}", escape(&track), escape(&artist))
 }
 
+/// The ListenBrainz stats range that covers `days` (`None` = all time), with its label.
+pub(crate) fn lb_range(days: Option<i64>) -> (&'static str, &'static str) {
+    match days {
+        Some(..=7) => ("week", "last week"),
+        Some(..=30) => ("month", "last month"),
+        Some(..=90) => ("quarter", "last quarter"),
+        Some(..=182) => ("half_yearly", "last half year"),
+        Some(..=365) => ("year", "last year"),
+        _ => ("all_time", "all time"),
+    }
+}
+
 fn kind_code(kind: Kind) -> char {
     match kind {
         Kind::Artist => 'a',
@@ -393,14 +405,7 @@ impl Bot {
 
     /// `,top` while the first import runs or for non-bot LB users: ListenBrainz's own stats (supports `p2`, `p3`, … via `offset`).
     async fn top_live(&self, lb_name: &str, name: &str, kind: Kind, days: Option<i64>, page: usize, status: Embed, note: &str) -> Result<Out> {
-        let (range, label) = match days {
-            Some(..=7) => ("week", "last week"),
-            Some(..=30) => ("month", "last month"),
-            Some(..=90) => ("quarter", "last quarter"),
-            Some(..=182) => ("half_yearly", "last half year"),
-            Some(..=365) => ("year", "last year"),
-            _ => ("all_time", "all time"),
-        };
+        let (range, label) = lb_range(days);
         let endpoint = match kind { Kind::Artist => "artists", Kind::Album => "release-groups", Kind::Track => "recordings" };
         let offset = (page * PAGE_SIZE) as i64;
         let rows = match self.ingest.lb.top_stats_page(lb_name, endpoint, range, PAGE_SIZE as i64, offset).await {
@@ -1346,6 +1351,12 @@ fn parse_live_page(words: &[&str]) -> (usize, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_period_word_has_its_listenbrainz_range() {
+        let range = |word: &str| lb_range(stats::period(word).unwrap().0).0;
+        assert_eq!(["week", "month", "quarter", "half", "year", "all"].map(range), ["week", "month", "quarter", "half_yearly", "year", "all_time"]);
+    }
 
     #[test]
     fn custom_ids_roundtrip() {

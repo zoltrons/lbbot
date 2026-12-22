@@ -116,14 +116,7 @@ impl Bot {
     async fn explore_map(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
         let (target_id, rest) = extract_mention(arg);
         let o = opts(&rest);
-        let range = match o.period.as_ref().and_then(|(d, _)| *d) {
-            Some(7) => "week",
-            Some(30) => "month",
-            Some(90) => "quarter",
-            Some(180) => "half_yearly",
-            Some(365) => "year",
-            _ => "all_time",
-        };
+        let (range, label) = crate::social::lb_range(o.period.as_ref().and_then(|p| p.0));
         let rest_without_period: Vec<&str> = rest.split_whitespace().filter(|w| crate::stats::period(w).is_none()).collect();
         let (lb_name, display) = match (target_id, lb_user(&rest_without_period.join(" "))) {
             (None, Some(lb)) => (lb.clone(), lb),
@@ -140,7 +133,7 @@ impl Bot {
             Err(e) => return Err(e),
         };
         if rows.is_empty() {
-            return Ok(reply(format!("ListenBrainz has no artist country map for **{}** ({range}) yet.", escape(&display))).into());
+            return Ok(reply(format!("ListenBrainz has no artist country map for **{}** ({label}) yet.", escape(&display))).into());
         }
         let max_artists = rows[0].artist_count.max(1);
         let lines = rows.iter().take(15).map(|r| {
@@ -151,9 +144,9 @@ impl Bot {
         });
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Artist map ({}) · {display}", range.replace('_', " "))).url(crate::lb::profile_url(&lb_name)))
+            .author(EmbedAuthorBuilder::new(format!("Artist map ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} in total · ListenBrainz", count(rows.len(), "country"))))
+            .footer(EmbedFooterBuilder::new(format!("{} {} in total · ListenBrainz", rows.len(), if rows.len() == 1 { "country" } else { "countries" })))
             .build();
         Ok(e.into())
     }
