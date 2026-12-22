@@ -23,7 +23,7 @@ pub struct User {
     pub id: i32,
     pub discord_hash: i64,
     pub lb_name: String,
-    /// Only set between /login and the end of the first index.
+    /// Encrypted. Kept after the import when `keep_token` is set.
     pub lb_token: Option<Vec<u8>>,
     pub last_ts: i64,
     pub export_boundary_verified: bool,
@@ -38,7 +38,7 @@ pub struct User {
     pub duplicates: i32,
     /// `COUNTING_VERSION` once the history follows the current counting rules.
     pub counting_version: i16,
-    /// Opt-in during `/login`: keep the encrypted token after import for future Export API rebuilds.
+    /// The default at `/login`: keep the encrypted token after import for future Export API rebuilds.
     pub keep_token: bool,
     /// Set when sync detects drastic history divergence and a fresh ListenBrainz export is recommended.
     pub reexport_needed: bool,

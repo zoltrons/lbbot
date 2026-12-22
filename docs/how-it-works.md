@@ -37,7 +37,7 @@ LB keeps every row it was sent, and the bot stores all of them, but it counts th
 
 On one account with 41,222 rows, imported from Spotify's history and Last.fm and scrobbled live since, 33,711 counted: 3,255 rows were skips and 4,256 repeated a play.
 
-Every count uses only the counted rows: WhoKnows, charts, history commands, milestones and totals. `,update` and the import message say how many rows were left out and why. Histories stored before these rules are rebuilt once in the background from LB's public listens (`ingest::rebuild_loop`), one account at a time, without asking anyone to log in again. Commands use the old history until the new one is written. An account busy with a login or update is tried again 10 minutes later; one whose paging came back short keeps its old history until the next start.
+Every count uses only the counted rows: WhoKnows, charts, history commands, milestones and totals. `,update` and the import message say how many rows were left out and why. A history stored before these rules isn't rebuilt on its own: once an update notices it, the user's cards ask for a fresh export (`,update full` or `/login`). Commands use the old history until then.
 
 ## Matching names so counts line up
 
@@ -119,7 +119,7 @@ The bot records each rotation in `featured_log` (album, artist, release group, c
 
 Days, hours and years are counted in the user's time zone. Discord doesn't tell bots a user's time zone, so, as with fmbot's `/localization`, the user picks one with `/timezone`. Its autocomplete suggests the zones of the user's and the server's Discord language first (Europe/Istanbul for Turkish) and searches all IANA zones by city as they type; `,timezone Istanbul` works too. Without one, days are UTC and the footers say so. The time zone database is built into the binary (`jiff` with `tzdb-bundle-always`), since the Docker image has none; summer time is handled (`src/tz.rs`). `,recap` and `,year` also compare the period's plays with the period before it.
 
-`,aff` ranks server members by how much their listening overlaps the user's top 50 artists: for each shared artist, the smaller of the two shares of total listens, summed. It reads the counters by artist, which is their key. `,taste` uses the same score over both users' full histories. It only works in a server and only with members the bot has in that server's list. A mention is just a Discord id, so otherwise anyone could look up the account behind any id, including users who turned on `/privacy`.
+`,aff` ranks server members by how much their listening overlaps the user's top 500 artists: for each shared artist, the smaller of the two shares of total listens, summed. It reads the counters by artist, which is their key. `,taste` uses the same score over both users' full histories. It only works in a server and only with members the bot has in that server's list. A mention is just a Discord id, so otherwise anyone could look up the account behind any id, including users who turned on `/privacy`.
 
 `,o` shows the days with listens from the last four weeks, four per page, with ⏮ ◀ ▶ ⏭ buttons. Only the person who ran it can turn the pages; a page turn redraws from the stored history without fetching from ListenBrainz. The genre line is the day's top artist's MusicBrainz tags, cached for a day. When the MusicBrainz queue is busy the line is left out rather than making the command wait.
 
