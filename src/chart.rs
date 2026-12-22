@@ -730,9 +730,8 @@ impl Bot {
         let fetch_ms = fetch_started.elapsed().as_millis();
         let drawn = c.clone();
         let render_started = Instant::now();
-        let Ok(_render_slot) = self.chart_slots.try_acquire() else {
-            return Ok(with_edit(reply("The bot is drawing other charts. Try again in a bit.")));
-        };
+        // Drawing is quick next to the downloads behind it, so a busy slot is worth waiting for.
+        let _render_slot = self.chart_slots.acquire().await?;
         let jpeg = tokio::task::spawn_blocking(move || crate::draw::encode_jpeg(&render(&drawn, tiles)?)).await??;
         tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = shown, missing, "chart completed");
 
