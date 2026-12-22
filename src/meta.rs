@@ -450,6 +450,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn bot(db: crate::db::Db, lb: crate::lb::Lb) -> Bot {
+        // The Discord client needs it; a test run on its own has no other test to install it first.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Bot {
             me: std::sync::Weak::new(),
             http: Arc::new(twilight_http::Client::new(String::new())),
