@@ -584,6 +584,10 @@ impl Ingest {
         if self.recent.contains_key(&user.id) {
             return Ok(Some(0));
         }
+        // A full import holds the claim for as long as ListenBrainz prepares the export, up to hours: don't wait for it.
+        if self.is_importing(user.id) && self.is_busy(user.discord_hash) {
+            return Ok(None);
+        }
         let ingest = self.clone();
         let user = user.clone();
         let mut task = tokio::spawn(async move {
@@ -1632,6 +1636,23 @@ mod tests {
         assert_eq!(db.raw_since(id, 0).await?, rows);
         assert_eq!(ingest.check_recent(&user, 1, vec![listen(120, 3)]).await?, Some(super::SyncStatus::Reconciled));
         assert_eq!(db.user(id).await?.listens, 1);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commands_do_not_wait_for_a_running_full_import() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(91375, "rebuild-wait", "tok").await?;
+        db.finish_index(id).await?;
+        let user = db.user(id).await?;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
+        let guard = ingest.claim(user.discord_hash).unwrap();
+        ingest.mark_importing_for_test(id, true);
+        let refresh = tokio::time::timeout(std::time::Duration::from_secs(1), ingest.refresh_for_command(&user)).await;
+        assert_eq!(refresh.expect("the command waited for the import")?, None);
+        drop(guard);
         db.delete_user(id).await?;
         Ok(())
     }
