@@ -159,6 +159,8 @@ pub struct Ingest {
     idle: tokio::sync::Notify,
     /// Running full imports by user id: the phase and when the import started.
     progress: Mutex<HashMap<i32, (Phase, i64)>>,
+    /// Imports a restart cut off that need their owner's live Discord id (v3 tokens) to go on.
+    interrupted: Mutex<HashSet<i32>>,
     /// A failed full import is tried this many more times, this far apart, before the user hears it failed.
     /// Off in tests, whose fake servers answer one attempt.
     retry: (u32, Duration),
@@ -175,7 +177,7 @@ impl Drop for BusyGuard {
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new(), progress: Mutex::default(), retry: (if cfg!(test) { 0 } else { 2 }, Duration::from_secs(10 * 60)) })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new(), progress: Mutex::default(), interrupted: Mutex::default(), retry: (if cfg!(test) { 0 } else { 2 }, Duration::from_secs(10 * 60)) })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -208,18 +210,27 @@ impl Ingest {
         }
     }
 
-    /// Resumes a pending import after a bot restart (only legacy v2 tokens can be decrypted without a live
-    /// Discord interaction; v3 tokens resume when the user runs `/update`).
+    /// Resumes a pending import after a bot restart. Only legacy v2 tokens can be decrypted without a live Discord
+    /// interaction; an import with a v3 token goes on at its owner's next command (`Bot::resume_import`).
     pub fn spawn_index(self: &Arc<Self>, user_id: i32) {
         let this = self.clone();
         tokio::spawn(async move {
-            if let Ok(user) = this.db.user(user_id).await
-                && user.lb_token.as_deref().is_some_and(crate::crypto::Crypto::is_legacy_v2)
-                && let Some(guard) = this.claim(user.discord_hash)
-            {
+            let Ok(user) = this.db.user(user_id).await else { return };
+            if !user.lb_token.as_deref().is_some_and(crate::crypto::Crypto::is_legacy_v2) {
+                // A failed export was reported and cleared; asking for a new one is up to its owner (`/update`).
+                if user.export_id.is_some() || user.export_requested_at.is_some() {
+                    this.interrupted.lock().unwrap().insert(user_id);
+                }
+            } else if let Some(guard) = this.claim(user.discord_hash) {
                 let _ = this.index_now(user_id, None, guard).await;
             }
         });
+    }
+
+    /// Whether a restart cut off this account's import; true only once, so a failing import isn't started over by
+    /// every command.
+    pub(crate) fn take_interrupted(&self, user_id: i32) -> bool {
+        self.interrupted.lock().unwrap().remove(&user_id)
     }
 
     /// Hold the same claim from account changes through the import. Failures that a later attempt can fix

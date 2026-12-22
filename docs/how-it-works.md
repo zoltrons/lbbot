@@ -12,7 +12,7 @@ Logging in with a different LB account clears the old history and crowns and ind
 
 The first index downloads the user's full history (`src/ingest.rs`):
 
-1. The bot requests a full export with the user's token and stores the export ID. It polls at increasing intervals with jitter. After a restart or a retry, it resumes the same job while the export is available. Download attempts share a 30-minute budget.
+1. The bot requests a full export with the user's token and stores the export ID. It polls at increasing intervals with jitter. A retry resumes the same job while the export is available. So does a restart, at the user's next command: their token can only be decrypted with their live Discord ID. Download attempts share a 30-minute budget.
 2. It streams the ZIP to an unlinked temporary file and imports the monthly JSONL files in batches of 5,000. At most two jobs download and process archives at once. The compressed download limit is 512 MiB and the limit for parsed JSONL is 8 GiB.
 3. The bot fetches a bounded set of listens from the last stored second forward and commits the imported history after catch-up completes and the ListenBrainz count stabilizes. If the import has fewer listens than that count, it rolls back, keeps the previous history and token, and clears the export ID so a retry requests a fresh archive. If the import has more listens, it logs a warning: a lower count can reflect [ListenBrainz's delayed deletions](https://listenbrainz.readthedocs.io/en/latest/general/data-update-intervals.html). The verification calls share a 60-second budget. If that runs out, a later retry can use the same export. Failed imports can be retried with `,update`.
 

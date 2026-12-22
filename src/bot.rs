@@ -1528,6 +1528,18 @@ impl Bot {
         Ok(reply(text))
     }
 
+    /// Goes on with an import that a restart cut off, now that its owner's Discord id can decrypt the token.
+    fn resume_import(&self, ctx: &Ctx, user: &crate::db::User) {
+        if user.indexed || user.lb_token.is_none() || !self.ingest.take_interrupted(user.id) {
+            return;
+        }
+        if let Some(notification) = self.reserve_index_notification(user.discord_hash)
+            && let Some(guard) = self.ingest.claim(user.discord_hash)
+        {
+            self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, Some(guard), notification, false);
+        }
+    }
+
     /// Indexes in the background and tells the user when it's done: as a reply to their /login while Discord
     /// still accepts one (15 minutes), else in a DM. Updates without an interaction token also use a DM.
     /// The raw Discord id lives only in this task, never in the database.
@@ -1600,6 +1612,12 @@ impl Bot {
             && !matches!(cmd, Cmd::Remove { .. })
         {
             self.remember_member(ctx, g).await?;
+        }
+        // Not before deleting the account or the token: a running import would block the first and use the second.
+        if let Some(user) = &caller
+            && !matches!(cmd, Cmd::Remove { .. } | Cmd::Privacy { .. })
+        {
+            self.resume_import(ctx, user);
         }
         let user_token = match caller.as_ref() {
             Some(user) if user.keep_token && user.lb_token.is_some() => {
@@ -3508,6 +3526,42 @@ pub(crate) mod tests {
             body.len(),
         );
         socket.write_all(response.as_bytes()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_import_cut_off_by_a_restart_goes_on_at_the_next_command() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let ctx = Ctx { received: Instant::now(), discord_id: 9142, guild: None, name: "Restarted".into() };
+        let id = db.upsert_user_opt(ctx.discord_id, "cut-off-import", "tok", true).await?;
+        let hash = db.user(id).await?.discord_hash;
+        // An export that failed before the restart is gone, and ListenBrainz isn't asked for another one unasked.
+        bot.ingest.spawn_index(id);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        bot.run(&ctx, Cmd::Help { category: None }).await?;
+        assert!(!bot.ingest.is_busy(hash));
+
+        db.set_export_id(id, Some(42)).await?;
+        bot.ingest.spawn_index(id);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!bot.ingest.is_busy(hash), "a v3 token can't be read without its owner");
+
+        // Privacy commands leave it alone, so a token can be deleted before it is used.
+        bot.run(&ctx, Cmd::Privacy { set: None, delete_token: false, interactive: true }).await?;
+        assert!(!bot.ingest.is_busy(hash));
+        bot.run(&ctx, Cmd::Help { category: None }).await?;
+        assert!(bot.ingest.is_busy(hash));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+        let mut request = [0; 1024];
+        let n = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await?;
+        assert!(request[..n].starts_with(b"GET /1/export/42 "), "{}", String::from_utf8_lossy(&request[..n]));
+        assert!(!bot.ingest.take_interrupted(id), "only one command starts it");
+        db.delete_user(id).await?;
         Ok(())
     }
 

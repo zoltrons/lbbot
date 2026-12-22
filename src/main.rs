@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
     for id in db.leftover_tokens().await? {
         db.drop_unkept_token(id).await?;
     }
-    // Resume any pending history imports using their saved export IDs.
+    // Resume any pending history imports using their saved export IDs, most of them at their owner's next command.
     for id in db.unindexed_users().await? {
         ingest.spawn_index(id);
     }
