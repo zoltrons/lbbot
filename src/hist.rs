@@ -1038,7 +1038,7 @@ fn pace_text(total: i64, goal: i64, per_day: f64, label: &str, current: i64) -> 
     // Two decimals below one a day, so the rate shown agrees with the date it leads to (0.066 is not "0.1").
     let rate = match per_day {
         r if r < 0.005 => "<0.01".to_owned(),
-        r if r < 1.0 => format!("{r:.2}").trim_end_matches('0').to_owned(),
+        r if r < 1.0 => format!("{r:.2}").trim_end_matches('0').trim_end_matches('.').to_owned(),
         r => format!("{r:.1}").trim_end_matches(".0").to_owned(),
     };
     let wait_secs = (goal - total) as f64 / per_day * DAY as f64;
@@ -1134,6 +1134,7 @@ mod tests {
         assert!(pace_text(10, 100, 0.01, "last month", now_ts).contains("**0.01** plays a day"));
         assert!(pace_text(2, 10, 0.066, "last month", now_ts).contains("**0.07** plays a day"));
         assert!(pace_text(2, 10, 0.5, "last month", now_ts).contains("**0.5** plays a day"));
+        assert!(pace_text(2, 10, 0.996, "last month", now_ts).contains("**1** plays a day"));
         assert!(pace_text(2, 10_000, 2.0, "last month", now_ts).contains("At **2** plays a day (last month)"));
         assert!(pace_text(2, 10, 0.001, "last month", now_ts).contains("**<0.01** plays a day"));
         assert!(pace_text(10, i64::MAX, 0.01, "last month", now_ts).contains("thousands of years away"));
