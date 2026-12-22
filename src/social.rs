@@ -261,16 +261,22 @@ impl Bot {
                     self.checked_crown(g, entity_id),
                     self.db().plays_in_scope(kind, entity_id, user.id, guild, global),
                 )?;
-                Ok::<_, anyhow::Error>((rows, own, crown))
+                Ok::<_, anyhow::Error>((rows, own, crown, page))
             } else {
-                let (rows, own) = tokio::try_join!(
+                let (mut rows, own) = tokio::try_join!(
                     self.db().who_knows_page(kind, entity_id, guild, offset, PAGE_SIZE as i64),
                     self.db().plays_in_scope(kind, entity_id, user.id, guild, global),
                 )?;
-                Ok((rows, own, None))
+                let mut page = page;
+                if rows.is_empty() && page > 0 {
+                    // An old button asked for a page past a list that has become shorter.
+                    page = 0;
+                    rows = self.db().who_knows_page(kind, entity_id, guild, 0, PAGE_SIZE as i64).await?;
+                }
+                Ok((rows, own, None, page))
             }
         };
-        let Some((rows, own, crown)) = self.roster_read(guild, counts).await? else {
+        let Some((rows, own, crown, page)) = self.roster_read(guild, counts).await? else {
             return Ok(roster_pending().into());
         };
         let title = self
@@ -1492,6 +1498,10 @@ mod tests {
         let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
         assert!(wk_on.embed.description.as_deref().unwrap_or_default().contains("👑"));
         assert_eq!(db.user_crown_count(guild, u1_id).await?, 1);
+        // Buttons of a longer, older list still show what is left.
+        assert!(bot.crowns_turn(&ctx, u1_id, 3).await?.embed.description.unwrap().contains(&a_name));
+        let past_end = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 3).await?.embed;
+        assert!(past_end.description.unwrap().contains("Alice"));
 
         // Disabling crowns removes the stale crown, suppresses 👑, and gates ,crowns / ,clb.
         db.set_crown_settings(guild, None, Some(false)).await?;

@@ -2257,6 +2257,8 @@ impl Db {
         let gh = self.1.id(guild);
         let total: i64 = sqlx::query_scalar("SELECT count(*) FROM ranked_crowns WHERE guild_hash = $1 AND user_id = $2")
             .bind(gh).bind(user_id).fetch_one(&self.0).await?;
+        // An old button can ask for a page past a list that has become shorter: show the last one.
+        let offset = offset.min((total - 1).max(0) / limit * limit);
         let rows = sqlx::query_as(
             "SELECT gc.artist_id, a.name, gc.plays
              FROM ranked_crowns gc JOIN artists a ON a.id = gc.artist_id
