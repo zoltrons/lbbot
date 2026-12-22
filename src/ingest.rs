@@ -1471,7 +1471,12 @@ mod tests {
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(91372, "morning-edit", "tok").await?;
         db.store(id, db.intern(&[listen(100, 1), listen(200, 2)]).await?, true).await?;
+        let loved = "5da64f24-f9a1-4800-aaee-000000000999";
+        let mut tx = db.0.begin().await?;
+        crate::db::Db::write_feedback(&mut tx, id, &[(loved.into(), 1, 5)]).await?;
+        tx.commit().await?;
         db.finish_index(id).await?;
+        db.set_obscurity(id, "morning-edit", 63).await?;
         const COUNT: &str = r#"{"payload":{"count":2}}"#;
         const EDGE: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"A","track_name":"T2"}}]}}"#;
         const RECENT: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"A","track_name":"T2"}},{"listened_at":120,"track_metadata":{"artist_name":"A","track_name":"T3"}}]}}"#;
@@ -1483,6 +1488,10 @@ mod tests {
         ingest.refresh_users(vec![db.user(id).await?], true).await;
         assert_eq!(db.raw_since(id, 0).await?.iter().map(|e| e.ts).collect::<Vec<_>>(), [120, 200]);
         assert_eq!(server.await?.len(), 4);
+        // The listens page holds neither, so the rebuild must leave them alone; another account starts without them.
+        assert_eq!((db.stored_feedback(id, loved).await?, db.user_obscurity(id).await?), (Some(1), Some(63)));
+        db.upsert_user(91372, "morning-edit-other", "tok").await?;
+        assert_eq!((db.stored_feedback(id, loved).await?, db.user_obscurity(id).await?), (None, None));
         db.delete_user(id).await?;
         Ok(())
     }

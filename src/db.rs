@@ -396,6 +396,8 @@ impl Db {
                 if !old.lb_name.eq_ignore_ascii_case(lb_name) {
                     sqlx::query("DELETE FROM guild_crowns WHERE user_id = $1").bind(old.id).execute(&mut *tx).await?;
                     sqlx::query("UPDATE featured_log SET user_id = NULL WHERE user_id = $1").bind(old.id).execute(&mut *tx).await?;
+                    sqlx::query("DELETE FROM user_feedback WHERE user_id = $1").bind(old.id).execute(&mut *tx).await?;
+                    sqlx::query("UPDATE users SET obscurity = NULL WHERE id = $1").bind(old.id).execute(&mut *tx).await?;
                     clear_listening_data(&mut tx, old.id).await?;
                 }
                 sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, keep_token = $4, indexed = false, export_id = NULL, export_requested_at = NULL WHERE id = $1")
@@ -411,6 +413,7 @@ impl Db {
     pub async fn delete_user(&self, id: i32) -> Result<()> {
         let mut tx = self.0.begin().await?;
         sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
+        sqlx::query("DELETE FROM user_feedback WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
         clear_listening_data(&mut tx, id).await?;
         let hash: i64 = sqlx::query_scalar("DELETE FROM users WHERE id = $1 RETURNING discord_hash")
             .bind(id).fetch_one(&mut *tx).await?;
@@ -1358,8 +1361,9 @@ impl Db {
         Ok(())
     }
 
-    /// Store recording love/hate feedback extracted from an export ZIP.
+    /// Replaces the stored love/hate feedback with an export ZIP's, which holds all of it.
     pub async fn write_feedback(tx: &mut Tx<'_>, user_id: i32, feedback: &[(String, i16, i64)]) -> Result<()> {
+        sqlx::query("DELETE FROM user_feedback WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
         if feedback.is_empty() {
             return Ok(());
         }
@@ -1374,8 +1378,7 @@ impl Db {
         let created: Vec<i64> = dedup.values().map(|v| v.1).collect();
         sqlx::query(
             "INSERT INTO user_feedback (user_id, recording, score, created)
-             SELECT $1, r::uuid, s, c FROM unnest($2::text[], $3::smallint[], $4::bigint[]) AS x(r, s, c)
-             ON CONFLICT (user_id, recording) DO UPDATE SET score = EXCLUDED.score, created = EXCLUDED.created",
+             SELECT $1, r::uuid, s, c FROM unnest($2::text[], $3::smallint[], $4::bigint[]) AS x(r, s, c)",
         )
         .bind(user_id).bind(&recs).bind(&scores).bind(&created).execute(&mut **tx).await?;
         Ok(())
@@ -2556,15 +2559,16 @@ async fn bump<S: std::hash::BuildHasher>(
     Ok(())
 }
 
+/// The history and its counters, also before a rebuild writes them again. What a rebuild can't bring back
+/// (feedback, the obscurity score) is cleared by the callers that mean to.
 async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
-    sqlx::query("DELETE FROM user_feedback WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_recording_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_tracks WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_albums WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artist_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artists WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
-    sqlx::query("UPDATE users SET listens = 0, skipped = 0, duplicates = 0, last_ts = 0, obscurity = NULL, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE users SET listens = 0, skipped = 0, duplicates = 0, last_ts = 0, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
 }
 
