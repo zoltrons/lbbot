@@ -56,7 +56,8 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
         }
         (!cut.is_empty()).then_some(cut)
     });
-    let used = header_used + footer.as_ref().map_or(0, |f| f.chars().count());
+    let fields: Vec<String> = e.fields.iter().map(|f| format!("**{}**\n{}", escape(&f.name), f.value)).collect();
+    let used = header_used + footer.as_ref().map_or(0, |f| f.chars().count()) + fields.iter().map(|f| f.chars().count()).sum::<usize>();
     let titled = e.title.is_some();
     let header_text = header.join("\n");
     let first_limit = if !titled && !header.is_empty() {
@@ -120,6 +121,10 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
             parts.extend(texts.map(text));
         }
         _ => parts.extend(texts.into_iter().map(text)),
+    }
+    for f in fields {
+        parts.push(separator());
+        parts.push(text(f));
     }
     let mut rows = rows.to_vec();
     if let Some(f) = footer {
@@ -231,7 +236,7 @@ fn chunks_with_first(s: &str, budget: usize, first_max: usize) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use twilight_model::channel::message::component::{ActionRow, Button, ButtonStyle};
+    use twilight_model::channel::message::{component::{ActionRow, Button, ButtonStyle}, embed::EmbedField};
     use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder, ImageSource};
 
     const COVER: &str = "https://coverartarchive.org/release/76df3287-6cda-33eb-8e9a-044b5e15ffdd/829521842-250.jpg";
@@ -382,6 +387,18 @@ pub(crate) mod tests {
         // overview: title, rule, days, rule, footer, buttons.
         assert!(matches!(parts(2).as_slice(), [Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::ActionRow(_)]));
         assert!(matches!(parts(7).as_slice(), [Component::TextDisplay(_)]));
+        // profile: the summary beside the avatar, a rule above each list and the footer, the menu last; the text fits.
+        let mut e = s[0].1.clone();
+        e.title = Some("Profile · Ana".into());
+        e.description = Some("d".repeat(TEXT * 2));
+        e.fields = vec![EmbedField { inline: false, name: "Top artists".into(), value: "a".repeat(1000) }; 2];
+        let Component::Container(c) = &card(&e, &s[8].2)[0] else { panic!() };
+        let [Component::Section(top), rest @ ..] = c.components.as_slice() else { panic!() };
+        assert_eq!(alt_text(&e).as_deref(), Some("Profile · Ana"));
+        let tail = &rest[rest.len() - 7..];
+        assert!(matches!(tail, [Component::Separator(_), Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::ActionRow(_)]));
+        let chars = |c: &Component| if let Component::TextDisplay(t) = c { t.content.chars().count() } else { 0 };
+        assert!(top.components.iter().chain(rest).map(chars).sum::<usize>() <= MESSAGE_TEXT);
     }
 
     #[test]

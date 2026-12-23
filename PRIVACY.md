@@ -31,7 +31,7 @@ The bot doesn't store messages. It reads a message only to check whether it star
 
 Your listening history comes from ListenBrainz. Listens on ListenBrainz are public, so anyone can see them on listenbrainz.org whether or not you use this bot. The bot doesn't collect listening data from any other source.
 
-Server membership and display names come from Discord.
+Server membership and display names come from Discord. So does the avatar on `/profile`, which is asked for when the card is made and never stored.
 
 ## Who can see what
 

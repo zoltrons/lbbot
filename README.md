@@ -22,6 +22,7 @@ Personal and global commands also work in direct messages with the bot.
 | `/topdays` · `,topdays year` | Your ten busiest listening days, in your time zone |
 | `,np` | Your current or last played track |
 | `,np name` `,r name` `,ta week name` `,profile name` | The same for any ListenBrainz user, also people not on the bot (slash: `lb-user`). Straight from ListenBrainz: now playing, recent listens, its daily top stats and listen count |
+| `/profile` · `,profile @user month` | Totals, pinned track, and the top five artists and tracks (default: all time). A menu on the card switches the period |
 | `,w` `,wa` `,wt` | Who in this server listens to an artist, album or track |
 | `,gw` `,gwa` `,gwt` | The same across everyone on the bot |
 | `,o` | Your last four weeks day by day: plays, genres and top artist, album and track, with page buttons |

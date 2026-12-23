@@ -5,15 +5,20 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use futures_util::{StreamExt as _, TryStreamExt as _};
-use twilight_model::channel::message::{
-    Component, Embed,
-    component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
+use twilight_model::{
+    channel::message::{
+        Component, Embed,
+        component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
+        embed::EmbedField,
+    },
+    id::Id,
+    util::ImageHash,
 };
 use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder, ImageSource};
 
 use crate::{
     art::with_art,
-    bot::{Bot, COLOR, Ctx, Out, bold_count, count, escape, link_text, num, reply},
+    bot::{Bot, COLOR, Ctx, Out, PERIOD_CHOICES, bold_count, count, escape, link_text, num, reply},
     db::{IdentityMatch, Kind, User},
     hist::{
         account_changed, ago, date, embed, extract_mention, kind_word, lb_user, member_missing,
@@ -163,6 +168,59 @@ pub(crate) fn parse_crowns_button(id: &str) -> Option<(i64, i32, usize)> {
 pub(crate) fn parse_namesake_select(id: &str) -> Option<(i64, Kind, bool)> {
     let mut p = id.strip_prefix("ns:")?.split(':');
     Some((p.next()?.parse().ok()?, parse_kind_code(p.next()?)?, p.next()? == "1"))
+}
+
+fn avatar_url(id: u64, avatar: Option<ImageHash>) -> String {
+    match avatar {
+        Some(hash) => {
+            let ext = if hash.is_animated() { "gif" } else { "png" };
+            format!("https://cdn.discordapp.com/avatars/{id}/{hash}.{ext}?size=256")
+        }
+        None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id >> 22) % 6),
+    }
+}
+
+/// Entries per top list on `/profile`.
+const PROFILE_TOP: usize = 5;
+
+fn top_field(kind: Kind, label: &str, lines: Vec<String>, none: &str) -> EmbedField {
+    let value = if lines.is_empty() { none.to_owned() } else { numbered(lines) };
+    EmbedField { inline: false, name: format!("Top {} ({label})", kind_word(kind)), value }
+}
+
+/// `/profile`'s period menu. `target` is the command's own argument (a mention, a ListenBrainz name, or empty for the
+/// caller), so a pick reruns the command. Fits the 100 character id: MusicBrainz names have at most 64.
+fn profile_menu(owner: i64, target: &str, days: Option<i64>) -> Component {
+    let options = PERIOD_CHOICES
+        .iter()
+        .map(|(label, value)| SelectMenuOption {
+            default: stats::period(value).is_some_and(|p| p.0 == days),
+            description: None,
+            emoji: None,
+            label: (*label).to_owned(),
+            value: (*value).to_owned(),
+        })
+        .collect();
+    let menu = Component::SelectMenu(SelectMenu {
+        channel_types: None,
+        custom_id: format!("prf:{owner}:{target}"),
+        default_values: None,
+        disabled: false,
+        id: None,
+        kind: SelectMenuType::Text,
+        max_values: Some(1),
+        min_values: Some(1),
+        options: Some(options),
+        placeholder: Some("Top lists period".into()),
+        required: None,
+    });
+    Component::ActionRow(ActionRow { components: vec![menu], id: None })
+}
+
+/// Parses `prf:{owner}:{target}`.
+pub(crate) fn parse_profile_select(id: &str) -> Option<(i64, &str)> {
+    let (owner, target) = id.strip_prefix("prf:")?.split_once(':')?;
+    Some((owner.parse().ok()?, target))
 }
 
 impl Bot {
@@ -779,11 +837,13 @@ impl Bot {
         Ok(with_note(embed(title, body).build(), user.indexing_note()).into())
     }
 
-    /// `,profile` / `,user` / `,stats` — user summary card with `@user` support.
+    /// `,profile` / `,user` / `,stats` — user summary card with `@user` support, and the top artists and tracks of a
+    /// period (default: all time) that the menu switches.
     pub(crate) async fn profile(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
         let (target_id, rest) = extract_mention(arg);
+        let period = opts(&rest).period;
         if let (None, Some(lb_name)) = (target_id, lb_user(&rest)) {
-            return self.profile_live(&lb_name).await;
+            return self.profile_live(ctx, &lb_name, period.and_then(|p| p.0)).await;
         }
         let (user, name, target_guild) = match self.resolve_target(ctx, caller, target_id).await? {
             Ok(r) => r,
@@ -792,7 +852,8 @@ impl Bot {
         if let Some(card) = self.first_import(&user, &name).await {
             return Ok(card.into());
         }
-        if let Err(e) = self.ingest.refresh_for_command(&user).await {
+        let (refreshed, avatar) = tokio::join!(self.ingest.refresh_for_command(&user), self.avatar(target_id.unwrap_or(ctx.discord_id)));
+        if let Err(e) = refreshed {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during profile failed");
         }
         let h = match target_guild {
@@ -842,33 +903,53 @@ impl Bot {
         if !extras.is_empty() {
             lines.push(extras.join(" · "));
         }
-        if !artists.is_empty() {
-            let top3: Vec<_> = artists.iter().take(3).copied().collect();
-            let names = self.names_of(Kind::Artist, top3.iter().map(|r| r.0)).await?;
-            let list = top3
-                .iter()
-                .map(|(id, n)| format!("**{}** ({})", names[id], count(*n, "play")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            lines.push(format!("\n**Top artists**\n{list}"));
-        }
         if let Ok(Some(pin)) = self.ingest.lb.current_pin(&user.lb_name).await {
             lines.push(format_pin_line(&pin));
         }
-        let e = EmbedBuilder::new()
+        let (days, label) = period.unwrap_or((None, "all time".to_owned()));
+        let (artists, tracks) = match days {
+            None => (artists, tracks),
+            Some(d) => {
+                let slice = stats::range(&h.entries, now() - d * DAY, i64::MAX);
+                (stats::top(slice, h.key(Kind::Artist)), stats::top(slice, h.key(Kind::Track)))
+            }
+        };
+        let mut e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Profile · {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .title(format!("Profile · {name}"))
+            .url(crate::lb::profile_url(&user.lb_name))
             .description(lines.join("\n"))
-            .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {} · {}", user.lb_name, h.tz_note())))
-            .build();
-        Ok(with_note(e, user.indexing_note()).into())
+            .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {} · {}", user.lb_name, h.tz_note())));
+        for (kind, ranked) in [(Kind::Artist, artists), (Kind::Track, tracks)] {
+            let shown = &ranked[..ranked.len().min(PROFILE_TOP)];
+            let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
+            let lines = shown.iter().map(|(id, n)| format!("**{}** · {}", list_name(&names[id]), count(*n, "play"))).collect();
+            e = e.field(top_field(kind, &label, lines, "No listens in this period."));
+        }
+        if let Some(url) = avatar.and_then(|url| ImageSource::url(url).ok()) {
+            e = e.thumbnail(url);
+        }
+        let menu = profile_menu(ctx.discord_id, &target_id.map_or_else(String::new, |id| format!("<@{id}>")), days);
+        Ok(Out { embed: with_note(e.build(), user.indexing_note()), components: vec![menu], files: Vec::new() })
     }
 
-    /// `,profile rob` for someone who isn't on the bot: their ListenBrainz count and all-time top artists.
-    async fn profile_live(&self, lb_name: &str) -> Result<Out> {
-        let (total, top, pin) = tokio::join!(
+    /// A Discord user's avatar (ListenBrainz has no profile pictures), or their default one. `None` when Discord
+    /// doesn't answer in time: the card goes out without it.
+    async fn avatar(&self, discord_id: i64) -> Option<String> {
+        let id = discord_id as u64;
+        let user = async { anyhow::Ok(self.http.user(Id::new(id)).await?.model().await?) };
+        let user = tokio::time::timeout(std::time::Duration::from_secs(2), user).await.ok()?
+            .inspect_err(|e| tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "avatar skipped")).ok()?;
+        Some(avatar_url(id, user.avatar))
+    }
+
+    /// `,profile rob` for someone who isn't on the bot: their ListenBrainz count, top artists and top tracks.
+    async fn profile_live(&self, ctx: &Ctx, lb_name: &str, days: Option<i64>) -> Result<Out> {
+        let (range, label) = lb_range(days);
+        let (total, artists, tracks, pin) = tokio::join!(
             self.outsider(lb_name),
-            self.ingest.lb.top_stats(lb_name, "artists", "all_time", 3),
+            self.ingest.lb.top_stats(lb_name, "artists", range, PROFILE_TOP as i64),
+            self.ingest.lb.top_stats(lb_name, "recordings", range, PROFILE_TOP as i64),
             self.ingest.lb.current_pin(lb_name),
         );
         let total = match total? {
@@ -876,22 +957,25 @@ impl Bot {
             Err(e) => return Ok(e.into()),
         };
         let mut lines = vec![bold_count(total, "play")];
-        if let Ok(top) = top.inspect_err(|e| tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "outsider top artists skipped"))
-            && !top.is_empty()
-        {
-            let list: Vec<String> = top.iter().map(|(_, artist, n)| format!("**{}** ({})", escape(artist), count(*n, "play"))).collect();
-            lines.push(format!("\n**Top artists**\n{}", list.join(", ")));
-        }
         if let Ok(Some(pin)) = pin {
             lines.push(format_pin_line(&pin));
         }
-        let e = EmbedBuilder::new()
+        let mut e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Profile · {lb_name}")).url(crate::lb::profile_url(lb_name)))
+            .title(format!("Profile · {lb_name}"))
+            .url(crate::lb::profile_url(lb_name))
             .description(lines.join("\n"))
-            .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {lb_name}")))
-            .build();
-        Ok(with_note(e, Some(OUTSIDER_STATS_NOTE)).into())
+            .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {lb_name}")));
+        for (kind, top) in [(Kind::Artist, artists), (Kind::Track, tracks)] {
+            let top = top.inspect_err(|e| tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "outsider top list skipped")).unwrap_or_default();
+            let lines = top.iter().map(|(title, artist, n)| {
+                let name = if kind == Kind::Artist { artist.clone() } else { format!("{artist} - {title}") };
+                format!("**{}** · {}", list_name(&escape(&name)), count(*n, "play"))
+            }).collect();
+            e = e.field(top_field(kind, label, lines, "No ListenBrainz stats for this period right now."));
+        }
+        let menu = profile_menu(ctx.discord_id, lb_name, days);
+        Ok(Out { embed: with_note(e.build(), Some(OUTSIDER_STATS_NOTE)), components: vec![menu], files: Vec::new() })
     }
 
     /// `,loved` / `,hated` — public ListenBrainz love/hate recording feedback.
@@ -1357,6 +1441,14 @@ mod tests {
     }
 
     #[test]
+    fn avatar_urls() {
+        let hash = |s: &str| Some(ImageHash::parse(s.as_bytes()).unwrap());
+        assert_eq!(avatar_url(7, hash("b0e09d6697b11e9c79a89e5e3756ddee")), "https://cdn.discordapp.com/avatars/7/b0e09d6697b11e9c79a89e5e3756ddee.png?size=256");
+        assert_eq!(avatar_url(7, hash("a_b0e09d6697b11e9c79a89e5e3756ddee")), "https://cdn.discordapp.com/avatars/7/a_b0e09d6697b11e9c79a89e5e3756ddee.gif?size=256");
+        assert_eq!(avatar_url(8 << 22, None), "https://cdn.discordapp.com/embed/avatars/2.png");
+    }
+
+    #[test]
     fn custom_ids_roundtrip() {
         assert_eq!(parse_np_wk("npwk:42"), Some(42));
         assert_eq!(parse_np_wk("other:42"), None);
@@ -1513,7 +1605,19 @@ mod tests {
         // Windowed server top, top list, profile, and creative commands all succeed.
         assert!(bot.top_list(&ctx, &u1, Kind::Artist, "week").await?.embed.description.is_some());
         assert!(bot.server_top(&ctx, Kind::Artist, "week").await?.embed.description.unwrap().contains(&a_name));
-        assert!(bot.profile(&ctx, &u1, "").await?.embed.description.unwrap().contains("35"));
+        let profile = bot.profile(&ctx, &u1, "").await?.embed;
+        assert!(profile.description.unwrap().contains("35"));
+        assert_eq!(profile.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Top artists (all time)", "Top tracks (all time)"]);
+        assert!(profile.fields[1].value.contains("Hit Song") && profile.fields[1].value.contains("35"));
+        // A period narrows the lists, not the summary; the menu carries the target for its rerun.
+        let day = bot.profile(&ctx, &u1, &format!("<@{d2}> 1d")).await?;
+        assert!(day.embed.description.as_ref().unwrap().contains("31"));
+        let tracks = &day.embed.fields[1].value;
+        assert!(tracks.contains("Other Song") && !tracks.contains("31 plays"), "{tracks}");
+        twilight_validate::message::components(&day.card(), true)?;
+        let [Component::ActionRow(row)] = day.components.as_slice() else { panic!() };
+        let Component::SelectMenu(menu) = &row.components[0] else { panic!() };
+        assert_eq!(parse_profile_select(&menu.custom_id), Some((d1, format!("<@{d2}>").as_str())));
         assert!(bot.persona_cmd(&ctx, &u1, "").await?.embed.description.unwrap().contains("Night Owl"));
         assert!(bot.sessions_cmd(&ctx, &u1, "").await?.embed.description.unwrap().contains("total sessions"));
         assert!(bot.loyalty_cmd(&ctx, &u1, "").await?.embed.description.unwrap().contains("Ride-or-die"));

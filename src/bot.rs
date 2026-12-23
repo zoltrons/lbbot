@@ -431,7 +431,7 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .option(SubCommandBuilder::new("artist", "Your plays for an artist").option(query("Artist")).option(period()))
             .option(SubCommandBuilder::new("album", "Your plays for an album").option(query("Artist - Album")).option(period()))
             .build(),
-        cmd("profile", "Listening profile summary").option(target_user()).option(lb_user()).build(),
+        cmd("profile", "Listening profile with top artists and tracks").option(period()).option(target_user()).option(lb_user()).build(),
         cmd("feedback", "Loved or hated tracks")
             .option(StringBuilder::new("kind", "Loved or hated").required(false).choices([("Loved ❤️", "loved"), ("Hated 💔", "hated")]))
             .option(target_user())
@@ -596,7 +596,7 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
 }
 
 /// Slash values are words the text parser (`stats::period`) reads.
-const PERIOD_CHOICES: [(&str, &str); 6] =
+pub(crate) const PERIOD_CHOICES: [(&str, &str); 6] =
     [("Weekly", "week"), ("Monthly", "month"), ("Quarterly", "quarter"), ("Half-yearly", "half"), ("Yearly", "year"), ("All time", "all")];
 /// Period choices for comparison commands (`/comebacks`, `/movers`) that require a bounded window.
 const BOUNDED_PERIOD_CHOICES: [(&str, &str); 5] =
@@ -731,7 +731,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
             let period = string_in(opts, "time-period").unwrap_or_else(|| "all".into());
             Some(Cmd::Plays { kind, list: None, query, period })
         }
-        "profile" => Some(Cmd::Profile { arg: user_and_lb(&data.options) }),
+        "profile" => Some(Cmd::Profile { arg: period_and_user_in(&data.options) }),
         "feedback" => Some(Cmd::Feedback {
             score: if string("kind").as_deref() == Some("hated") { -1 } else { 1 },
             arg: user_and_lb(&data.options),
@@ -1271,6 +1271,13 @@ impl Bot {
                 }
                 if let Some((owner, target_user_id, kind, days, page)) = crate::social::parse_top_button(&data.custom_id) {
                     return self.redraw(i, &ctx, owner, TURN_PAGES, self.top_turn(&ctx, target_user_id, kind, days, page)).await;
+                }
+                if let Some((owner, target)) = crate::social::parse_profile_select(&data.custom_id) {
+                    let Some(period) = data.values.first().filter(|v| crate::stats::period(v).is_some()) else {
+                        return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
+                    };
+                    let cmd = Cmd::Profile { arg: format!("{target} {period}") };
+                    return self.redraw(i, &ctx, owner, "change the period", self.run(&ctx, cmd)).await;
                 }
                 if let Some((owner, target_user_id, page)) = crate::social::parse_crowns_button(&data.custom_id) {
                     return self.redraw(i, &ctx, owner, TURN_PAGES, self.crowns_turn(&ctx, target_user_id, page)).await;
@@ -3702,6 +3709,7 @@ pub(crate) mod tests {
             CommandDataOption { name: "user".into(), value: CommandOptionValue::User(Id::new(42)) },
         ]);
         assert_eq!(parse_slash(&data("plays", vec![("total", total)])), parse_text("total", "<@42> month"));
+        assert_eq!(parse_slash(&data("profile", vec![("time-period", s("month")), ("lb-user", s("rob"))])), parse_text("profile", "rob month"));
         assert_eq!(parse_text("ap", "period:week"), Some(Cmd::Plays {
             kind: Kind::Artist, list: None, query: None, period: "week".into(),
         }));
@@ -3960,7 +3968,7 @@ pub(crate) mod tests {
         for (custom_id, value) in [
             (format!("rm:confirm:{o}"), ""), (format!("rm:cancel:{o}"), ""), (format!("priv:{o}"), ""), (format!("deltok:{o}"), ""),
             (format!("help:{o}"), "stats"), (format!("wkp:{o}:a:1:1:0:0"), ""), (format!("top:{o}:{id}:a:7:0:0"), ""),
-            (format!("crp:{o}:{id}:0:0"), ""), (format!("ns:{o}:a:1"), "1"), (format!("fls:{o}:0"), "g"),
+            (format!("crp:{o}:{id}:0:0"), ""), (format!("ns:{o}:a:1"), "1"), (format!("fls:{o}:0"), "g"), (format!("prf:{o}:"), "month"),
             (format!("flp:{o}:g:0:0:0"), ""), (format!("ov:{o}:1:0:0"), ""), (format!("ch:{o}:0:a:3x3:7:1:0:0:0"), ""),
         ] {
             let sent = press(stranger, custom_id.clone(), value).await?;
@@ -3968,6 +3976,15 @@ pub(crate) mod tests {
         }
         let untouched = db.user(id).await?;
         assert!(untouched.lb_token.is_some() && !db.is_private(id).await?, "a stranger's press changed the account");
+
+        // A picked period comes back selected, with its lists. In between, the avatar is asked for (here in vain).
+        bot.ingest.mark_recent(id);
+        let sent = press(owner, format!("prf:{o}:"), "month").await?;
+        let card: serde_json::Value = serde_json::from_str(sent.last().unwrap())?;
+        assert!(sent.len() == 3 && sent[0].contains(r#""type":6"#) && sent[2].contains("Top tracks"), "{sent:?}");
+        let menu = &card["components"][0]["components"].as_array().unwrap().last().unwrap()["components"][0];
+        let picked: Vec<_> = menu["options"].as_array().unwrap().iter().filter(|o| o["default"] == true).map(|o| &o["value"]).collect();
+        assert_eq!(picked, ["month"]);
 
         // The owner's press is acknowledged, then the card is replaced.
         let sent = press(owner, format!("priv:{o}"), "").await?;
