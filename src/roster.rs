@@ -447,8 +447,8 @@ mod tests {
         for guild in [live, joined, left] {
             db.set_prefix(guild, "!").await?;
         }
-        let user = db.upsert_user(384, "left-while-offline", "tok").await?;
-        db.add_members(left_member_only, &[(384, "Member".into())]).await?;
+        let user = db.upsert_user(91376, "left-while-offline", "tok").await?;
+        db.add_members(left_member_only, &[(91376, "Member".into())]).await?;
         bot.guild_names.write().unwrap().insert(joined, "Joined after READY".into());
         // Other tests' servers are in the list too, so only these four are checked and forgotten.
         let departed = bot.departed_guilds(&HashSet::from([live])).await?;

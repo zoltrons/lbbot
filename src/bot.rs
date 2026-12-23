@@ -3352,7 +3352,7 @@ pub(crate) mod tests {
 
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
-        let ctx = Ctx { received: Instant::now(), discord_id: 407, guild: None, name: "Saved chart".into() };
+        let ctx = Ctx { received: Instant::now(), discord_id: 91377, guild: None, name: "Saved chart".into() };
         let id = db.upsert_user(ctx.discord_id, "saved-chart", "token").await?;
         let entries = db.intern(&[Listen {
             listened_at: 100.0,
@@ -3469,7 +3469,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let bot = crate::meta::tests::bot(db.clone(), lb);
-        let ctx = Ctx { received: Instant::now(), discord_id: 9142, guild: None, name: "Restarted".into() };
+        let ctx = Ctx { received: Instant::now(), discord_id: 91378, guild: None, name: "Restarted".into() };
         let id = db.upsert_user_opt(ctx.discord_id, "cut-off-import", "tok", true).await?;
         let hash = db.user(id).await?.discord_hash;
         // An export that failed before the restart is gone, and ListenBrainz isn't asked for another one unasked.

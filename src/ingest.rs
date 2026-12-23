@@ -1747,7 +1747,7 @@ mod tests {
     async fn failed_export_stops_without_creating_another_export() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let failed = &[(200, 20, r#"{"export_id":42,"status":"failed"}"#)];
-        let (db, ingest, id, _, server, task) = retrying_import(&url, failed, 106, std::time::Duration::ZERO).await?;
+        let (db, ingest, id, _, server, task) = retrying_import(&url, failed, 91381, std::time::Duration::ZERO).await?;
         let error = task.await?.unwrap_err();
         assert!(super::failure_reason(&error).unwrap().contains("export failed"));
         assert!(ingest.import_status(id).is_none());
@@ -1760,7 +1760,7 @@ mod tests {
     #[tokio::test]
     async fn failed_import_is_retried_until_listenbrainz_refuses_the_token() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let (db, ingest, id, _, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 103, std::time::Duration::ZERO).await?;
+        let (db, ingest, id, _, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 91382, std::time::Duration::ZERO).await?;
         let error = task.await?.unwrap_err();
         assert!(super::failure_reason(&error).unwrap().contains("rejected the token"));
         assert!(ingest.import_status(id).is_none());
@@ -1774,7 +1774,7 @@ mod tests {
     async fn retry_waits_for_whoever_holds_the_claim() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         // A wait long enough that the test surely takes the claim first, even on a loaded machine.
-        let (db, ingest, id, hash, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 104, std::time::Duration::from_secs(1)).await?;
+        let (db, ingest, id, hash, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 91383, std::time::Duration::from_secs(1)).await?;
         let held = take_freed_claim(&ingest, hash).await;
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!task.is_finished(), "the retry gave up instead of waiting for the claim");
@@ -1792,7 +1792,7 @@ mod tests {
     async fn deleting_the_account_ends_the_retry_wait() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let expired = &[(200, 20, r#"{"export_id":42,"status":"completed","available_until":"2000-01-01T00:00:00Z"}"#)];
-        let (db, ingest, id, hash, server, task) = retrying_import(&url, expired, 105, std::time::Duration::from_secs(600)).await?;
+        let (db, ingest, id, hash, server, task) = retrying_import(&url, expired, 91384, std::time::Duration::from_secs(600)).await?;
         // `/remove` during the 10-minute wait: the claim is free, and the import stops without telling anyone.
         let removing = take_freed_claim(&ingest, hash).await;
         db.delete_user(id).await?;
