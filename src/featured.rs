@@ -186,6 +186,22 @@ where
     None
 }
 
+/// Fetches candidate albums for the selected mode, falling back to recent listens when stats return empty (LB-2057/LB-2110).
+async fn fetch_featured_albums(lb: &crate::lb::Lb, user: &str, mode: i32) -> Result<(usize, &'static str, Vec<crate::lb::FeaturedAlbum>)> {
+    let mut mode_idx = (mode as usize) % MODES.len();
+    let (range, mut mode_name) = MODES[mode_idx];
+    let mut albums = lb.featured_albums(user, range).await?;
+    if albums.is_empty() && range.is_some() {
+        let recent_albums = lb.featured_albums(user, None).await?;
+        if !recent_albums.is_empty() {
+            albums = recent_albums;
+            mode_idx = 0;
+            mode_name = MODES[0].1;
+        }
+    }
+    Ok((mode_idx, mode_name, albums))
+}
+
 /// Sets a new avatar and returns its "Album - Artist", or `None` when no user had a new album with a cover.
 async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Option<String>> {
     // shortcut: no automatic check for explicit covers (fmbot keeps a hand-made list too); the owner blocks them.
@@ -200,10 +216,8 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
             return Ok(None);
         };
         tried.push(user_id);
-        let mode_idx = (mode as usize) % MODES.len();
-        let (range, mode_name) = MODES[mode_idx];
-        let albums = match ingest.lb.featured_albums(&user, range).await {
-            Ok(albums) => albums,
+        let (mode_idx, mode_name, albums) = match fetch_featured_albums(&ingest.lb, &user, mode).await {
+            Ok(v) => v,
             Err(error) => {
                 tracing::warn!(%user, error = %crate::bot::redacted(error.as_ref()), "featured album lookup failed");
                 continue;
@@ -549,6 +563,20 @@ mod tests {
         assert_eq!(parse_log_button("flp:42:u:5:0:0"), Some((42, FeaturedView::User, 5, 0)));
         assert_eq!(parse_log_button("flp:42:u:5:0"), None);
         assert_eq!(parse_log_button("flp:42:u:5:0:0:extra"), None);
+    }
+
+    #[tokio::test]
+    async fn featured_falls_back_to_recent_listens_when_stats_are_empty() -> Result<()> {
+        const RECENT: &str = r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"Radiohead","release_name":"OK Computer","track_name":"Airbag","mbid_mapping":{"caa_release_mbid":"11111111-1111-4000-8000-000000000002","caa_id":1,"release_group_mbid":"11111111-1111-4000-8000-000000000001"}}}]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(204, 20, ""), (200, 19, RECENT)]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
+        let (mode_idx, mode_name, albums) = fetch_featured_albums(&lb, "rob", 1).await?;
+        assert_eq!((mode_idx, mode_name), (0, "Recent listens"));
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].album, "OK Computer");
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert!(paths[0].contains("/stats/user/rob/release-groups") && paths[1].contains("/user/rob/listens"));
+        Ok(())
     }
 
     #[tokio::test]

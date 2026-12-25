@@ -164,6 +164,8 @@ pub struct Ingest {
     /// A failed full import is tried this many more times, this far apart, before the user hears it failed.
     /// Off in tests, whose fake servers answer one attempt.
     retry: (u32, Duration),
+    /// Per-refresh fetch deadlines: `(command, scheduled)`. Overridden in slow-fetch tests so they don't sleep 15s.
+    fetch_limits: (Duration, Duration),
 }
 
 /// Removes the user from the busy set when the work ends.
@@ -177,7 +179,7 @@ impl Drop for BusyGuard {
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new(), progress: Mutex::default(), interrupted: Mutex::default(), retry: (if cfg!(test) { 0 } else { 2 }, Duration::from_secs(10 * 60)) })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new(), progress: Mutex::default(), interrupted: Mutex::default(), retry: (if cfg!(test) { 0 } else { 2 }, Duration::from_secs(10 * 60)), fetch_limits: (COMMAND_FETCH_LIMIT, SCHEDULED_FETCH_LIMIT) })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -263,8 +265,9 @@ impl Ingest {
                     // the wait within seconds, freeing its notification for a new `/login`.
                     drop(guard);
                     let wake = tokio::time::Instant::now() + self.retry.1;
+                    let poll = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(10) };
                     while tokio::time::Instant::now() < wake {
-                        tokio::time::sleep_until(wake.min(tokio::time::Instant::now() + Duration::from_secs(10))).await;
+                        tokio::time::sleep_until(wake.min(tokio::time::Instant::now() + poll)).await;
                         if matches!(self.db.user(user_id).await, Err(ref e) if account_gone(e)) {
                             self.progress.lock().unwrap().remove(&user_id);
                             return Ok(None);
@@ -555,8 +558,8 @@ impl Ingest {
         }
         let Some(fresh) = self.db.indexed_account(user).await? else { return Ok(Refresh::Skipped) };
         let limit = match prio {
-            Prio::Command => COMMAND_FETCH_LIMIT,
-            Prio::Background => SCHEDULED_FETCH_LIMIT,
+            Prio::Command => self.fetch_limits.0,
+            Prio::Background => self.fetch_limits.1,
         };
         self.refresh_until(&fresh, prio, tokio::time::Instant::now() + limit).await
     }
@@ -1449,7 +1452,12 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let (lb_timeout, cmd_limit, bg_limit) = match prio {
+            // Outside a quick pass, `refresh_for_command` waits 2s, so the command fetch must stay open past 2s.
+            super::Prio::Command => (std::time::Duration::from_secs(4), std::time::Duration::from_millis(2500), std::time::Duration::from_millis(450)),
+            super::Prio::Background => (std::time::Duration::from_millis(350), std::time::Duration::from_millis(2500), std::time::Duration::from_millis(450)),
+        };
+        let lb = crate::lb::Lb::with_timeout(&format!("http://{}", listener.local_addr()?), String::new(), lb_timeout);
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await?;
             let mut request = [0; 1024];
@@ -1462,17 +1470,18 @@ mod tests {
         let id = db.upsert_user(discord, &format!("slow-refresh-{discord}"), "token").await?;
         db.finish_index(id).await?;
         let user = db.user(id).await?;
-        let ingest = super::Ingest::new(db.clone(), lb);
+        let mut ingest = super::Ingest::new(db.clone(), lb);
+        std::sync::Arc::get_mut(&mut ingest).unwrap().fetch_limits = (cmd_limit, bg_limit);
         if prio == super::Prio::Command {
             ingest.refresh_for_command(&user).await?;
             assert!(ingest.is_busy(user.discord_hash), "command returns before the fetch deadline");
         } else {
             let result = tokio::time::timeout(
-                super::SCHEDULED_FETCH_LIMIT + std::time::Duration::from_secs(2), ingest.update(&user, prio),
+                bg_limit + std::time::Duration::from_secs(2), ingest.update(&user, prio),
             ).await?;
             assert!(matches!(result?, super::Refresh::TimedOut { added: 0, last_failure: Some(crate::lb::RequestFailure::Transport) }));
         }
-        tokio::time::timeout(super::COMMAND_FETCH_LIMIT, server).await???;
+        tokio::time::timeout(cmd_limit + std::time::Duration::from_secs(2), server).await???;
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while ingest.is_busy(user.discord_hash) {
                 tokio::task::yield_now().await;
@@ -1774,9 +1783,9 @@ mod tests {
     async fn retry_waits_for_whoever_holds_the_claim() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         // A wait long enough that the test surely takes the claim first, even on a loaded machine.
-        let (db, ingest, id, hash, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 91383, std::time::Duration::from_secs(1)).await?;
+        let (db, ingest, id, hash, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 91383, std::time::Duration::from_millis(200)).await?;
         let held = take_freed_claim(&ingest, hash).await;
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         assert!(!task.is_finished(), "the retry gave up instead of waiting for the claim");
         assert!(ingest.import_status(id).unwrap().contains("trying again"));
         drop(held);

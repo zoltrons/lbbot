@@ -222,11 +222,12 @@ impl Bot {
         if prompt.is_empty() {
             return Ok(reply("Give an LB Radio prompt, e.g. `,radio artist:Radiohead` or `,radio tag:shoegaze`.").into());
         }
-        let mode = match mode {
-            "easy" | "medium" | "hard" => mode,
+        let mode: &'static str = match mode {
+            "medium" => "medium",
+            "hard" => "hard",
             _ => "easy",
         };
-        let radio = self.ingest.lb.lb_radio(prompt, mode).await?;
+        let (radio, mode_label) = fetch_radio(&self.ingest.lb, prompt, mode).await?;
         if radio.tracks.is_empty() {
             let note = radio.feedback.first().map(|s| format!("\n{}", escape(&crate::draw::clip(s, 300)))).unwrap_or_default();
             return Ok(reply(format!("LB Radio returned no tracks for `{}`.{note}", escape(&crate::draw::clip(prompt, 120)))).into());
@@ -244,7 +245,7 @@ impl Bot {
             .color(COLOR)
             .title(format!("📻 {}", escape(&crate::draw::clip(&radio.title, 200))))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("LB Radio ({mode}) · {}", count(radio.tracks.len(), "track"))))
+            .footer(EmbedFooterBuilder::new(format!("LB Radio ({mode_label}) · {}", count(radio.tracks.len(), "track"))))
             .build();
         Ok(e.into())
     }
@@ -385,6 +386,22 @@ fn country_label(iso3: &str) -> &str {
     iso3_info(iso3).map_or(iso3, |(_, name)| name)
 }
 
+/// Fetches LB Radio tracks, falling back from `hard` to `medium` when `hard` returns empty or a non-outage error (LB-2112).
+async fn fetch_radio(lb: &crate::lb::Lb, prompt: &str, mode: &'static str) -> Result<(crate::lb::RadioPlaylist, &'static str)> {
+    let first = lb.lb_radio(prompt, mode).await;
+    let should_fallback = match &first {
+        Ok(r) => r.tracks.is_empty(),
+        Err(e) => !crate::lb::unavailable(e),
+    };
+    if mode == "hard" && should_fallback
+        && let Ok(fallback) = lb.lb_radio(prompt, "medium").await
+        && !fallback.tracks.is_empty()
+    {
+        return Ok((fallback, "hard → medium"));
+    }
+    Ok((first?, mode))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +445,35 @@ mod tests {
         assert_eq!(colored[0].release_name, "EP5");
         assert_eq!(colored[0].rgb, [235, 116, 59]);
         assert_eq!(server.await?.len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_radio_falls_back_from_hard_to_medium_when_hard_fails_or_empty() -> Result<()> {
+        const EMPTY: &str = r#"{"payload":{"jspf":{"playlist":{"title":"Empty","track":[]}},"feedback":["No tracks"]}}"#;
+        const MEDIUM: &str = r#"{"payload":{"jspf":{"playlist":{"title":"Tag radio","track":[{"title":"Track","creator":"Artist","identifier":["https://musicbrainz.org/recording/5da64f24-f9a1-4800-aaee-000000000809"]}]}},"feedback":[]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[
+            (400, 20, r#"{"error":"not enough similar tags"}"#),
+            (200, 19, MEDIUM),
+            (200, 18, EMPTY),
+            (200, 17, MEDIUM),
+        ]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
+        let (radio, label) = fetch_radio(&lb, "tag:raretag", "hard").await?;
+        assert_eq!(label, "hard → medium");
+        assert_eq!(radio.tracks.len(), 1);
+        let (radio2, label2) = fetch_radio(&lb, "tag:raretag", "hard").await?;
+        assert_eq!(label2, "hard → medium");
+        assert_eq!(radio2.tracks.len(), 1);
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert!(paths[0].contains("mode=hard") && paths[1].contains("mode=medium"));
+        assert!(paths[2].contains("mode=hard") && paths[3].contains("mode=medium"));
+        // Service outages (503) must not double-retry by falling back to medium.
+        let (addr, server) = crate::lb::tests::fake_lb(&[(503, 20, r#"{"error":"down"}"#); 5]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
+        assert!(fetch_radio(&lb, "tag:raretag", "hard").await.is_err());
+        let outage_paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert!(outage_paths.iter().all(|p| p.contains("mode=hard")), "outage must not fall back: {outage_paths:?}");
         Ok(())
     }
 }

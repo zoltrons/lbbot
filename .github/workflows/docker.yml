@@ -18,66 +18,271 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
+    name: test
+    permissions:
+      actions: write
+      contents: read
     runs-on: ubuntu-24.04-arm
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: test
-        ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    timeout-minutes: 15
+    env:
+      # Line tables keep file:line backtraces on panics while cutting debuginfo ~3x
+      # (smaller rust-cache restore/save and faster codegen + linking).
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: &src-checkout |
+            /*
+            !/docs/
+            !/site/
+          sparse-checkout-cone-mode: false
+
+      # Overlap Postgres startup and mold install with rust-toolchain + rust-cache + compile
+      # instead of a `services:` container blocking every step before checkout.
+      - name: Start Postgres in background
+        run: |
+          (
+            set +e
+            docker run -d --rm --name test-pg -p 5432:5432 \
+              -e POSTGRES_PASSWORD=test \
+              postgres:17-alpine \
+              -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+              for _ in $(seq 120); do
+                docker exec test-pg pg_isready -U postgres >/dev/null 2>&1 && { echo 0 > "$RUNNER_TEMP/pg-status"; exit 0; }
+                sleep 0.5
+              done
+              echo 1 > "$RUNNER_TEMP/pg-status"
+            else
+              echo "$rc" > "$RUNNER_TEMP/pg-status"
+            fi
+          ) > "$RUNNER_TEMP/pg.log" 2>&1 < /dev/null &
+
+      - name: Install mold in background
+        run: &install-mold |
+          (
+            set +e
+            update() {
+              sudo apt-get update -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            }
+            { update || { sleep 5 && update; }; } &&
+              sudo apt-get install -y --no-install-recommends mold
+            echo "$?" > "$RUNNER_TEMP/mold-status"
+          ) > "$RUNNER_TEMP/mold.log" 2>&1 < /dev/null &
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+        with:
+          # Only main saves the cache so PRs don't spend time uploading or evicting main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Resolve Rust toolchain id
+        id: rustc
+        run: &rustc-id echo "id=$(rustc -Vv | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      # Rolling incremental CGU cache on top of rust-cache's deps: lets rustc reuse unchanged CGUs across commits.
+      - name: Restore incremental cache
+        id: inc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/debug/incremental
+          key: rust-inc-test-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rust-inc-test-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-${{ hashFiles('Cargo.lock') }}-
+            rust-inc-test-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-
+
+      - name: Wait for mold
+        run: &wait-mold |
+          for _ in $(seq 120); do test -s "$RUNNER_TEMP/mold-status" && break; sleep 0.5; done
+          if [ "$(cat "$RUNNER_TEMP/mold-status" 2>/dev/null)" != "0" ]; then
+            cat "$RUNNER_TEMP/mold.log"
+            exit 1
+          fi
+
+      - name: Compile tests
         env:
+          CARGO_INCREMENTAL: "1"
+        run: |
+          touch -d '10 seconds ago' "$RUNNER_TEMP/build-start"
+          cargo test --locked --no-run
+
+      - name: Wait for Postgres
+        run: |
+          for _ in $(seq 120); do test -s "$RUNNER_TEMP/pg-status" && break; sleep 0.5; done
+          if [ "$(cat "$RUNNER_TEMP/pg-status" 2>/dev/null)" != "0" ]; then
+            cat "$RUNNER_TEMP/pg.log"
+            exit 1
+          fi
+
+      - name: Run tests
+        run: cargo test --locked -- --test-threads=16
+        env:
+          CARGO_INCREMENTAL: "1"
           TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
 
-  # The release binary, built where rust-cache keeps dependencies between runs (BuildKit cache mounts don't
-  # survive CI). Bookworm so its glibc matches the distroless runtime.
+      - name: Prune stale incremental sessions
+        if: github.ref == 'refs/heads/main' && steps.inc-cache.outputs.cache-hit != 'true'
+        run: find target/debug/incremental -maxdepth 1 -mindepth 1 -type d ! -newer "$RUNNER_TEMP/build-start" -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Save incremental cache
+        if: github.ref == 'refs/heads/main' && steps.inc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/debug/incremental
+          key: ${{ steps.inc-cache.outputs.cache-primary-key }}
+
+      # Keep only the latest incremental cache per job so rolling caches don't crowd the 10 GB repo quota.
+      - name: Delete previous incremental caches
+        if: github.ref == 'refs/heads/main' && steps.inc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: rust-inc-test-${{ runner.arch }}-
+          KEEP: ${{ steps.inc-cache.outputs.cache-primary-key }}
+        run: &delete-old-inc-caches |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/caches?key=${PREFIX}&per_page=100" \
+            --jq ".actions_caches[] | select(.key != \"${KEEP}\") | .id" |
+            xargs -r -n1 -I{} gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/{}"
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f test-pg >/dev/null 2>&1 || true
+
+  # Built directly on ubuntu-24.04-arm (glibc 2.39 <= Debian 13 distroless's 2.41), avoiding the
+  # ~20s rust:1-bookworm container startup while keeping rust-cache between runs.
   bin:
+    name: bin
+    permissions:
+      actions: write
+      contents: read
     runs-on: ubuntu-24.04-arm
-    container: rust:1-bookworm
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: *src-checkout
+          sparse-checkout-cone-mode: false
+
       # The same sources were built before (e.g. a Dockerfile- or workflow-only push): reuse that binary.
       - id: bin-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: lbbot
-          key: lbbot-${{ hashFiles('src/**', 'migrations/**', 'assets/**', 'Cargo.toml', 'Cargo.lock') }}
+          key: lbbot-trixie-${{ hashFiles('src/**', 'migrations/**', 'assets/**', 'Cargo.toml', 'Cargo.lock') }}
+
+      - name: Install mold in background
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        run: *install-mold
+
+      - if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
       - if: steps.bin-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
-      - if: steps.bin-cache.outputs.cache-hit != 'true'
-        run: cargo build --release --locked && cp target/release/lbbot lbbot
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Resolve Rust toolchain id
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        id: rustc
+        run: *rustc-id
+
+      - name: Restore incremental cache
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        id: inc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/release/incremental
+          key: rust-inc-bin-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rust-inc-bin-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-${{ hashFiles('Cargo.lock') }}-
+            rust-inc-bin-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-
+
+      - name: Wait for mold
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        run: *wait-mold
+
+      - name: Build release binary
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: |
+          touch -d '10 seconds ago' "$RUNNER_TEMP/build-start"
+          cargo build --release --locked && cp target/release/lbbot lbbot
+
+      # Upload before saving caches so the overlapping `image` job can package right away.
       - uses: actions/upload-artifact@v4
         with:
           name: lbbot
           path: lbbot
           retention-days: 1
+          overwrite: true
 
+      - name: Prune stale incremental sessions
+        if: steps.bin-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && steps.inc-cache.outputs.cache-hit != 'true'
+        run: find target/release/incremental -maxdepth 1 -mindepth 1 -type d ! -newer "$RUNNER_TEMP/build-start" -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Save incremental cache
+        if: steps.bin-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && steps.inc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/release/incremental
+          key: ${{ steps.inc-cache.outputs.cache-primary-key }}
+
+      - name: Delete previous incremental caches
+        if: steps.bin-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && steps.inc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: rust-inc-bin-${{ runner.arch }}-
+          KEEP: ${{ steps.inc-cache.outputs.cache-primary-key }}
+        run: *delete-old-inc-caches
+
+      - if: steps.bin-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: lbbot
+          key: ${{ steps.bin-cache.outputs.cache-primary-key }}
+
+  # Starts alongside `test` and `bin` (instead of waiting via `needs`) so runner boot, Buildx setup,
+  # registry login, and the `runtime-base` layer all overlap compilation and tests.
   image:
-    needs: [test, bin]
+    name: image
     permissions:
+      actions: read
       contents: read
       packages: write
-    # Native arm64 runner: building Rust under QEMU emulation is very slow.
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
         with:
-          name: lbbot
+          sparse-checkout: |
+            /Dockerfile
+            /.dockerignore
+          sparse-checkout-cone-mode: false
+
       - uses: docker/setup-buildx-action@v3
+
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -86,6 +291,70 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha
             type=semver,pattern={{version}}
+
+      # Warm distroless + fonts into BuildKit while `test` and `bin` run. Only this static base
+      # goes to GHA cache so we never re-upload the changing `lbbot` binary layer.
+      - name: Warm runtime base
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          target: runtime-base
+          push: false
+          cache-from: type=gha,scope=runtime-base
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=runtime-base,mode=max' || '' }}
+
+      # Polls `test` and the `lbbot` artifact in this attempt instead of `needs: [test, bin]`.
+      # Keeps extending the wait while upstream jobs are still running; fails fast on failure or missing jobs.
+      - name: Wait for test and bin
+        timeout-minutes: 22
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = { ...context.repo, run_id: context.runId, per_page: 100 };
+            const attempt_number = Number(process.env.GITHUB_RUN_ATTEMPT || '1');
+            let giveUpAt = Date.now() + 2 * 60_000;
+            while (Date.now() < giveUpAt) {
+              try {
+                const jobs = await github.paginate(
+                  github.rest.actions.listJobsForWorkflowRunAttempt,
+                  { ...run, attempt_number },
+                );
+                const testJob = jobs.find(({ name }) => name === 'test');
+                const binJob = jobs.find(({ name }) => name === 'bin');
+                for (const [label, job] of [['test', testJob], ['bin', binJob]]) {
+                  if (job?.conclusion && job.conclusion !== 'success') {
+                    return core.setFailed(`Upstream job '${label}' ended with '${job.conclusion}'.`);
+                  }
+                }
+                if ((testJob && !testJob.conclusion) || (binJob && !binJob.conclusion)) {
+                  giveUpAt = Date.now() + 2 * 60_000;
+                }
+                if (testJob?.conclusion === 'success' && binJob?.started_at) {
+                  const { data } = await github.rest.actions.listWorkflowRunArtifacts({ ...run, name: 'lbbot' });
+                  const artifact = data.artifacts
+                    .filter((a) => !a.expired && a.created_at >= binJob.started_at)
+                    .sort((a, b) => b.id - a.id)[0];
+                  if (artifact) {
+                    core.info(`test passed and lbbot artifact (id ${artifact.id}) is ready.`);
+                    return;
+                  }
+                }
+              } catch (error) {
+                core.warning(`Could not read this run's jobs or artifacts: ${error.message}`);
+              }
+              await new Promise((resolve) => setTimeout(resolve, 3_000));
+            }
+            core.setFailed('Timed out waiting for test and bin.');
+
+      # Passing github-token + run-id queries the same REST API polled above, avoiding artifact service lag.
+      - uses: actions/download-artifact@v4
+        with:
+          name: lbbot
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          repository: ${{ github.repository }}
+
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -94,5 +363,4 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=runtime-base

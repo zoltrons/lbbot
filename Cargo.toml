@@ -43,10 +43,8 @@ zeroize = "1.9.2"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 twilight-validate = "0.18.0"
 
-# Measured Dec 2026 (clean, stripped, M1): 39.3 MB without LTO, 39.8 MB with thin LTO, 28.0 MB with fat LTO
-# and one codegen unit, for a build about 3 minutes longer. No panic = "abort": a panicking command must only
-# end its own task, not the bot.
+# Fat LTO + codegen-units = 1 saves ~11 MB (39.3 -> 28.0 MB) at the cost of a single-threaded ~5.5 min
+# CI build on every push. Default parallel codegen keeps release builds fast and incremental-friendly;
+# no panic = "abort" so a panicking command only ends its own task, not the bot.
 [profile.release]
-lto = "fat"
-codegen-units = 1
 strip = true

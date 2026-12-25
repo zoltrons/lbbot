@@ -17,6 +17,16 @@ use crate::names::{lookup_artist_matches, uuid};
 const API: &str = "https://api.listenbrainz.org";
 pub const PAGE: usize = 1000;
 
+/// Exponential backoff for retries; tiny in tests so outage suites don't spend minutes sleeping.
+fn retry_backoff(attempt: u32) -> Duration {
+    if cfg!(test) { Duration::from_millis(15 << attempt) } else { Duration::from_secs(2u64 << attempt) }
+}
+
+/// Pause after an uncertain probe failure or bot-check HTML page.
+fn cooldown(secs: u64) -> Duration {
+    if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(secs) }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ImageFetchError {
     #[error("{0}")]
@@ -288,6 +298,16 @@ impl Quota {
         self.reset = self.reset.max(reset);
     }
 
+    fn bot_check_cooldown(&mut self, until: Instant) {
+        if self.remaining == Some(0) {
+            self.reset = self.reset.max(until);
+        } else {
+            self.remaining = Some(0);
+            self.probes = 0;
+            self.reset = until;
+        }
+    }
+
     fn release_probe(&mut self, window: u64, retry_at: Instant) -> bool {
         if self.window != window || self.remaining.is_some() || self.probes == 0 {
             return false;
@@ -339,7 +359,7 @@ impl Drop for ProbeGuard<'_> {
     fn drop(&mut self) {
         if self.armed
             && let Ok(mut gate) = self.gate.lock()
-            && gate.release_probe(self.window, Instant::now() + Duration::from_secs(1))
+            && gate.release_probe(self.window, Instant::now() + cooldown(1))
         {
             self.changed.notify_waiters();
         }
@@ -483,11 +503,15 @@ impl Lb {
     }
 
     pub(crate) fn with_base(base: &str, service_token: String) -> Self {
+        Self::with_timeout(base, service_token, Duration::from_secs(12))
+    }
+
+    pub(crate) fn with_timeout(base: &str, service_token: String, timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
             // MusicBrainz asks for a contact address in the User-Agent.
             .user_agent(concat!("lbbot/", env!("CARGO_PKG_VERSION"), " ( https://github.com/zoltrons/lbbot )"))
             // Keep default request timeout under the 15s scheduled refresh budget so hung calls record a transport failure.
-            .timeout(Duration::from_secs(12))
+            .timeout(timeout)
             .dns_resolver(PublicDns)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
@@ -588,7 +612,7 @@ impl Lb {
                             Duration::ZERO
                         } else {
                             // The server may have received the request even though no headers came back.
-                            Duration::from_secs(1)
+                            cooldown(1)
                         };
                         if self.gate.lock().unwrap().release_probe(window, retry_at) {
                             self.quota_changed.notify_waiters();
@@ -598,7 +622,7 @@ impl Lb {
                         return Err(e.into());
                     }
                     tracing::warn!(timeout = e.is_timeout(), connect = e.is_connect(), "listenbrainz request failed, retrying");
-                    tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
+                    tokio::time::sleep(retry_backoff(attempt)).await;
                     continue;
                 }
             };
@@ -626,7 +650,7 @@ impl Lb {
             self.quota_changed.notify_waiters();
             match status {
                 s if s.is_server_error() && attempt + 1 < attempts => {
-                    tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
+                    tokio::time::sleep(retry_backoff(attempt)).await;
                     continue;
                 }
                 _ => return Ok(resp),
@@ -689,7 +713,9 @@ impl Lb {
                 Err(_) if status.is_success() && attempt < 3 => {
                     *last_failure = Some(RequestFailure::Transport);
                     tracing::warn!(%status, content_type, attempt, "listenbrainz returned non-json (bot check page?), retrying");
-                    tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
+                    self.gate.lock().unwrap().bot_check_cooldown(Instant::now() + cooldown(2));
+                    self.quota_changed.notify_waiters();
+                    tokio::time::sleep(retry_backoff(attempt)).await;
                 }
                 Err(e) => {
                     *last_failure = Some(RequestFailure::Transport);
@@ -1068,6 +1094,9 @@ impl Lb {
 
     /// Length and first release of up to 1000 recordings, by id. Recordings LB doesn't know are left out.
     pub async fn recording_facts(&self, mbids: &[&str]) -> Result<HashMap<String, RecordingFacts>> {
+        if mbids.is_empty() {
+            return Ok(HashMap::new());
+        }
         let req = self
             .with_auth(self.http.post(self.url(&["1", "metadata", "recording", ""], &[])), None)
             .json(&serde_json::json!({ "recording_mbids": mbids, "inc": "release" }));
@@ -1078,22 +1107,25 @@ impl Lb {
     /// LB-wide `(listeners, listens)` of up to 1000 artists or recordings (`entity`: "artist", "recording"), by id.
     /// Ids LB has no stats for yet are left out.
     pub async fn popularity(&self, entity: &str, mbids: &[&str]) -> Result<HashMap<String, (i64, i64)>> {
+        if mbids.is_empty() {
+            return Ok(HashMap::new());
+        }
         let key = format!("{entity}_mbid");
         let req = self.with_auth(self.http.post(self.url(&["1", "popularity", entity], &[])), None)
             .json(&serde_json::json!({ format!("{key}s"): mbids }));
         let body = self.json(req, Prio::Command).await?;
         let rows = body.as_array().context("popularity: expected a result array")?;
-        anyhow::ensure!(rows.len() == mbids.len(), "popularity: unexpected number of results");
+        let requested: HashMap<String, &str> = mbids.iter().map(|&id| (id.to_ascii_lowercase(), id)).collect();
         let mut counts = HashMap::new();
-        for (row, expected) in rows.iter().zip(mbids) {
-            let id = row[&key].as_str().context("popularity: missing MBID")?;
-            anyhow::ensure!(id.eq_ignore_ascii_case(expected), "popularity: unexpected MBID");
+        for row in rows {
+            let id = row[&key].as_str().context("popularity: missing MBID")?.to_ascii_lowercase();
+            let &caller_id = requested.get(&id).context("popularity: unexpected MBID")?;
             match (row.get("total_user_count"), row.get("total_listen_count")) {
                 (Some(Value::Null), Some(Value::Null)) => {}
                 (Some(users), Some(listens)) => {
                     let users = users.as_i64().filter(|n| *n >= 0).context("popularity: invalid user count")?;
                     let listens = listens.as_i64().filter(|n| *n >= 0).context("popularity: invalid listen count")?;
-                    counts.insert(id.to_ascii_lowercase(), (users, listens));
+                    counts.insert(caller_id.to_owned(), (users, listens));
                 }
                 _ => bail!("popularity: missing counts"),
             }
@@ -1281,7 +1313,8 @@ impl Lb {
             return Ok(e.export_id);
         }
         anyhow::ensure!(!list.iter().any(pending), "a date-ranged ListenBrainz export is already pending");
-        let req = self.req(Method::POST, &["1", "export", ""], Some(token));
+        let req = self.req(Method::POST, &["1", "export", ""], Some(token))
+            .header(reqwest::header::ACCEPT, "application/json");
         // A lost response can hide a successfully queued job. Check the list before sending another POST.
         for attempt in 0..3 {
             let mut failure = None;
@@ -1302,7 +1335,7 @@ impl Lb {
                         _ => true,
                     };
                     if attempt < 2 && retry {
-                        tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                        tokio::time::sleep(retry_backoff(attempt)).await;
                     }
                     if let Some(e) = self.exports(token).await?.into_iter().find(|e| {
                         full(e) && (pending(e) || (e.status == "completed" && !list.iter().any(|old| old.export_id == e.export_id)))
@@ -1327,7 +1360,9 @@ impl Lb {
     /// Streams the archive to a file without holding it in memory.
     pub async fn download_export(&self, token: &str, id: i64, file: &mut tokio::fs::File) -> Result<()> {
         let id = id.to_string();
-        let req = self.req(Method::GET, &["1", "export", &id, "download"], Some(token)).timeout(Duration::from_secs(1800));
+        let req = self.req(Method::GET, &["1", "export", &id, "download"], Some(token))
+            .header(reqwest::header::ACCEPT, "application/zip")
+            .timeout(Duration::from_secs(1800));
         let mut resp = self.send_with_attempts(req, Prio::Background, &mut None, 1).await?.error_for_status().map_err(reqwest::Error::without_url)?;
         let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("")
             .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -2132,7 +2167,7 @@ pub(crate) mod tests {
         });
         first_arrived.await?;
         assert!(first.await?.is_err());
-        tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), lb.listen_count("after", super::Prio::Command)).await??, 5);
         server.await??;
         Ok(())
@@ -2494,6 +2529,80 @@ pub(crate) mod tests {
         let accepts = server.await??;
         assert!(accepts[0].to_ascii_lowercase().contains("application/json"), "got: {:?}", accepts[0]);
         assert!(!accepts[1].to_ascii_lowercase().contains("application/json"), "page_photo must not send Accept: application/json: {:?}", accepts[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn bot_check_cooldown_pauses_requests_without_shortening_429() {
+        let now = tokio::time::Instant::now();
+        let mut q = super::Quota::new(now);
+        let (w, probe) = q.reserve(now, super::Prio::Command).expect("probe");
+        q.observe(w, 25, now + std::time::Duration::from_secs(10), probe);
+        let short = now + std::time::Duration::from_secs(2);
+        q.bot_check_cooldown(short);
+        assert!(q.reserve(now + std::time::Duration::from_secs(1), super::Prio::Command).is_none());
+        assert!(q.reserve(short, super::Prio::Command).is_some(), "probe resumes after short cooldown");
+        // An active 429 window must never be shortened by a bot-check cooldown.
+        let long = now + std::time::Duration::from_secs(30);
+        q.rate_limited(long);
+        q.bot_check_cooldown(now + std::time::Duration::from_secs(5));
+        assert!(q.reserve(now + std::time::Duration::from_secs(10), super::Prio::Command).is_none());
+        assert!(q.reserve(long, super::Prio::Command).is_some());
+    }
+
+    #[tokio::test]
+    async fn popularity_and_facts_guard_empty_and_tolerate_partial_or_reordered_rows() -> anyhow::Result<()> {
+        const POP: &str = r#"[{"recording_mbid":"bb","total_listen_count":50,"total_user_count":5}]"#;
+        let (addr, server) = fake_lb(&[(200, 10, POP)]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        // Empty slices return immediately with zero HTTP requests.
+        assert!(lb.popularity("recording", &[]).await?.is_empty());
+        assert!(lb.recording_facts(&[]).await?.is_empty());
+        // Missing "aa" and out-of-order uppercase "BB" still parse and keep caller casing.
+        let pop = lb.popularity("recording", &["aa", "BB"]).await?;
+        assert_eq!(pop, std::collections::HashMap::from([("BB".to_owned(), (5, 50))]));
+        assert_eq!(server.await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_create_and_download_send_expected_accept_headers() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), "svc".into());
+        let server = tokio::spawn(async move {
+            let mut headers = Vec::new();
+            let responses = [
+                ("application/json", b"[]".as_slice()),
+                ("application/json", br#"{"export_id":9,"status":"waiting"}"#.as_slice()),
+                ("application/zip", b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_slice()),
+            ];
+            for (ct, body) in responses {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await?;
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let accept = req.lines().find(|l| l.to_ascii_lowercase().starts_with("accept:")).unwrap_or("").to_owned();
+                headers.push(accept.to_ascii_lowercase());
+                sock.write_all(format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\nx-ratelimit-remaining: 20\r\nx-ratelimit-reset-in: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len(),
+                ).as_bytes()).await?;
+                sock.write_all(body).await?;
+            }
+            anyhow::Ok(headers)
+        });
+        assert_eq!(lb.export("tok", None).await?, 9);
+        let path = std::env::temp_dir().join(format!("lbbot-export-test-{}.zip", std::process::id()));
+        let mut tmp = tokio::fs::File::create(&path).await?;
+        let download = lb.download_export("tok", 9, &mut tmp).await;
+        drop(tmp);
+        let _ = tokio::fs::remove_file(&path).await;
+        download?;
+        let headers = server.await??;
+        assert!(headers[1].contains("application/json"), "POST /1/export/ accept: {:?}", headers[1]);
+        assert!(headers[2].contains("application/zip"), "download accept: {:?}", headers[2]);
         Ok(())
     }
 }
