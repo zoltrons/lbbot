@@ -302,6 +302,7 @@ impl Quota {
         if self.remaining == Some(0) {
             self.reset = self.reset.max(until);
         } else {
+            self.window += 1;
             self.remaining = Some(0);
             self.probes = 0;
             self.reset = until;
@@ -1218,6 +1219,7 @@ impl Lb {
         let body = self.json(req, Prio::Command).await?;
         Ok(body.as_object().into_iter().flatten().filter_map(|(k, v)| {
             let title = v["recording"]["name"].as_str()?.trim().to_owned();
+            if title.is_empty() { return None; }
             let artist = v["artist"]["name"].as_str().unwrap_or("?").trim().to_owned();
             Some((k.to_ascii_lowercase(), (title, artist)))
         }).collect())
@@ -2540,6 +2542,8 @@ pub(crate) mod tests {
         q.observe(w, 25, now + std::time::Duration::from_secs(10), probe);
         let short = now + std::time::Duration::from_secs(2);
         q.bot_check_cooldown(short);
+        // A late response from the previous window must not extend the short cooldown to 10s.
+        q.observe(w, 25, now + std::time::Duration::from_secs(10), false);
         assert!(q.reserve(now + std::time::Duration::from_secs(1), super::Prio::Command).is_none());
         assert!(q.reserve(short, super::Prio::Command).is_some(), "probe resumes after short cooldown");
         // An active 429 window must never be shortened by a bot-check cooldown.

@@ -46,15 +46,6 @@ fn listen_line(title: &str, artist: &str, at: i64) -> String {
     format!("**{}** — {} · {}", escape(title), escape(artist), ago(at))
 }
 
-fn format_pin_line(pin: &crate::lb::PinnedRecording) -> String {
-    let track = crate::draw::clip(pin.track_name.as_deref().unwrap_or("Unknown track"), 90);
-    let artist = crate::draw::clip(pin.artist_name.as_deref().unwrap_or("Unknown artist"), 70);
-    let blurb = pin.blurb.as_deref()
-        .map(|b| format!("\n> {}", escape(&crate::draw::clip(&b.replace(['\n', '\r'], " "), 160))))
-        .unwrap_or_default();
-    format!("\n📌 **Pinned:** **{}** — {}{blurb}", escape(&track), escape(&artist))
-}
-
 /// The ListenBrainz stats range that covers `days` (`None` = all time), with its label.
 pub(crate) fn lb_range(days: Option<i64>) -> (&'static str, &'static str) {
     match days {
@@ -980,22 +971,16 @@ impl Bot {
 
     /// Resolves missing metadata on a single pinned recording (e.g. merged recording, LB-1461) before formatting.
     async fn format_resolved_pin(&self, pin: &crate::lb::PinnedRecording) -> String {
-        if (pin.track_name.is_none() || pin.artist_name.is_none())
-            && let Some(mbid) = pin.recording_mbid.as_deref()
-        {
-            let titles = resolve_missing_titles(&self.ingest.lb, [mbid]).await;
-            if let Some((t, a)) = titles.get(mbid) {
-                let mut resolved = pin.clone();
-                if resolved.track_name.is_none() && !t.is_empty() {
-                    resolved.track_name = Some(t.clone());
-                }
-                if resolved.artist_name.is_none() && !a.is_empty() && a != "?" {
-                    resolved.artist_name = Some(a.clone());
-                }
-                return format_pin_line(&resolved);
-            }
-        }
-        format_pin_line(pin)
+        let titles = if pin.track_name.is_none() || pin.artist_name.is_none() {
+            resolve_missing_titles(&self.ingest.lb, pin.recording_mbid.as_deref()).await
+        } else {
+            HashMap::new()
+        };
+        let (track, artist) = resolved_labels(pin.track_name.as_deref(), pin.artist_name.as_deref(), pin.recording_mbid.as_deref(), &titles);
+        let blurb = pin.blurb.as_deref()
+            .map(|b| format!("\n> {}", escape(&crate::draw::clip(&b.replace(['\n', '\r'], " "), 160))))
+            .unwrap_or_default();
+        format!("\n📌 **Pinned:** **{}** — {}{blurb}", escape(&track), escape(&artist))
     }
 
     /// `,loved` / `,hated` — public ListenBrainz love/hate recording feedback.
@@ -1020,17 +1005,7 @@ impl Bot {
             (f.track_name.is_none() || f.artist_name.is_none()).then_some(f.recording_mbid.as_deref()).flatten()
         })).await;
         let lines = items.iter().map(|f| {
-            let resolved = f.recording_mbid.as_deref().and_then(|id| titles.get(id));
-            let track = crate::draw::clip(
-                f.track_name.as_deref().or_else(|| resolved.map(|(t, _)| t.as_str())).unwrap_or("Unknown track"),
-                90,
-            );
-            let artist = crate::draw::clip(
-                f.artist_name.as_deref()
-                    .or_else(|| resolved.map(|(_, a)| a.as_str()).filter(|a| !a.is_empty() && *a != "?"))
-                    .unwrap_or("Unknown artist"),
-                70,
-            );
+            let (track, artist) = resolved_labels(f.track_name.as_deref(), f.artist_name.as_deref(), f.recording_mbid.as_deref(), &titles);
             let title = match f.recording_mbid.as_deref() {
                 Some(mbid) => format!("[{}]({})", link_text(&track), crate::lb::page_url("track", mbid)),
                 None => escape(&track),
@@ -1067,17 +1042,7 @@ impl Bot {
             (p.track_name.is_none() || p.artist_name.is_none()).then_some(p.recording_mbid.as_deref()).flatten()
         })).await;
         let lines = pins.iter().map(|p| {
-            let resolved = p.recording_mbid.as_deref().and_then(|id| titles.get(id));
-            let track = crate::draw::clip(
-                p.track_name.as_deref().or_else(|| resolved.map(|(t, _)| t.as_str())).unwrap_or("Unknown track"),
-                90,
-            );
-            let artist = crate::draw::clip(
-                p.artist_name.as_deref()
-                    .or_else(|| resolved.map(|(_, a)| a.as_str()).filter(|a| !a.is_empty() && *a != "?"))
-                    .unwrap_or("Unknown artist"),
-                70,
-            );
+            let (track, artist) = resolved_labels(p.track_name.as_deref(), p.artist_name.as_deref(), p.recording_mbid.as_deref(), &titles);
             let active = if p.pinned_until > current_ts { " *(pinned now)*" } else { "" };
             let blurb = p.blurb.as_deref()
                 .map(|b| format!("\n> {}", escape(&crate::draw::clip(&b.replace(['\n', '\r'], " "), 140))))
@@ -1488,6 +1453,22 @@ async fn resolve_missing_titles<'a>(
     lb.recording_titles(&unique).await.unwrap_or_default()
 }
 
+fn resolved_labels(
+    track: Option<&str>,
+    artist: Option<&str>,
+    mbid: Option<&str>,
+    titles: &HashMap<String, (String, String)>,
+) -> (String, String) {
+    let resolved = mbid.and_then(|id| titles.get(id));
+    let track = track
+        .or_else(|| resolved.map(|(t, _)| t.as_str()).filter(|t| !t.is_empty()))
+        .unwrap_or("Unknown track");
+    let artist = artist
+        .or_else(|| resolved.map(|(_, a)| a.as_str()).filter(|a| !a.is_empty() && *a != "?"))
+        .unwrap_or("Unknown artist");
+    (crate::draw::clip(track, 90), crate::draw::clip(artist, 70))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1702,14 +1683,16 @@ mod tests {
     #[tokio::test]
     async fn resolve_missing_titles_recovers_merged_feedback_metadata() -> Result<()> {
         let mbid = "df83a1f6-a893-45be-9e23-2beb888ab247";
-        const BODY: &str = r#"{"df83a1f6-a893-45be-9e23-2beb888ab247":{"recording":{"name":"Merged Song"},"artist":{"name":"Merged Artist"}}}"#;
+        let blank = "df83a1f6-a893-45be-9e23-2beb888ab248";
+        const BODY: &str = r#"{"df83a1f6-a893-45be-9e23-2beb888ab247":{"recording":{"name":"Merged Song"},"artist":{"name":"Merged Artist"}},"df83a1f6-a893-45be-9e23-2beb888ab248":{"recording":{"name":"  "},"artist":{"name":"?"}}}"#;
         let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, BODY)]).await;
         let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
         // Empty input issues zero requests.
         assert!(resolve_missing_titles(&lb, std::iter::empty::<&str>()).await.is_empty());
-        // Duplicate MBIDs are deduplicated into one request.
-        let titles = resolve_missing_titles(&lb, [mbid, mbid]).await;
-        assert_eq!(titles.get(mbid), Some(&("Merged Song".to_owned(), "Merged Artist".to_owned())));
+        // Duplicate MBIDs are deduplicated into one request; empty titles are dropped.
+        let titles = resolve_missing_titles(&lb, [mbid, mbid, blank]).await;
+        assert_eq!(resolved_labels(None, None, Some(mbid), &titles), ("Merged Song".into(), "Merged Artist".into()));
+        assert_eq!(resolved_labels(None, None, Some(blank), &titles), ("Unknown track".into(), "Unknown artist".into()));
         assert_eq!(server.await?.len(), 1);
         Ok(())
     }
