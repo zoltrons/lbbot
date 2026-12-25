@@ -640,12 +640,18 @@ impl Lb {
     }
 
     async fn json_tracking_failure(
-        &self, mut req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>,
+        &self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>,
     ) -> Result<Value> {
+        let mut req = req.header(reqwest::header::ACCEPT, "application/json");
         let mut fell_back = false;
         for attempt in 0..4u32 {
             let resp = self.send(req.try_clone().context("request not cloneable")?, prio, last_failure).await?;
             let status = resp.status();
+            let content_type = resp.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
             // If an opted-in user revoked their stored token on ListenBrainz, fall back once to `LB_TOKEN`
             // for non-personal endpoints so read/stats/metadata commands keep working seamlessly.
             if status == StatusCode::UNAUTHORIZED
@@ -682,7 +688,7 @@ impl Lb {
                 // HTML with an error status (502 etc.) was already retried in `send`, so it isn't retried here.
                 Err(_) if status.is_success() && attempt < 3 => {
                     *last_failure = Some(RequestFailure::Transport);
-                    tracing::warn!(%status, attempt, "listenbrainz returned non-json (bot check page?), retrying");
+                    tracing::warn!(%status, content_type, attempt, "listenbrainz returned non-json (bot check page?), retrying");
                     tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
                 }
                 Err(e) => {
@@ -979,6 +985,9 @@ impl Lb {
         let url = Url::parse(page)?;
         anyhow::ensure!(cfg!(test) || is_public_url(&url), "blocked artist page {page}");
         let resp = timed(self.http.get(url)).await?;
+        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             bail!("artist page {page}: {}", resp.status());
         }
@@ -2455,5 +2464,36 @@ pub(crate) mod tests {
         assert_eq!(super::safe_https_url("javascript:alert(1)"), None);
         assert_eq!(super::safe_https_url("https://example.com/a) [evil](https://phish.test"), None);
         assert_eq!(super::safe_https_url("https://example.com/a\nnewline"), None);
+    }
+
+    #[tokio::test]
+    async fn json_requests_send_accept_json_and_page_photo_ignores_404() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), "svc-tok".into());
+        let server = tokio::spawn(async move {
+            let mut accepts = Vec::new();
+            for (status, body) in [(200u16, r#"{"payload":{"count":1}}"#), (404u16, "not found"), (410u16, "gone")] {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await?;
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let accept = req.lines().find(|l| l.to_ascii_lowercase().starts_with("accept:")).unwrap_or("").to_owned();
+                accepts.push(accept);
+                sock.write_all(format!(
+                    "HTTP/1.1 {status} X\r\nx-ratelimit-remaining: 20\r\nx-ratelimit-reset-in: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await?;
+            }
+            anyhow::Ok(accepts)
+        });
+        assert_eq!(lb.listen_count("alice", super::Prio::Command).await?, 1);
+        assert_eq!(lb.page_photo(&format!("http://{addr}/artist/1")).await?, None);
+        assert_eq!(lb.page_photo(&format!("http://{addr}/artist/2")).await?, None);
+        let accepts = server.await??;
+        assert!(accepts[0].to_ascii_lowercase().contains("application/json"), "got: {:?}", accepts[0]);
+        assert!(!accepts[1].to_ascii_lowercase().contains("application/json"), "page_photo must not send Accept: application/json: {:?}", accepts[1]);
+        Ok(())
     }
 }
