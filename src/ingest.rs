@@ -1317,7 +1317,8 @@ mod tests {
             let (mut socket, _) = listener.accept().await?;
             assert!(socket.read(&mut request).await? > 0);
             let body = r#"{"payload":{"count":0}}"#;
-            let headers = format!("HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 25\r\nX-RateLimit-Reset-In: 60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            // Background leaves `COMMAND_RESERVE` (8) slots for commands; 40 leaves 32 slots so all 5 users' 25 retries run without stalling on the gate.
+            let headers = format!("HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 40\r\nX-RateLimit-Reset-In: 60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             socket.write_all(headers.as_bytes()).await?;
             socket.write_all(body.as_bytes()).await?;
             drop(socket);
