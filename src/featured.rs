@@ -206,11 +206,24 @@ async fn fetch_featured_albums(lb: &crate::lb::Lb, user: &str, mode: i32) -> Res
 const AVATAR_MIN_EDGE: u32 = 256;
 const AVATAR_MAX_EDGE: u32 = 512;
 
-/// Stamps the F1 ListenBrainz badge (tight `#EC6544` pill with thin `#1E1F22` outline at bottom-center)
-/// onto a center-cropped square copy of the cover and returns a PNG data URI for Discord.
+/// Pre-cropped 512x512 iridescent glass bubble on pure black, composited with `Screen` blend mode.
+const BUBBLE_JPG: &[u8] = include_bytes!("../assets/bubble.jpg");
+
+fn bubble_overlay() -> &'static resvg::tiny_skia::Pixmap {
+    static OVERLAY: std::sync::OnceLock<Arc<crate::covers::CoverImage>> = std::sync::OnceLock::new();
+    &OVERLAY
+        .get_or_init(|| {
+            let decoded = crate::draw::decode_cover("image/jpeg", BUBBLE_JPG).expect("bundled bubble.jpg must decode");
+            crate::covers::CoverImage::new(decoded, AVATAR_MAX_EDGE)
+        })
+        .pixels
+}
+
+/// Frames a center-cropped square copy of the cover inside the iridescent glass bubble
+/// and returns a PNG data URI for Discord.
 fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
     use base64::Engine;
-    use resvg::tiny_skia::{Color, Pixmap, Transform};
+    use resvg::tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 
     let decoded = crate::draw::decode_cover(kind, bytes)?;
     let tile = crate::covers::CoverImage::new(decoded, AVATAR_MAX_EDGE);
@@ -218,20 +231,40 @@ fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
     let size = src_edge.clamp(AVATAR_MIN_EDGE, AVATAR_MAX_EDGE);
 
     let mut canvas = Pixmap::new(size, size).ok_or_else(|| anyhow::anyhow!("avatar canvas allocation failed"))?;
-    canvas.fill(Color::from_rgba8(0x1E, 0x1F, 0x22, 0xFF));
-    let scale = size as f32 / src_edge as f32;
-    canvas.draw_pixmap(0, 0, tile.pixels.as_ref(), &crate::covers::COVER_PAINT, Transform::from_scale(scale, scale), None);
+    canvas.fill(Color::from_rgba8(0x0C, 0x0C, 0x10, 0xFF));
 
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 128 128">
-  <rect x="44" y="92" width="40" height="24" rx="12" fill="#1e1f22"/>
-  <rect x="46.5" y="94.5" width="35" height="19" rx="9.5" fill="#ec6544"/>
-  <text x="64" y="109.5" text-anchor="middle" font-size="16" font-weight="800" fill="#ffffff" font-family="{}, {}" letter-spacing="0.3">LB</text>
-</svg>"##,
-        crate::draw::DISPLAY,
-        crate::draw::FALLBACK,
+    let inset = size as f32 * 0.04;
+    let cover_scale = (size as f32 * 0.92) / src_edge as f32;
+    canvas.draw_pixmap(
+        0,
+        0,
+        tile.pixels.as_ref(),
+        &crate::covers::COVER_PAINT,
+        Transform::from_scale(cover_scale, cover_scale).post_translate(inset, inset),
+        None,
     );
-    crate::draw::paint(&svg, &mut canvas.as_mut())?;
+
+    // Subtle spherical edge vignette so the cover curves into the glass rim (and light covers keep a clean edge).
+    let shade = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100">
+  <defs>
+    <radialGradient id="s" cx="48%" cy="46%" r="52%">
+      <stop offset="56%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="84%" stop-color="#000000" stop-opacity="0.38"/>
+      <stop offset="96%" stop-color="#000000" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#0c0c10" stop-opacity="1"/>
+    </radialGradient>
+  </defs>
+  <rect width="100" height="100" fill="url(#s)"/>
+</svg>"##,
+    );
+    crate::draw::paint(&shade, &mut canvas.as_mut())?;
+
+    let bubble = bubble_overlay();
+    let bubble_scale = size as f32 / bubble.width() as f32;
+    let paint = PixmapPaint { opacity: 0.96, blend_mode: BlendMode::Screen, quality: FilterQuality::Bilinear };
+    canvas.draw_pixmap(0, 0, bubble.as_ref(), &paint, Transform::from_scale(bubble_scale, bubble_scale), None);
+
     let png = crate::draw::encode_opaque_png(canvas)?;
     Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png)))
 }
@@ -605,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn badge_avatar_crops_squares_and_stamps_f1_pill() -> Result<()> {
+    fn badge_avatar_crops_squares_and_frames_with_bubble() -> Result<()> {
         use base64::Engine;
         let mut src = resvg::tiny_skia::Pixmap::new(1000, 800).unwrap();
         src.fill(resvg::tiny_skia::Color::from_rgba8(20, 40, 80, 255));
@@ -617,31 +650,24 @@ mod tests {
         let out = crate::draw::decode_png(&out_bytes, AVATAR_MAX_EDGE)?;
         assert_eq!((out.width(), out.height()), (AVATAR_MAX_EDGE, AVATAR_MAX_EDGE));
 
-        // Top-center preserves the album cover color (within JPEG rounding).
-        let cover_px = out.pixel(AVATAR_MAX_EDGE / 2, 50).unwrap();
-        assert!([(cover_px.red(), 20), (cover_px.green(), 40), (cover_px.blue(), 80)].iter().all(|&(got, want)| got.abs_diff(want) <= 3), "{cover_px:?}");
+        // Center preserves the album cover color (bubble interior is black; Screen with black is identity).
+        let center_px = out.pixel(AVATAR_MAX_EDGE / 2, AVATAR_MAX_EDGE / 2).unwrap();
+        assert!(
+            [(center_px.red(), 20), (center_px.green(), 40), (center_px.blue(), 80)].iter().all(|&(got, want)| got.abs_diff(want) <= 5),
+            "{center_px:?}"
+        );
 
-        // Pill interior contains Ember Orange (#EC6544), white `LB` letters, and `#1E1F22` outline.
-        let (mut orange, mut white, mut outline) = (0usize, 0usize, 0usize);
-        let (x0, x1) = (44 * AVATAR_MAX_EDGE / 128, 84 * AVATAR_MAX_EDGE / 128);
-        let (y0, y1) = (92 * AVATAR_MAX_EDGE / 128, 116 * AVATAR_MAX_EDGE / 128);
-        for y in y0..y1 {
-            for x in x0..x1 {
+        // Specular glass highlights from bubble.jpg lift brightness well above the dark cover.
+        let bright = (0..AVATAR_MAX_EDGE)
+            .flat_map(|y| (0..AVATAR_MAX_EDGE).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
                 let p = out.pixel(x, y).unwrap();
-                if (p.red(), p.green(), p.blue()) == (0xEC, 0x65, 0x44) {
-                    orange += 1;
-                } else if p.red() > 240 && p.green() > 240 && p.blue() > 240 {
-                    white += 1;
-                } else if (p.red(), p.green(), p.blue()) == (0x1E, 0x1F, 0x22) {
-                    outline += 1;
-                }
-            }
-        }
-        assert!(orange > 200, "expected orange pill pixels, got {orange}");
-        assert!(white > 50, "expected white LB text pixels, got {white}");
-        assert!(outline > 100, "expected dark pill outline pixels, got {outline}");
+                p.red() > 160 || p.green() > 160 || p.blue() > 160
+            })
+            .count();
+        assert!(bright > 2_000, "expected glossy bubble highlights, got {bright}");
 
-        // Tiny covers upscale cleanly to AVATAR_MIN_EDGE so the badge stays readable.
+        // Tiny covers upscale cleanly to AVATAR_MIN_EDGE so the bubble stays sharp.
         let mut tiny = resvg::tiny_skia::Pixmap::new(64, 64).unwrap();
         tiny.fill(resvg::tiny_skia::Color::from_rgba8(10, 10, 10, 255));
         let tiny_uri = badge_avatar("image/png", &crate::draw::encode_opaque_png(tiny)?)?;
