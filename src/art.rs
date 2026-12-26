@@ -235,6 +235,7 @@ impl Bot {
             }
             Kind::Track => {
                 let spotify_hint = mapping["spotify_album"].as_str().map(str::to_owned);
+                let spotify_track_hint = mapping["spotify_track"].as_str().map(str::to_owned);
                 // What the player said it played comes first: LB's track page can show another edition ("Violator" for
                 // "Violator | The 12" Singles"). With it, the page's release isn't asked for.
                 let played = match crate::lb::played_release_cover(&mapping) {
@@ -260,6 +261,9 @@ impl Bot {
                         mapping = looked_up;
                         if let Some(sp) = spotify_hint.as_deref() && mapping.is_object() {
                             mapping["spotify_album"] = Value::String(sp.to_owned());
+                        }
+                        if let Some(sp) = spotify_track_hint.as_deref() && mapping.is_object() {
+                            mapping["spotify_track"] = Value::String(sp.to_owned());
                         }
                     }
                 }
@@ -336,6 +340,15 @@ impl Bot {
             }
         }
         let spotify = mapping["spotify_album"].as_str().or(db_spotify.as_deref());
+        if spotify.is_none()
+            && let Some(track_id) = mapping["spotify_track"].as_str().filter(|s| !s.is_empty())
+        {
+            match self.ingest.lb.spotify_track_cover(track_id).await {
+                Ok(Some(url)) => return Some(url),
+                Ok(None) => {}
+                Err(e) => tracing::debug!(error = %crate::bot::redacted(e.as_ref()), "spotify track oembed failed"),
+            }
+        }
         crate::chart::resolve_fallback_cover(
             &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, album, None,
         ).await
@@ -354,7 +367,8 @@ fn card_name(kind: Kind, track: Option<&str>, album: Option<&str>, mapping: &Val
         Kind::Artist => String::new(),
         Kind::Album => album.unwrap_or_default().to_owned(),
         Kind::Track => {
-            let (spotify, release) = (mapping["spotify_album"].as_str().unwrap_or_default(), mapping["played_release"].as_str().unwrap_or_default());
+            let spotify = mapping["spotify_album"].as_str().or_else(|| mapping["spotify_track"].as_str()).unwrap_or_default();
+            let release = mapping["played_release"].as_str().unwrap_or_default();
             format!("{}\u{1f}{}\u{1f}{spotify}\u{1f}{release}", track.unwrap_or_default(), album.unwrap_or_default())
         }
     }
@@ -669,6 +683,9 @@ mod tests {
         // Albums and tracks don't use the id key.
         let (key, name) = art_keys(Kind::Album, "Eden", "Vertigo", &mapped);
         assert_eq!(key, name);
+        // Track cache keys distinguish listens carrying only `spotify_track`.
+        let with_track = serde_json::json!({"spotify_track": "4cOdK2wGLETKBW3PvgPWqT"});
+        assert_ne!(card_name(Kind::Track, Some("Song"), None, &with_track), card_name(Kind::Track, Some("Song"), None, &Value::Null));
     }
 
     #[tokio::test]

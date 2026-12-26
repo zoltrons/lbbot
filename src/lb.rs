@@ -116,6 +116,27 @@ pub struct CountryStat {
     pub listen_count: i64,
 }
 
+/// One row from `/1/stats/sitewide/{artists,release-groups,recordings}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SitewideItem {
+    pub name: String,
+    pub artist: Option<String>,
+    pub mbid: Option<String>,
+    pub listens: i64,
+    pub cover: Option<String>,
+}
+
+/// Global top listeners of an artist or release group from `/1/stats/{entity}/{mbid}/listeners`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityListeners {
+    pub name: String,
+    pub artist: Option<String>,
+    pub total_listens: i64,
+    pub total_users: i64,
+    pub cover: Option<String>,
+    pub listeners: Vec<(String, i64)>,
+}
+
 /// One created-for JSPF playlist summary from `/1/user/{u}/playlists/createdfor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistSummary {
@@ -167,6 +188,8 @@ pub struct TrackMetadata {
     /// The release the player sent, and Spotify's album id: hints for the album's digital release.
     pub release_mbid: Option<String>,
     pub spotify_album: Option<String>,
+    /// Spotify's id of the track (`additional_info.spotify_id` or Spotify `origin_url`): cover fallback via oEmbed.
+    pub spotify_track: Option<String>,
     /// Spotify's id of the main artist (Spotify listens): a fast photo for the artist card.
     pub spotify_artist: Option<String>,
     /// Public streaming/origin URL from the listen payload (`additional_info.origin_url`), used as a fallback link.
@@ -942,6 +965,11 @@ impl Lb {
         self.spotify_oembed("album", spotify_album).await
     }
 
+    /// Official track cover from Spotify's public oEmbed endpoint (for listens with `spotify_id` but no `spotify_album_id`).
+    pub async fn spotify_track_cover(&self, spotify_track: &str) -> Result<Option<String>> {
+        self.spotify_oembed("track", spotify_track).await
+    }
+
     /// An artist's Spotify photo at 640px (oEmbed gives 320px; the same image id comes in both sizes). Spotify's
     /// answer is under 1 KB, where an Apple Music page is about 600 KB.
     pub async fn spotify_artist_photo(&self, spotify_artist: &str) -> Result<Option<String>> {
@@ -1152,6 +1180,37 @@ impl Lb {
         Ok(body["feedback"].as_array().into_iter().flatten().map(parse_feedback_item).collect())
     }
 
+    /// All public love/hate feedback `(recording_mbid, score, created)` for a user, paginated without track metadata.
+    pub async fn all_feedback(&self, user: &str, prio: Prio) -> Result<Vec<(String, i16, i64)>> {
+        const FEEDBACK_PAGE: i64 = 100;
+        const MAX_FEEDBACK_PAGES: i64 = 50;
+        let mut out = Vec::new();
+        for page in 0..MAX_FEEDBACK_PAGES {
+            let offset = page * FEEDBACK_PAGE;
+            let req = self.req_query(
+                Method::GET,
+                &["1", "feedback", "user", user, "get-feedback"],
+                &[("count", FEEDBACK_PAGE), ("offset", offset)],
+                None,
+            );
+            let body = self.json(req, prio).await?;
+            let items = body["feedback"].as_array().map(Vec::as_slice).unwrap_or_default();
+            for item in items {
+                let score = item["score"].as_i64().unwrap_or(0);
+                if matches!(score, 1 | -1)
+                    && let Some(mbid) = uuid(&item["recording_mbid"])
+                {
+                    out.push((mbid, score as i16, item["created"].as_i64().unwrap_or(0)));
+                }
+            }
+            let total = body["total_count"].as_i64();
+            if (items.len() as i64) < FEEDBACK_PAGE || total.is_some_and(|t| offset + items.len() as i64 >= t) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Currently active pinned recording for a user (`None` when nothing is pinned).
     pub async fn current_pin(&self, user: &str) -> Result<Option<PinnedRecording>> {
         let req = self.req(Method::GET, &["1", user, "pins", "current"], None);
@@ -1200,6 +1259,110 @@ impl Lb {
         }).collect();
         rows.sort_by(|a, b| b.artist_count.cmp(&a.artist_count).then(b.listen_count.cmp(&a.listen_count)).then(a.country.cmp(&b.country)));
         Ok(rows)
+    }
+
+    /// Sitewide ListenBrainz top `artists`, `release-groups`, or `recordings` for `range`.
+    pub async fn sitewide_stats(&self, kind: &str, range: &str, count: i64) -> Result<Vec<SitewideItem>> {
+        let mut url = self.url(&["1", "stats", "sitewide", kind], &[("count", count.clamp(1, 100))]);
+        url.query_pairs_mut().append_pair("range", range);
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        let key = kind.replace('-', "_");
+        Ok(body["payload"][&key].as_array().into_iter().flatten().filter_map(|r| {
+            let (name, artist, mbid) = match kind {
+                "artists" => (
+                    r["artist_name"].as_str()?.trim().to_owned(),
+                    None,
+                    uuid(&r["artist_mbid"]),
+                ),
+                "release-groups" => (
+                    r["release_group_name"].as_str()?.trim().to_owned(),
+                    r["artist_name"].as_str().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                    uuid(&r["release_group_mbid"]),
+                ),
+                _ => (
+                    r["track_name"].as_str()?.trim().to_owned(),
+                    r["artist_name"].as_str().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                    uuid(&r["recording_mbid"]),
+                ),
+            };
+            if name.is_empty() { return None; }
+            Some(SitewideItem {
+                name,
+                artist,
+                mbid,
+                listens: r["listen_count"].as_i64().unwrap_or(0),
+                cover: cover_url(r),
+            })
+        }).collect())
+    }
+
+    /// Top ListenBrainz listeners for an `artist` or `release-group` MBID (`/1/stats/{entity}/{mbid}/listeners`).
+    pub async fn entity_listeners(&self, entity: &str, mbid: &str, range: &str) -> Result<Option<EntityListeners>> {
+        let mut url = self.url(&["1", "stats", entity, mbid, "listeners"], &[]);
+        url.query_pairs_mut().append_pair("range", range);
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        let p = &body["payload"];
+        if !p.is_object() {
+            return Ok(None);
+        }
+        let listeners: Vec<(String, i64)> = p["listeners"].as_array().into_iter().flatten().filter_map(|r| {
+            let user = r["user_name"].as_str()?.trim().to_owned();
+            let plays = r["listen_count"].as_i64().unwrap_or(0);
+            (!user.is_empty() && plays > 0).then_some((user, plays))
+        }).collect();
+        if listeners.is_empty() {
+            return Ok(None);
+        }
+        let (name, artist) = if entity == "release-group" {
+            (
+                p["release_group_name"].as_str().unwrap_or("").trim().to_owned(),
+                p["artist_name"].as_str().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            )
+        } else {
+            (p["artist_name"].as_str().unwrap_or("").trim().to_owned(), None)
+        };
+        Ok(Some(EntityListeners {
+            name,
+            artist,
+            total_listens: p["total_listen_count"].as_i64().unwrap_or(0),
+            total_users: p["total_user_count"].as_i64().unwrap_or(0),
+            cover: cover_url(p),
+            listeners,
+        }))
+    }
+
+    /// User's ListenBrainz genre totals aggregated across hours (`/1/stats/user/{u}/genre-activity`).
+    pub async fn genre_activity(&self, user: &str, range: &str) -> Result<Vec<(String, i64)>> {
+        let mut url = self.url(&["1", "stats", "user", user, "genre-activity"], &[]);
+        url.query_pairs_mut().append_pair("range", range);
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        let mut totals: HashMap<String, i64> = HashMap::new();
+        for row in body["payload"]["genre_activity"].as_array().into_iter().flatten() {
+            let Some(genre) = row["genre"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            let plays = row["listen_count"].as_i64().unwrap_or(0);
+            if plays > 0 {
+                *totals.entry(genre.to_owned()).or_default() += plays;
+            }
+        }
+        let mut rows: Vec<(String, i64)> = totals.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(rows)
+    }
+
+    /// User's ListenBrainz release-year totals (`/1/stats/user/{u}/era-activity`), sorted by year.
+    pub async fn era_activity(&self, user: &str, range: &str) -> Result<Vec<(i32, i64)>> {
+        let mut url = self.url(&["1", "stats", "user", user, "era-activity"], &[]);
+        url.query_pairs_mut().append_pair("range", range);
+        let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
+        let mut totals: std::collections::BTreeMap<i32, i64> = std::collections::BTreeMap::new();
+        for row in body["payload"]["era_activity"].as_array().into_iter().flatten() {
+            let Some(year) = row["year"].as_i64().and_then(|y| i32::try_from(y).ok()).filter(|&y| (1000..=2100).contains(&y)) else { continue };
+            let plays = row["listen_count"].as_i64().unwrap_or(0);
+            if plays > 0 {
+                *totals.entry(year).or_default() += plays;
+            }
+        }
+        Ok(totals.into_iter().collect())
     }
 
     /// Collaborative filtering recording recommendations (`/1/cf/recommendation/user/{u}/recording`).
@@ -1299,20 +1462,20 @@ impl Lb {
         Ok(serde_json::from_value(list)?)
     }
 
-    /// Reuse a pending full export, or create one for this import.
-    pub async fn export(&self, token: &str, resume_since: Option<i64>) -> Result<i64> {
+    /// Reuse a pending or fresh completed full export, or create a new one. Returns `(export_id, created_new)`.
+    pub async fn export(&self, token: &str, reuse_since: Option<i64>) -> Result<(i64, bool)> {
         let full = |e: &Export| e.start_time.is_none() && e.end_time.is_none();
         let pending = |e: &Export| matches!(e.status.as_str(), "waiting" | "in_progress");
         let list = self.exports(token).await?;
         if let Some(e) = list.iter().find(|e| full(e) && pending(e)) {
-            return Ok(e.export_id);
+            return Ok((e.export_id, false));
         }
-        if let Some(since) = resume_since
+        if let Some(since) = reuse_since
             && let Some(e) = list.iter().find(|e| full(e) && e.status == "completed"
                 && e.created.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t.as_second() >= since)
                 && e.available_until.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t > jiff::Timestamp::now()))
         {
-            return Ok(e.export_id);
+            return Ok((e.export_id, false));
         }
         anyhow::ensure!(!list.iter().any(pending), "a date-ranged ListenBrainz export is already pending");
         let req = self.req(Method::POST, &["1", "export", ""], Some(token))
@@ -1330,7 +1493,7 @@ impl Lb {
                 Ok::<Export, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }.await;
             match result {
-                Ok(created) => return Ok(created.export_id),
+                Ok(created) => return Ok((created.export_id, true)),
                 Err(error) => {
                     let retry = match failure {
                         Some(RequestFailure::Http(status)) => status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
@@ -1342,7 +1505,7 @@ impl Lb {
                     if let Some(e) = self.exports(token).await?.into_iter().find(|e| {
                         full(e) && (pending(e) || (e.status == "completed" && !list.iter().any(|old| old.export_id == e.export_id)))
                     }) {
-                        return Ok(e.export_id);
+                        return Ok((e.export_id, pending(&e)));
                     }
                     if attempt == 2 || !retry {
                         return Err(error);
@@ -2005,10 +2168,25 @@ pub(crate) mod tests {
         const PENDING: &str = r#"[{"export_id": 3, "status": "in_progress", "start_time": null, "end_time": null}]"#;
         let (addr, server) = fake_lb(&[(200, 10, COMPLETED), (200, 10, CREATED), (200, 10, PENDING)]).await;
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
-        assert_eq!(lb.export("t", None).await.unwrap(), 2);
-        assert_eq!(lb.export("t", None).await.unwrap(), 3);
+        assert_eq!(lb.export("t", None).await.unwrap(), (2, true));
+        assert_eq!(lb.export("t", None).await.unwrap(), (3, false));
         let paths: Vec<String> = server.await.unwrap().into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, ["/1/export/list", "/1/export/", "/1/export/list"]);
+    }
+
+    #[tokio::test]
+    async fn export_reuses_fresh_completed_unexpired_full_export() {
+        let now = jiff::Timestamp::now();
+        let fresh_created = (now - jiff::SignedDuration::from_hours(1)).to_string();
+        let future_expiry = (now + jiff::SignedDuration::from_hours(24)).to_string();
+        let body: &'static str = Box::leak(serde_json::json!([
+            {"export_id": 11, "status": "completed", "start_time": 100, "end_time": 200, "created": fresh_created, "available_until": future_expiry},
+            {"export_id": 12, "status": "completed", "start_time": null, "end_time": null, "created": fresh_created, "available_until": future_expiry},
+        ]).to_string().into_boxed_str());
+        let (addr, server) = fake_lb(Box::leak(Box::new([(200, 10, body)]))).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        assert_eq!(lb.export("t", Some(now.as_second() - 86_400)).await.unwrap(), (12, false));
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2040,7 +2218,7 @@ pub(crate) mod tests {
         const COMPLETE: &str = r#"[{"export_id":3,"status":"completed","start_time":null,"end_time":null}]"#;
         let (addr, server) = fake_lb(&[(200, 20, "[]"), (503, 19, "{}"), (200, 18, COMPLETE)]).await;
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
-        assert_eq!(lb.export("t", None).await.unwrap(), 3);
+        assert_eq!(lb.export("t", None).await.unwrap(), (3, false));
         let requests = server.await.unwrap();
         assert_eq!(requests.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["/1/export/list", "/1/export/", "/1/export/list"]);
     }
@@ -2597,7 +2775,7 @@ pub(crate) mod tests {
             }
             anyhow::Ok(headers)
         });
-        assert_eq!(lb.export("tok", None).await?, 9);
+        assert_eq!(lb.export("tok", None).await?, (9, true));
         let path = std::env::temp_dir().join(format!("lbbot-export-test-{}.zip", std::process::id()));
         let mut tmp = tokio::fs::File::create(&path).await?;
         let download = lb.download_export("tok", 9, &mut tmp).await;

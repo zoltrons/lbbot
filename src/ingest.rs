@@ -24,6 +24,12 @@ const REFRESH_TTL: Duration = Duration::from_secs(30);
 const COMMAND_FETCH_LIMIT: Duration = Duration::from_secs(5);
 const SCHEDULED_FETCH_LIMIT: Duration = Duration::from_secs(15);
 const MAX_INCREMENTAL_PAGES: usize = 10;
+/// ListenBrainz recommends direct `/listens` paging up to ~10 pages (10,000 listens) instead of queuing an export.
+const DIRECT_IMPORT_LIMIT: i64 = 10_000;
+/// Two extra pages cover boundary-second overlap when paging up to `DIRECT_IMPORT_LIMIT`.
+const DIRECT_IMPORT_MAX_PAGES: usize = MAX_INCREMENTAL_PAGES + 2;
+/// On initial `/login`, reuse an existing completed full export if it is at most this old.
+const FRESH_EXPORT_WINDOW_SECS: i64 = 24 * 3600;
 const EXPORT_POLL_BUDGET: Duration = Duration::from_secs(2 * 3600);
 const EXPORT_DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
 const EXPORT_VERIFICATION_BUDGET: Duration = Duration::from_secs(60);
@@ -254,7 +260,7 @@ impl Ingest {
         self.progress.lock().unwrap().insert(user_id, (Phase::Requesting, crate::hist::now()));
         let mut retries = 0;
         let result = loop {
-            let result = self.index(user_id, discord_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, force).await;
+            let result = self.index(user_id, discord_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, force, retries == 0).await;
             match result {
                 Err(e) if retries < self.retry.0 && !token_refused(&e) && !account_gone(&e) && !export_failed(&e) => {
                     retries += 1;
@@ -332,30 +338,37 @@ impl Ingest {
         Some(format!("Step: {}. Started <t:{started}:R>.", phase.describe()))
     }
 
-    async fn index(&self, user_id: i32, discord_id: Option<i64>, export_budget: Duration, verification_budget: Duration, force: bool) -> Result<Option<i32>> {
+    async fn index(
+        &self, user_id: i32, discord_id: Option<i64>, export_budget: Duration, verification_budget: Duration,
+        force: bool, first_attempt: bool,
+    ) -> Result<Option<i32>> {
         self.recent.invalidate(&user_id);
         let user = self.db.user(user_id).await?;
         if (!force && user.indexed) || user.lb_token.is_none() {
             return Ok(None);
         }
         let token = self.db.token_for_user(&user, discord_id)?.context("no token stored; run /login again")?;
+        if first_attempt && user.export_id.is_none() && user.export_requested_at.is_none()
+            && let Some(total) = self.try_direct_import(&user, verification_budget).await?
+        {
+            return Ok(Some(total));
+        }
         let export_deadline = tokio::time::Instant::now() + export_budget;
-        let export_id = match user.export_id {
-            Some(id) => id,
+        let (export_id, created_new) = match user.export_id {
+            Some(id) => (id, false),
             None => {
                 self.set_phase(user_id, Phase::Requesting);
                 self.db.begin_export_request(user_id).await?;
-                let id = tokio::time::timeout_at(export_deadline, self.lb.export(&token, user.export_requested_at))
+                let reuse_since = user.export_requested_at
+                    .or_else(|| (!force && first_attempt).then(|| crate::hist::now() - FRESH_EXPORT_WINDOW_SECS));
+                let (id, created_new) = tokio::time::timeout_at(export_deadline, self.lb.export(&token, reuse_since))
                     .await.context("export lookup or creation exceeded its deadline")??;
                 self.db.set_export_id(user_id, Some(id)).await?;
-                id
+                (id, created_new)
             }
         };
         self.set_phase(user_id, Phase::Preparing);
-        self.wait_export(
-            &token, export_id, user_id, user.export_id.is_none() && user.export_requested_at.is_none(),
-            export_deadline,
-        ).await?;
+        self.wait_export(&token, export_id, user_id, created_new, export_deadline).await?;
         self.set_phase(user_id, Phase::Queued);
         let _permit = self.heavy.acquire().await?;
         self.set_phase(user_id, Phase::Downloading);
@@ -391,6 +404,57 @@ impl Ingest {
         let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
         Db::write_feedback(&mut tx, user_id, &feedback).await?;
         Db::complete_import(&mut tx, user_id, verified_boundary).await?;
+        tx.commit().await?;
+        Ok(Some(total))
+    }
+
+    /// Imports small accounts (≤ `DIRECT_IMPORT_LIMIT` listens) directly via `/listens` + `/get-feedback` instead of
+    /// queuing an export archive. Returns `Ok(None)` to fall back to the Export API whenever the account is larger
+    /// or paging hits a boundary/page limit.
+    async fn try_direct_import(&self, user: &User, budget: Duration) -> Result<Option<i32>> {
+        let count = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+        if count > DIRECT_IMPORT_LIMIT {
+            return Ok(None);
+        }
+        self.set_phase(user.id, Phase::Queued);
+        let _permit = self.heavy.acquire().await?;
+        let deadline = tokio::time::Instant::now() + budget;
+        self.set_phase(user.id, Phase::Downloading);
+        let mut entries = if count == 0 {
+            Vec::new()
+        } else {
+            let (entries, complete) = self.read_pages(
+                &user.lb_name, 0, false, Prio::Background, Some(deadline), &mut None, DIRECT_IMPORT_MAX_PAGES,
+            ).await;
+            match complete {
+                Ok(true) => entries,
+                Ok(false) => return Ok(None),
+                Err(e) if e.is::<PagingLimit>() => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        };
+        entries.sort_by_key(|e| e.ts);
+        let feedback = match tokio::time::timeout_at(deadline, self.lb.all_feedback(&user.lb_name, Prio::Background)).await {
+            Ok(res) => res?,
+            Err(_) => return Ok(None),
+        };
+        self.set_phase(user.id, Phase::Verifying);
+        let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+        let verified_boundary = if after == count && entries.len() >= usize::try_from(after)? {
+            false
+        } else {
+            match tokio::time::timeout_at(deadline, self.verify_import(user, &mut entries)).await {
+                Ok(Ok(Some(verified))) => verified,
+                Ok(Ok(None)) => return Ok(None),
+                Ok(Err(e)) if e.is::<PagingLimit>() => return Ok(None),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        };
+        let mut tx = self.db.begin_import(user.id).await?;
+        let total = i32::try_from(Db::write_listens(&mut tx, user.id, entries, false).await?)?;
+        Db::write_feedback(&mut tx, user.id, &feedback).await?;
+        Db::complete_import(&mut tx, user.id, verified_boundary).await?;
         tx.commit().await?;
         Ok(Some(total))
     }
@@ -1824,7 +1888,10 @@ mod tests {
     #[tokio::test]
     async fn index_does_not_page_when_export_fails() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let (addr, server) = crate::lb::tests::fake_lb(&[(404, 20, "{}")]).await;
+        let (addr, server) = crate::lb::tests::fake_lb(&[
+            (200, 20, r#"{"payload":{"count":20000}}"#),
+            (404, 20, "{}"),
+        ]).await;
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(102, "export-failure", "token").await?;
         let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
@@ -1832,14 +1899,123 @@ mod tests {
         assert!(ingest.index_now(id, Some(102), guard).await.is_err());
         let user = db.user(id).await?;
         assert!(!user.indexed && user.lb_token.is_some());
-        assert_eq!(server.await?.len(), 1);
+        assert_eq!(server.await?.len(), 2);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_account_imports_directly_without_queuing_export() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let rec = "5da64f24-f9a1-4800-aaee-000000000911";
+        let listens: &'static str = Box::leak(serde_json::json!({
+            "payload": {"listens": [
+                {"listened_at": 200, "recording_msid": "m2", "track_metadata": {"artist_name": "Direct", "track_name": "Two"}},
+                {"listened_at": 100, "recording_msid": "m1", "track_metadata": {"artist_name": "Direct", "track_name": "One"}},
+            ]}
+        }).to_string().into_boxed_str());
+        let feedback: &'static str = Box::leak(serde_json::json!({
+            "count": 1, "offset": 0, "total_count": 1,
+            "feedback": [{"recording_mbid": rec, "score": 1, "created": 300}]
+        }).to_string().into_boxed_str());
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
+            (200, 20, r#"{"payload":{"count":2}}"#),
+            (200, 19, listens),
+            (200, 18, feedback),
+            (200, 17, r#"{"payload":{"count":2}}"#),
+        ]))).await;
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(109, "direct-small", "token").await?;
+        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        assert_eq!(ingest.index_now(id, Some(109), guard).await?, Some(2));
+        let user = db.user(id).await?;
+        assert!(user.indexed && user.listens == 2 && user.export_id.is_none() && user.lb_token.is_none());
+        assert_eq!(db.stored_feedback(id, rec).await?, Some(1));
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert!(!paths.iter().any(|p| p.contains("/export")), "small account must not touch export API: {paths:?}");
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broken_reused_export_requests_a_fresh_export_on_retry() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let created = jiff::Timestamp::now().to_string();
+        let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
+        let list: &'static str = Box::leak(serde_json::json!([{
+            "export_id": 99, "status": "completed", "created": created, "available_until": until
+        }]).to_string().into_boxed_str());
+        let status: &'static str = Box::leak(serde_json::json!({
+            "export_id": 99, "status": "completed", "available_until": until
+        }).to_string().into_boxed_str());
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
+            (200, 20, r#"{"payload":{"count":20000}}"#),
+            (200, 19, list),
+            (200, 18, status),
+            (404, 17, "{}"),
+            (404, 16, "{}"),
+            (200, 15, list),
+            (401, 14, r#"{"error":"invalid token"}"#),
+            (401, 13, r#"{"error":"invalid token"}"#),
+        ]))).await;
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(110, "reuse-retry", "token").await?;
+        let mut ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        std::sync::Arc::get_mut(&mut ingest).unwrap().retry = (2, std::time::Duration::ZERO);
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        let err = ingest.index_now(id, Some(110), guard).await.unwrap_err();
+        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, [
+            "/1/user/reuse-retry/listen-count",
+            "/1/export/list",
+            "/1/export/99",
+            "/1/export/99/download",
+            "/1/export/99",
+            "/1/export/list",
+            "/1/export/",
+            "/1/export/list",
+        ]);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_import_falls_back_to_export_on_paging_limit() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let saturated: &'static str = Box::leak(serde_json::json!({
+            "payload": {"listens": (0..crate::lb::PAGE).map(|i| serde_json::json!({
+                "listened_at": 100, "recording_msid": format!("m{i}"),
+                "track_metadata": {"artist_name": "A", "track_name": format!("T{i}")}
+            })).collect::<Vec<_>>()}
+        }).to_string().into_boxed_str());
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
+            (200, 20, r#"{"payload":{"count":1000}}"#),
+            (200, 19, saturated),
+            (200, 18, saturated),
+            (401, 17, r#"{"error":"invalid token"}"#),
+        ]))).await;
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(111, "direct-fallback", "token").await?;
+        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        let err = ingest.index_now(id, Some(111), guard).await.unwrap_err();
+        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, [
+            "/1/user/direct-fallback/listen-count",
+            "/1/user/direct-fallback/listens?count=1000&min_ts=1",
+            "/1/user/direct-fallback/listens?count=1000&min_ts=99",
+            "/1/export/list",
+        ]);
         db.delete_user(id).await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn export_lookup_timeout_keeps_the_request_timestamp() -> anyhow::Result<()> {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -1851,13 +2027,18 @@ mod tests {
             let (mut socket, _) = listener.accept().await?;
             let mut request = [0; 2048];
             let n = socket.read(&mut request).await?;
+            assert!(request[..n].starts_with(b"GET /1/user/export-lookup-deadline/listen-count "));
+            let body = r#"{"payload":{"count":20000}}"#;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+            let (mut socket, _) = listener.accept().await?;
+            let n = socket.read(&mut request).await?;
             assert!(request[..n].starts_with(b"GET /1/export/list "));
             assert_eq!(socket.read(&mut request).await?, 0);
             anyhow::Ok(())
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), ingest.index(
-            id, Some(412), std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET, false,
+            id, Some(412), std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET, false, true,
         )).await?;
         assert!(result.unwrap_err().to_string().contains("lookup or creation exceeded its deadline"));
         let user = db.user(id).await?;
@@ -1923,7 +2104,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5),
-            ingest.index(id, Some(414), super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET, false)).await?;
+            ingest.index(id, Some(414), super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET, false, true)).await?;
         assert!(result.is_err());
         let user = db.user(id).await?;
         assert_eq!(user.export_id, None);
@@ -1989,7 +2170,7 @@ mod tests {
             let ingest = super::Ingest::new(database.clone(), lb);
             let guard = ingest.claim(database.user(id).await?.discord_hash).unwrap();
             if stalled {
-                let result = ingest.index(id, Some(401), super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500), false).await;
+                let result = ingest.index(id, Some(401), super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500), false, true).await;
                 assert!(result.unwrap_err().to_string().contains("verification exceeded"));
                 let user = database.user(id).await?;
                 assert!(!user.indexed && user.lb_token.is_some() && user.export_id == Some(42));

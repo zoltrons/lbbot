@@ -7,7 +7,7 @@ use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFoote
 
 use crate::{
     bot::{Bot, COLOR, Ctx, Out, bold_count, count, escape, link_text, num, reply},
-    db::User,
+    db::{Kind, User},
     hist::{extract_mention, lb_user, numbered, opts},
 };
 
@@ -20,6 +20,10 @@ pub(crate) enum ExploreCmd {
     Radio { prompt: String, mode: String },
     Color { hex: String },
     Yim { year: Option<i32>, arg: String },
+    Trending { kind: Kind, period: String },
+    Listeners { kind: Kind, query: Option<String>, period: String },
+    Genres { arg: String },
+    Eras { arg: String },
 }
 
 impl Bot {
@@ -27,6 +31,8 @@ impl Bot {
         match cmd {
             ExploreCmd::Radio { prompt, mode } => self.explore_radio(&prompt, &mode).await,
             ExploreCmd::Color { hex } => self.explore_color(&hex).await,
+            ExploreCmd::Trending { kind, period } => self.explore_trending(kind, &period).await,
+            ExploreCmd::Listeners { kind, query, period } => self.explore_listeners(caller, kind, query, &period).await,
             ExploreCmd::Fresh { days, arg } => match caller {
                 Some(u) => self.explore_fresh(ctx, u, days, &arg).await,
                 None => Ok(crate::bot::login_first()),
@@ -45,6 +51,14 @@ impl Bot {
             },
             ExploreCmd::Yim { year, arg } => match caller {
                 Some(u) => self.explore_yim(ctx, u, year, &arg).await,
+                None => Ok(crate::bot::login_first()),
+            },
+            ExploreCmd::Genres { arg } => match caller {
+                Some(u) => self.explore_genres(ctx, u, &arg).await,
+                None => Ok(crate::bot::login_first()),
+            },
+            ExploreCmd::Eras { arg } => match caller {
+                Some(u) => self.explore_eras(ctx, u, &arg).await,
                 None => Ok(crate::bot::login_first()),
             },
         }
@@ -133,8 +147,7 @@ impl Bot {
         }
         let max_artists = rows[0].artist_count.max(1);
         let lines = rows.iter().take(15).map(|r| {
-            let bar_len = ((r.artist_count * 10 + max_artists - 1) / max_artists).clamp(1, 10) as usize;
-            let bar = format!("{}{}", "█".repeat(bar_len), "░".repeat(10 - bar_len));
+            let bar = bar(r.artist_count, max_artists);
             let plays = if r.listen_count > 0 { format!(" · {}", count(r.listen_count, "play")) } else { String::new() };
             format!("{} **{}** `{bar}` {}{plays}", country_flag(&r.country), country_label(&r.country), count(r.artist_count, "artist"))
         });
@@ -355,6 +368,227 @@ impl Bot {
             .build();
         Ok(e.into())
     }
+
+    async fn explore_trending(&self, kind: Kind, period: &str) -> Result<Out> {
+        let days = if period.trim().is_empty() { Some(7) } else { opts(period).period.and_then(|p| p.0) };
+        let (range, label) = crate::social::lb_range(days);
+        let (endpoint, page_kind, plural) = match kind {
+            Kind::Artist => ("artists", "artist", "artists"),
+            Kind::Album => ("release-groups", "album", "albums"),
+            Kind::Track => ("recordings", "track", "tracks"),
+        };
+        let rows = self.ingest.lb.sitewide_stats(endpoint, range, 15).await?;
+        if rows.is_empty() {
+            return Ok(reply(format!("ListenBrainz has no sitewide top {plural} for {label} right now.")).into());
+        }
+        let cover = rows.iter().find_map(|r| r.cover.as_deref());
+        let lines = rows.iter().map(|r| {
+            let name = crate::draw::clip(&r.name, 80);
+            let title = match r.mbid.as_deref() {
+                Some(id) => format!("[{}]({})", link_text(&name), crate::lb::page_url(page_kind, id)),
+                None => escape(&name),
+            };
+            match r.artist.as_deref() {
+                Some(a) => format!("**{title}** — {} · {}", escape(&crate::draw::clip(a, 60)), count(r.listens, "play")),
+                None => format!("**{title}** · {}", count(r.listens, "play")),
+            }
+        });
+        let mut e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Trending {plural} ({label}) · ListenBrainz")).url("https://listenbrainz.org/explore/"))
+            .description(numbered(lines))
+            .footer(EmbedFooterBuilder::new("Sitewide ListenBrainz statistics"));
+        if let Some(url) = cover
+            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, 250))
+        {
+            e = e.thumbnail(img);
+        }
+        Ok(e.build().into())
+    }
+
+    async fn explore_listeners(&self, caller: Option<&User>, kind: Kind, query: Option<String>, period: &str) -> Result<Out> {
+        let (range, label) = crate::social::lb_range(opts(period).period.and_then(|p| p.0));
+        let (entity, page_kind) = match kind {
+            Kind::Album => ("release-group", "album"),
+            _ => ("artist", "artist"),
+        };
+        let resolved = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => {
+                if let Some(id) = crate::names::uuid(&serde_json::Value::String(q.to_owned())) {
+                    Some((id, q.to_owned()))
+                } else if kind == Kind::Album {
+                    let Some((artist, album)) = q.split_once(" - ") else {
+                        return Ok(reply("Format: `Artist - Album` (or a release-group MBID).").into());
+                    };
+                    let mbid = match self.db().find(Kind::Album, artist.trim(), Some(album.trim())).await.ok().flatten() {
+                        Some((id, _)) => self.db().album_covers(&[id]).await.ok().and_then(|mut m| m.remove(&id)).and_then(|c| c.group),
+                        None => None,
+                    };
+                    mbid.map(|id| (id, q.to_owned()))
+                } else {
+                    self.stored_artist_mbid(q).await.map(|id| (id, q.to_owned()))
+                }
+            }
+            None => {
+                let Some(user) = caller else { return Ok(crate::bot::login_first()) };
+                let (artist, album, (track, mapping)) = match self.subject(user, kind, None).await? {
+                    Ok(s) => s,
+                    Err(e) => return Ok(e.into()),
+                };
+                let mbid = if kind == Kind::Album {
+                    let mut found = crate::names::uuid(&mapping["release_group_mbid"]);
+                    if found.is_none() && let Some(alb) = album.as_deref() {
+                        found = match self.db().find(Kind::Album, &artist, Some(alb)).await.ok().flatten() {
+                            Some((id, _)) => self.db().album_covers(&[id]).await.ok().and_then(|mut m| m.remove(&id)).and_then(|c| c.group),
+                            None => None,
+                        };
+                        if found.is_none() && let Some(t) = track.as_deref() {
+                            let rec = match crate::names::uuid(&mapping["recording_mbid"]) {
+                                Some(r) => Some(r),
+                                None => self.ingest.lb.lookup(&artist, t, Some(alb)).await.ok()
+                                    .and_then(|m| crate::names::uuid(&m["recording_mbid"])),
+                            };
+                            if let Some(rec) = rec
+                                && let Ok(rel) = self.ingest.lb.recording_release(&rec).await
+                                && rel["name"].as_str().is_some_and(|n| crate::names::album_match_key(n) == crate::names::album_match_key(alb))
+                            {
+                                found = crate::names::uuid(&rel["release_group_mbid"]);
+                            }
+                        }
+                    }
+                    found
+                } else {
+                    let mapped = self.card_artist_mapping(&artist, track.as_deref(), album.as_deref(), mapping).await;
+                    crate::names::uuid(&mapped["artist_mbids"][0])
+                };
+                let title = match (kind, album.as_deref()) {
+                    (Kind::Album, Some(alb)) => format!("{artist} — {alb}"),
+                    _ => artist,
+                };
+                mbid.map(|id| (id, title))
+            }
+        };
+        let Some((mbid, fallback_name)) = resolved else {
+            return Ok(reply("Couldn't find a MusicBrainz ID for that yet — try playing it first or pass its MBID.").into());
+        };
+        let Some(stats) = self.ingest.lb.entity_listeners(entity, &mbid, range).await? else {
+            return Ok(reply(format!("ListenBrainz has no listener stats for **{}** ({label}) yet.", escape(&fallback_name))).into());
+        };
+        let heading = match (stats.name.is_empty(), stats.artist.as_deref()) {
+            (true, _) => fallback_name,
+            (false, Some(a)) => format!("{a} — {}", stats.name),
+            (false, None) => stats.name,
+        };
+        let lines = stats.listeners.iter().take(15).map(|(user, plays)| {
+            format!("**[{}]({})** · {}", link_text(user), crate::lb::profile_url(user), count(*plays, "play"))
+        });
+        let footer = if stats.total_users > 0 || stats.total_listens > 0 {
+            format!("{} · {} on ListenBrainz", count(stats.total_users, "listener"), count(stats.total_listens, "play"))
+        } else {
+            "ListenBrainz top listeners".into()
+        };
+        let mut e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Top listeners ({label}) · {heading}")).url(crate::lb::page_url(page_kind, &mbid)))
+            .description(numbered(lines))
+            .footer(EmbedFooterBuilder::new(footer));
+        if let Some(url) = stats.cover.as_deref()
+            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, 250))
+        {
+            e = e.thumbnail(img);
+        }
+        Ok(e.build().into())
+    }
+
+    async fn explore_genres(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
+        let (range, label) = crate::social::lb_range(opts(arg).period.and_then(|p| p.0));
+        let (lb_name, display) = match self.resolve_lb_target(ctx, caller, arg).await? {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        let rows = match self.ingest.lb.genre_activity(&lb_name, range).await {
+            Ok(v) => v,
+            Err(e) if crate::lb::not_found(&e) => {
+                return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(&lb_name))).into());
+            }
+            Err(e) => return Err(e),
+        };
+        if rows.is_empty() {
+            return Ok(reply(format!("ListenBrainz has no genre stats for **{}** ({label}) yet.", escape(&display))).into());
+        }
+        let max_plays = rows[0].1.max(1);
+        let lines = rows.iter().take(15).map(|(genre, plays)| {
+            let bar = bar(*plays, max_plays);
+            format!("**{}** `{bar}` {}", escape(&crate::draw::clip(genre, 40)), count(*plays, "play"))
+        });
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Top genres ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .description(numbered(lines))
+            .footer(EmbedFooterBuilder::new(format!("{} in total · ListenBrainz", count(rows.len(), "genre"))))
+            .build();
+        Ok(e.into())
+    }
+
+    async fn explore_eras(&self, ctx: &Ctx, caller: &User, arg: &str) -> Result<Out> {
+        let (range, label) = crate::social::lb_range(opts(arg).period.and_then(|p| p.0));
+        let (lb_name, display) = match self.resolve_lb_target(ctx, caller, arg).await? {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        let years = match self.ingest.lb.era_activity(&lb_name, range).await {
+            Ok(v) => v,
+            Err(e) if crate::lb::not_found(&e) => {
+                return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(&lb_name))).into());
+            }
+            Err(e) => return Err(e),
+        };
+        if years.is_empty() {
+            return Ok(reply(format!("ListenBrainz has no era stats for **{}** ({label}) yet.", escape(&display))).into());
+        }
+        let mut decades: std::collections::BTreeMap<i32, i64> = std::collections::BTreeMap::new();
+        let mut peak_year = (0i32, 0i64);
+        for &(year, plays) in &years {
+            *decades.entry((year / 10) * 10).or_default() += plays;
+            if plays > peak_year.1 {
+                peak_year = (year, plays);
+            }
+        }
+        let max_plays = decades.values().copied().max().unwrap_or(1).max(1);
+        let lines = decades.iter().rev().map(|(&decade, &plays)| {
+            let bar = bar(plays, max_plays);
+            format!("**{decade}s** `{bar}` {}", count(plays, "play"))
+        });
+        let footer = format!("Peak year: {} ({}) · ListenBrainz", peak_year.0, count(peak_year.1, "play"));
+        let e = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new(format!("Eras ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .description(lines.collect::<Vec<_>>().join("\n"))
+            .footer(EmbedFooterBuilder::new(footer))
+            .build();
+        Ok(e.into())
+    }
+}
+
+fn bar(val: i64, max: i64) -> String {
+    let filled = ((val * 10 + max - 1) / max).clamp(1, 10) as usize;
+    format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled))
+}
+
+/// Parses text args for `,trending [artists|albums|tracks] [period]`.
+pub(crate) fn parse_trending_arg(rest: &str) -> (Kind, String) {
+    let mut words = rest.split_whitespace();
+    let Some(first) = words.next() else { return (Kind::Artist, String::new()) };
+    let kind = match first.to_ascii_lowercase().as_str() {
+        "artist" | "artists" | "a" => Some(Kind::Artist),
+        "album" | "albums" | "ab" | "al" | "release-groups" => Some(Kind::Album),
+        "track" | "tracks" | "song" | "songs" | "t" | "recordings" => Some(Kind::Track),
+        _ => None,
+    };
+    match kind {
+        Some(k) => (k, words.collect::<Vec<_>>().join(" ")),
+        None => (Kind::Artist, rest.trim().to_owned()),
+    }
 }
 
 /// ISO-3166-1 alpha-3 → (alpha-2, display name) for common music countries; unknown codes pass through cleanly.
@@ -445,6 +679,31 @@ mod tests {
         assert_eq!(colored[0].release_name, "EP5");
         assert_eq!(colored[0].rgb, [235, 116, 59]);
         assert_eq!(server.await?.len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn statistics_endpoints_parse_sitewide_listeners_genres_and_eras() -> Result<()> {
+        const SITEWIDE: &str = r#"{"payload":{"release_groups":[{"artist_name":"BTS","release_group_name":"ARIRANG","release_group_mbid":"21159e3f-172e-43f6-aa7d-8e06a81fea49","caa_id":44649457301,"caa_release_mbid":"9643849e-1d87-49eb-bbf0-53336942d1b5","listen_count":254344}]}}"#;
+        const LISTENERS: &str = r#"{"payload":{"artist_name":"Radiohead","total_listen_count":8326133,"total_user_count":34705,"listeners":[{"user_name":"PixelGRM","listen_count":135184},{"user_name":"Dilucas","listen_count":26153}]}}"#;
+        const GENRES: &str = r#"{"payload":{"genre_activity":[{"genre":"alternative rock","hour":0,"listen_count":100},{"genre":"alternative rock","hour":1,"listen_count":50},{"genre":"shoegaze","hour":2,"listen_count":80}]}}"#;
+        const ERAS: &str = r#"{"payload":{"era_activity":[{"year":1997,"listen_count":40},{"year":2007,"listen_count":90},{"year":1995,"listen_count":25}]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[
+            (200, 20, SITEWIDE), (200, 19, LISTENERS), (200, 18, GENRES), (200, 17, ERAS),
+        ]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
+        let sw = lb.sitewide_stats("release-groups", "week", 15).await?;
+        assert_eq!((sw[0].name.as_str(), sw[0].artist.as_deref(), sw[0].listens), ("ARIRANG", Some("BTS"), 254344));
+        assert!(sw[0].cover.as_deref().unwrap().contains("44649457301-1200.jpg"));
+        let l = lb.entity_listeners("artist", "a74b1b7f-71a5-4011-9441-d0b5e4122711", "all_time").await?.unwrap();
+        assert_eq!((l.name.as_str(), l.total_users, l.listeners[0].0.as_str(), l.listeners[0].1), ("Radiohead", 34705, "PixelGRM", 135184));
+        let g = lb.genre_activity("alice", "all_time").await?;
+        assert_eq!(g, [("alternative rock".into(), 150), ("shoegaze".into(), 80)]);
+        let e = lb.era_activity("alice", "all_time").await?;
+        assert_eq!(e, [(1995, 25), (1997, 40), (2007, 90)]);
+        assert_eq!(parse_trending_arg("albums month"), (Kind::Album, "month".into()));
+        assert_eq!(parse_trending_arg("week"), (Kind::Artist, "week".into()));
+        assert_eq!(server.await?.len(), 4);
         Ok(())
     }
 

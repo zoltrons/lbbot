@@ -76,6 +76,10 @@ impl From<RawMetadata> for TrackMetadata {
             || (client == "scotty" && info["music_service"].as_str() == Some("spotify.com"));
         let artist = artist_key(&artist);
         let credits = credits.into_iter().filter(|(name, _)| name.to_lowercase() != artist.to_lowercase()).collect();
+        let spotify_track = info["spotify_id"].as_str().and_then(|u| spotify_id(u, "track"))
+            .or_else(|| info["origin_url"].as_str().and_then(|u| spotify_id(u, "track")));
+        let origin_url = info["origin_url"].as_str().and_then(crate::lb::safe_https_url)
+            .or_else(|| spotify_track.as_deref().map(|id| format!("https://open.spotify.com/track/{id}")));
         Self {
             credits,
             artist_name: artist,
@@ -88,9 +92,10 @@ impl From<RawMetadata> for TrackMetadata {
             release_group_mbid: uuid(&info["release_group_mbid"]),
             release_mbid: uuid(&info["release_mbid"]),
             spotify_album: info["spotify_album_id"].as_str().and_then(|u| spotify_id(u, "album")),
+            spotify_track,
             // LB's Spotify importer lists the credited artists' links, the main one first.
             spotify_artist: info["spotify_artist_ids"][0].as_str().and_then(|u| spotify_id(u, "artist")),
-            origin_url: info["origin_url"].as_str().and_then(crate::lb::safe_https_url),
+            origin_url,
             length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
             played_ms: ms("duration_played_ms", "duration_played").or_else(|| ms("ms_played", "duration_played")),
             listened_at_is_end: ends,
@@ -142,9 +147,10 @@ fn heard(artist: &str, title: &str) -> u32 {
     u32::from_le_bytes(blake3::hash(key.as_bytes()).as_bytes()[..4].try_into().expect("4 bytes")).max(1)
 }
 
-/// The id in a Spotify link of `kind` (album, artist): `https://open.spotify.com/<kind>/<22 letters and digits>`.
+/// The id in a Spotify link of `kind` (album, artist, track): `http(s)://open.spotify.com/<kind>/<22 letters and digits>`.
 pub(crate) fn spotify_id(url: &str, kind: &str) -> Option<String> {
-    let id = url.strip_prefix("https://open.spotify.com/")?.strip_prefix(kind)?.strip_prefix('/')?.split(['?', '/']).next()?;
+    let rest = url.strip_prefix("https://open.spotify.com/").or_else(|| url.strip_prefix("http://open.spotify.com/"))?;
+    let id = rest.strip_prefix(kind)?.strip_prefix('/')?.split(['?', '/']).next()?;
     (id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
 }
 
@@ -437,6 +443,15 @@ mod tests {
         assert_eq!((m.spotify_album.as_deref(), m.release_mbid.as_deref()), (Some("7dUxfVqKIjBK0vqR1GxAjr"), Some("d0b24c41-8562-47fb-bfe7-5f03397c41c7")));
         assert_eq!(super::spotify_id("https://open.spotify.com/album/x'; DROP", "album"), None);
         assert_eq!(super::spotify_id("https://open.spotify.com/album/7dUxfVqKIjBK0vqR1GxAjr", "artist"), None);
+        // Official LB JSON schema `spotify_id` example uses plain http://; we extract the id and upgrade origin_url to https://.
+        let m = meta(serde_json::json!({"artist_name": "Rick Astley", "track_name": "Never Gonna Give You Up",
+            "additional_info": {"spotify_id": "http://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"}}));
+        assert_eq!(m.spotify_track.as_deref(), Some("4cOdK2wGLETKBW3PvgPWqT"));
+        assert_eq!(m.origin_url.as_deref(), Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"));
+        // A Spotify track URL in `origin_url` alone also populates `spotify_track`.
+        let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T",
+            "additional_info": {"origin_url": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc"}}));
+        assert_eq!(m.spotify_track.as_deref(), Some("4cOdK2wGLETKBW3PvgPWqT"));
         let m = meta(serde_json::json!({"artist_name": "A", "track_name": "T", "additional_info": {"spotify_artist_ids": [
             "https://open.spotify.com/artist/3YQKmKGau1PzlVlkL1iodx", "https://open.spotify.com/artist/6waa8mKu91GjzD4NlONlNJ"]}}));
         assert_eq!(m.spotify_artist.as_deref(), Some("3YQKmKGau1PzlVlkL1iodx"), "the main artist is the first");

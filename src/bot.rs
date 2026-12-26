@@ -399,6 +399,16 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "radio" | "lbradio" => Some(Cmd::Explore(crate::explore::ExploreCmd::Radio { prompt: rest.to_owned(), mode: "easy".into() })),
         "color" | "colour" | "hex" => Some(Cmd::Explore(crate::explore::ExploreCmd::Color { hex: rest.to_owned() })),
         "yim" | "yearinmusic" => Some(Cmd::Explore(crate::explore::ExploreCmd::Yim { year: None, arg: rest.to_owned() })),
+        "trending" | "sitewide" => {
+            let (kind, period) = crate::explore::parse_trending_arg(rest);
+            Some(Cmd::Explore(crate::explore::ExploreCmd::Trending { kind, period }))
+        }
+        "listeners" | "lblisteners" | "toplisteners" => {
+            let kind = if rest.contains(" - ") { Kind::Album } else { Kind::Artist };
+            Some(Cmd::Explore(crate::explore::ExploreCmd::Listeners { kind, query, period: String::new() }))
+        }
+        "genres" | "lbgenres" => Some(Cmd::Explore(crate::explore::ExploreCmd::Genres { arg: rest.to_owned() })),
+        "lberas" | "lbdecades" => Some(Cmd::Explore(crate::explore::ExploreCmd::Eras { arg: rest.to_owned() })),
         "crowns" | "cw" => Some(Cmd::Crowns { arg: rest.to_owned() }),
         "crownleaderboard" | "clb" | "crownlb" => Some(Cmd::CrownLeaderboard),
         "serverartists" | "sa" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: rest.to_owned() }),
@@ -514,6 +524,29 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .option(
                 SubCommandBuilder::new("yim", "ListenBrainz Year in Music highlights")
                     .option(IntegerBuilder::new("year", "Year (default: latest)").min_value(2015).max_value(2100).required(false))
+                    .option(target_user())
+                    .option(lb_user()),
+            )
+            .option(
+                SubCommandBuilder::new("trending", "Sitewide top artists, albums, or tracks on ListenBrainz")
+                    .option(StringBuilder::new("kind", "What to rank (default: artists)").required(false).choices([("Artists", "artists"), ("Albums", "albums"), ("Tracks", "tracks")]))
+                    .option(period()),
+            )
+            .option(
+                SubCommandBuilder::new("listeners", "Top ListenBrainz listeners for an artist or album")
+                    .option(StringBuilder::new("kind", "Artist or album (default: artist)").required(false).choices([("Artist", "artist"), ("Album", "album")]))
+                    .option(StringBuilder::new("query", "Artist, Artist - Album, or MBID (default: playing)").required(false))
+                    .option(period()),
+            )
+            .option(
+                SubCommandBuilder::new("genres", "Your top ListenBrainz genres")
+                    .option(period())
+                    .option(target_user())
+                    .option(lb_user()),
+            )
+            .option(
+                SubCommandBuilder::new("eras", "Your ListenBrainz listening by release decade")
+                    .option(period())
                     .option(target_user())
                     .option(lb_user()),
             )
@@ -800,6 +833,24 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                 },
                 "color" => ExploreCmd::Color { hex: string_in(opts, "hex").unwrap_or_default() },
                 "yim" => ExploreCmd::Yim { year: int_in(opts, "year").map(|y| y as i32), arg: user_and_lb(opts) },
+                "trending" => ExploreCmd::Trending {
+                    kind: match string_in(opts, "kind").as_deref() {
+                        Some("albums") => Kind::Album,
+                        Some("tracks") => Kind::Track,
+                        _ => Kind::Artist,
+                    },
+                    period: string_in(opts, "period").unwrap_or_default(),
+                },
+                "listeners" => ExploreCmd::Listeners {
+                    kind: match string_in(opts, "kind").as_deref() {
+                        Some("album") => Kind::Album,
+                        _ => Kind::Artist,
+                    },
+                    query: string_in(opts, "query").filter(|s| !s.trim().is_empty()),
+                    period: string_in(opts, "period").unwrap_or_default(),
+                },
+                "genres" => ExploreCmd::Genres { arg: period_and_user_in(opts) },
+                "eras" => ExploreCmd::Eras { arg: period_and_user_in(opts) },
                 _ => return None,
             }))
         }
@@ -968,7 +1019,12 @@ impl Cmd {
                 | Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::Awards | Cmd::FeaturedBlock
                 | Cmd::Featured
                 | Cmd::FeaturedLog { view: crate::featured::FeaturedView::Server | crate::featured::FeaturedView::Global, .. }
-                | Cmd::Explore(crate::explore::ExploreCmd::Radio { .. } | crate::explore::ExploreCmd::Color { .. })
+                | Cmd::Explore(
+                    crate::explore::ExploreCmd::Radio { .. }
+                    | crate::explore::ExploreCmd::Color { .. }
+                    | crate::explore::ExploreCmd::Trending { .. }
+                    | crate::explore::ExploreCmd::Listeners { query: Some(_), .. },
+                )
         )
     }
 
@@ -2875,7 +2931,7 @@ impl Bot {
                  {} · {} · {} · {} · {}: overdue, comebacks, movers, on this day & obsessions\n\
                  {} · {} · {} · {} · {} · {} · {}: growth, decades, clock, listening time, hidden gems, obscurity & unlinked\n\
                  {} · {} · {} · {} · {}: persona, sessions, loyalty, roast & roulette\n\
-                 {} · {} · {}: loved/hated tracks, pins & discovery (fresh, map, recs, playlists, radio, color, YIM)\n\
+                 {} · {} · {}: loved/hated tracks, pins & discovery (fresh, map, recs, playlists, radio, color, YIM, trending, listeners, genres, eras)\n\
                  {} · {} · {}: image charts (with Edit button)",
                 m("overview"), m("topdays"), m("streak"), m("streaks"), m("gaps"),
                 m("discoveries"), m("discoverydate"), m("lastlistened"),
@@ -3141,10 +3197,11 @@ pub(crate) mod tests {
         let server = tokio::spawn(async move {
             for (path, status, body) in [
                 ("GET /1/validate-token ", "200 OK", r#"{"valid":true,"user_name":"login-notification"}"#),
+                ("GET /1/user/login-notification/listen-count ", "200 OK", r#"{"payload":{"count":20000}}"#),
                 ("GET /1/export/list ", "401 Unauthorized", r#"{"error":"export unavailable"}"#),
                 ("POST /api/v10/webhooks/1/login-token?with_components=true ", "200 OK", "{}"),
             ] {
-                if path.contains("export/list") { (&mut released).await?; }
+                if path.contains("listen-count") { (&mut released).await?; }
                 let (mut socket, _) = listener.accept().await?;
                 let mut request = [0; 4096];
                 let n = socket.read(&mut request).await?;
@@ -4242,6 +4299,9 @@ pub(crate) mod tests {
 
         assert!(!Cmd::Explore(crate::explore::ExploreCmd::Radio { prompt: "artist:Radiohead".into(), mode: "easy".into() }).requires_account());
         assert!(!Cmd::Explore(crate::explore::ExploreCmd::Color { hex: "eb743b".into() }).requires_account());
+        assert!(!Cmd::Explore(crate::explore::ExploreCmd::Trending { kind: Kind::Artist, period: String::new() }).requires_account());
+        assert!(!Cmd::Explore(crate::explore::ExploreCmd::Listeners { kind: Kind::Artist, query: Some("Radiohead".into()), period: String::new() }).requires_account());
+        assert!(Cmd::Explore(crate::explore::ExploreCmd::Listeners { kind: Kind::Artist, query: None, period: String::new() }).requires_account());
         assert!(Cmd::Explore(crate::explore::ExploreCmd::Fresh { days: None, arg: String::new() }).requires_account());
         assert!(!Cmd::Featured.requires_account());
         assert!(!Cmd::FeaturedLog { view: crate::featured::FeaturedView::Global, target: None }.requires_account());
