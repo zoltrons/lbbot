@@ -1007,6 +1007,27 @@ impl Db {
             .bind(ids).fetch_all(&self.0).await?.into_iter().collect())
     }
 
+    /// Unambiguous artist MBID for an already-identified `(artist, track)` pair, including tracks with
+    /// multiple recordings (remasters/edits) by the same unambiguous artist.
+    pub async fn artist_mbid_for_track(&self, artist: &str, track: &str) -> Result<Option<String>> {
+        let artist = crate::names::artist_key(artist);
+        let track = crate::names::title_key(track);
+        Ok(sqlx::query_scalar(
+            "SELECT a.mbid::text
+             FROM tracks t
+             JOIN artists a ON a.id = t.artist_id
+             WHERE a.base_id IS NULL AND t.base_id IS NULL
+               AND lower(a.name) = lower($1) AND lower(t.name) = lower($2)
+               AND a.mbid IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
+               AND (t.mbid IS NOT NULL OR EXISTS (SELECT 1 FROM tracks v WHERE v.base_id = t.id))",
+        )
+        .bind(&artist)
+        .bind(&track)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
     pub async fn track_facts(&self, ids: &[i32]) -> Result<HashMap<i32, TrackFacts>> {
         type Row = (i32, Option<String>, Option<i32>, Option<i32>);
         let rows: Vec<Row> = sqlx::query_as("SELECT t.id,

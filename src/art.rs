@@ -33,11 +33,11 @@ impl Bot {
             Some(art) => art,
             None => {
                 let (page, mbid, cover) = match kind {
-                    Kind::Artist => ("artist", &mapping["artist_mbids"][0], None),
-                    Kind::Album => ("album", &mapping["release_group_mbid"], crate::lb::cover_url(&mapping)),
-                    Kind::Track => ("track", &mapping["recording_mbid"], crate::lb::cover_url(&mapping)),
+                    Kind::Artist => ("artist", mapping_artist_id(&mapping), None),
+                    Kind::Album => ("album", mapping["release_group_mbid"].as_str(), crate::lb::cover_url(&mapping)),
+                    Kind::Track => ("track", mapping["recording_mbid"].as_str(), crate::lb::cover_url(&mapping)),
                 };
-                let fallback = Art { cover, tags: None, url: mbid.as_str().map(|id| crate::lb::page_url(page, id)) };
+                let fallback = Art { cover, tags: None, url: mbid.map(|id| crate::lb::page_url(page, id)) };
                 let found = if let Some(bot) = self.me.upgrade() {
                     // MusicBrainz plus an Apple page often take more than the wait; the lookup still finishes and
                     // fills the cache, so the next card has it instead of timing out again.
@@ -360,11 +360,15 @@ fn card_name(kind: Kind, track: Option<&str>, album: Option<&str>, mapping: &Val
     }
 }
 
+fn mapping_artist_id(mapping: &Value) -> Option<&str> {
+    mapping["artist_mbids"][0].as_str().or_else(|| mapping["artists"][0]["artist_mbid"].as_str())
+}
+
 /// (read key, name key). The mapping's artist id is more certain than the name: when present it is the read key
 /// (third field "mbid" so it can't collide with a name key); otherwise both are the same.
 pub(crate) fn art_keys(kind: Kind, artist: &str, name: &str, mapping: &Value) -> (ArtKey, ArtKey) {
     let name_key = (kind, artist.to_lowercase(), name.to_lowercase());
-    let mbid = (kind == Kind::Artist).then(|| mapping["artist_mbids"].get(0).and_then(Value::as_str)).flatten();
+    let mbid = (kind == Kind::Artist).then(|| mapping_artist_id(mapping)).flatten();
     (mbid.map_or_else(|| name_key.clone(), |m| (kind, m.to_owned(), "mbid".into())), name_key)
 }
 
@@ -657,6 +661,9 @@ mod tests {
         let (key, name) = art_keys(Kind::Artist, "Eden", "", &mapped);
         assert_eq!(key, (Kind::Artist, "m1".into(), "mbid".into()));
         assert_eq!(name, (Kind::Artist, "eden".into(), String::new()));
+        let from_artists = serde_json::json!({"artists": [{"artist_mbid": "m2"}]});
+        let (key, _) = art_keys(Kind::Artist, "Eden", "", &from_artists);
+        assert_eq!(key, (Kind::Artist, "m2".into(), "mbid".into()));
         let (key, name) = art_keys(Kind::Artist, "Eden", "", &Value::Null);
         assert_eq!(key, name);
         // Albums and tracks don't use the id key.

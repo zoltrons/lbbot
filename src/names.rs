@@ -31,14 +31,18 @@ impl From<RawMetadata> for TrackMetadata {
         let client_artist = named(&info["artist_names"][0]);
         // Priority: the first credit in LB's mapping, then the client's artist list, then the raw credit before "feat.".
         // An id comes with the name it belongs to: the mapping's with the mapping's credit, the player's with its list.
+        // Tagged players (e.g. Navidrome) often send `artist_mbids` without `artist_names`; accept a single-artist id
+        // so a shared raw credit ("A & B") never receives only the first artist's id.
+        let single_id = |v: &Value| v.as_array().filter(|a| a.len() == 1).and_then(|a| uuid(&a[0]));
         let (artist_mbid, artist_mbid_mapped) = match (&mapped_artist, &client_artist) {
             (Some(_), _) => {
-                let id = uuid(&r.mbid_mapping["artists"][0]["artist_mbid"]);
+                let id = uuid(&r.mbid_mapping["artists"][0]["artist_mbid"])
+                    .or_else(|| uuid(&r.mbid_mapping["artist_mbids"][0]));
                 let mapped = id.is_some();
                 (id, mapped)
             }
             (None, Some(_)) => (uuid(&info["artist_mbids"][0]), false),
-            (None, None) => (None, false),
+            (None, None) => (single_id(&info["artist_mbids"]), false),
         };
         let credits = credits(&r.mbid_mapping, info, mapped_artist.is_some());
         let artist = mapped_artist.or(client_artist).unwrap_or_else(|| r.artist_name.clone());
@@ -399,6 +403,21 @@ mod tests {
         let m = meta(serde_json::json!({"artist_name": "X", "track_name": "Y",
             "mbid_mapping": {"artists": [{"artist_credit_name": "Mapped"}]}, "additional_info": {"artist_mbids": [artist], "artist_names": ["X"]}}));
         assert_eq!(m.artist_mbid, None);
+        // Navidrome often sends `artist_mbids` without `artist_names`: a single-artist id is kept, a multi-artist list isn't.
+        let m = meta(serde_json::json!({"artist_name": "Röyksopp", "track_name": "Some Resolve",
+            "additional_info": {"artist_mbids": [artist], "submission_client": "navidrome"}}));
+        assert_eq!((m.artist_mbid.as_deref(), m.artist_mbid_mapped), (Some(artist), false));
+        let m = meta(serde_json::json!({"artist_name": "A & B", "track_name": "Duet",
+            "additional_info": {"artist_mbids": [artist, "52f73fa9-1e83-48d9-a8e3-3efcf1b67ac1"]}}));
+        assert_eq!(m.artist_mbid, None);
+        // `mbid_mapping.artist_mbids` works when `mbid_mapping.artists` names the credit,
+        // but without a credit name it is not locked onto an unverified raw name.
+        let m = meta(serde_json::json!({"artist_name": "Röyksopp", "track_name": "Some Resolve",
+            "mbid_mapping": {"artists": [{"artist_credit_name": "Röyksopp"}], "artist_mbids": [artist]}}));
+        assert_eq!((m.artist_mbid.as_deref(), m.artist_mbid_mapped), (Some(artist), true));
+        let m = meta(serde_json::json!({"artist_name": "A & B", "track_name": "Some Resolve",
+            "mbid_mapping": {"artist_mbids": [artist]}}));
+        assert_eq!((m.artist_mbid, m.artist_mbid_mapped), (None, false));
         // Spotify's history: `listened_at` is the end; a 20 s play is a skip, as is less than half a 3 min track.
         let spotify = |played: i64| meta(serde_json::json!({"artist_name": "A", "track_name": "T",
             "additional_info": {"submission_client": "ListenBrainz Archive Importer", "ms_played": played, "duration_ms": 180_000}}));

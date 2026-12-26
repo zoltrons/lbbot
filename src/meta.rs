@@ -167,16 +167,26 @@ impl Bot {
         Ok(known)
     }
 
-    /// The mapping an artist card finds its artist by: the listen's own, else a lookup by the playing track (the
-    /// first id is the main artist, "A feat. B" → A), else the id stored for the name. Namesakes share a stored id,
-    /// so the playing track goes first; the stored id saves a name search for a typed name.
+    /// The mapping an artist card finds its artist by: the listen's own, else an already-identified unambiguous
+    /// `(artist, track)` in the database, else a lookup by the playing track (the first id is the main artist,
+    /// "A feat. B" → A), else the id stored for the name. Namesakes share a stored id, so an unseen or ambiguous
+    /// playing track still goes to ListenBrainz first; the stored id saves a name search for a typed name.
     pub(crate) async fn card_artist_mapping(&self, artist: &str, track: Option<&str>, album: Option<&str>, mut mapping: Value) -> Value {
+        if mapping["artist_mbids"].get(0).is_none()
+            && let Some(id) = uuid(&mapping["artists"][0]["artist_mbid"])
+        {
+            mapping["artist_mbids"] = serde_json::json!([id]);
+        }
         if mapping["artist_mbids"].get(0).is_none()
             && let Some(t) = track
         {
-            match self.ingest.lb.lookup(artist, t, album).await {
-                Ok(m) => mapping = m,
-                Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist lookup failed"),
+            if let Ok(Some(m)) = self.db().artist_mbid_for_track(artist, t).await {
+                mapping["artist_mbids"] = serde_json::json!([m]);
+            } else {
+                match self.ingest.lb.lookup(artist, t, album).await {
+                    Ok(m) => mapping = m,
+                    Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "artist lookup failed"),
+                }
             }
         }
         if mapping["artist_mbids"].get(0).is_none()
@@ -494,6 +504,64 @@ pub(crate) mod tests {
         assert_eq!(by_track["artist_mbids"][0], playing, "the playing track tells which of the two it is");
         let by_name = bot.card_artist_mapping(&artist, None, None, Value::Null).await;
         assert_eq!(by_name["artist_mbids"][0], stored, "a typed name uses the stored id, with no request");
+        // An already-identified unambiguous (artist, track) skips the LB lookup too.
+        let known_artist = format!("Known Artist {}", std::process::id());
+        let known_rec = "e97f805a-ab48-4c52-855e-07049142113e";
+        let known_listen = Listen {
+            listened_at: 2.0,
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: known_artist.clone(),
+                track_name: "Known Song".into(),
+                artist_mbid: Some(stored.into()),
+                artist_mbid_mapped: true,
+                recording_mbid: Some(known_rec.into()),
+                recording_mbid_mapped: true,
+                ..Default::default()
+            },
+        };
+        bot.db().intern(&[known_listen]).await?;
+        let from_db = bot.card_artist_mapping(&known_artist, Some("Known Song"), None, Value::Null).await;
+        assert_eq!(from_db["artist_mbids"][0], stored, "identified unambiguous track reuses DB without LB lookup");
+        // Multiple recordings (e.g. album + remaster) by the same unambiguous artist still skip the LB lookup.
+        let remaster = Listen {
+            listened_at: 2.5,
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: known_artist.clone(),
+                track_name: "Known Song".into(),
+                artist_mbid: Some(stored.into()),
+                artist_mbid_mapped: true,
+                recording_mbid: Some("e97f805a-ab48-4c52-855e-07049142113f".into()),
+                recording_mbid_mapped: true,
+                ..Default::default()
+            },
+        };
+        bot.db().intern(&[remaster]).await?;
+        let from_multi_rec = bot.card_artist_mapping(&known_artist, Some("Known Song"), None, Value::Null).await;
+        assert_eq!(from_multi_rec["artist_mbids"][0], stored, "multi-recording track of one artist still reuses DB");
+        // A mapping with `artists[0].artist_mbid` alone also avoids any lookup.
+        let from_artists = bot.card_artist_mapping(
+            &known_artist,
+            Some("Unseen Song"),
+            None,
+            serde_json::json!({"artists": [{"artist_credit_name": known_artist, "artist_mbid": playing}]}),
+        ).await;
+        assert_eq!(from_artists["artist_mbids"][0], playing);
+        // Once an artist name becomes ambiguous in the DB, even a previously seen track goes to LB to disambiguate.
+        let other = Listen {
+            listened_at: 3.0,
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: known_artist.clone(),
+                track_name: "Other Song".into(),
+                artist_mbid: Some(playing.into()),
+                artist_mbid_mapped: true,
+                ..Default::default()
+            },
+        };
+        bot.db().intern(&[other]).await?;
+        assert_eq!(bot.db().artist_mbid_for_track(&known_artist, "Known Song").await?, None);
         assert_eq!(server.await?.len(), 1);
         Ok(())
     }
