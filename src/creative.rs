@@ -9,7 +9,7 @@ use anyhow::Result;
 use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder};
 
 use crate::{
-    bot::{Bot, COLOR, Ctx, Out, bold_count, count, escape, num, reply},
+    bot::{ARCHIVE_COLOR, Bot, COLOR, Ctx, Out, bold_count, count, escape, num, reply},
     db::{Kind, User},
     hist::{
         Hist, account_changed, ago, date, day_label, days, embed, extract_mention, now, numbered, roster_pending,
@@ -162,7 +162,7 @@ impl Bot {
             desc.push_str(&format!("\n• Skip rate: **{skip_pct:.1}%** ({})", count(user.skipped, "skip")));
         }
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Listening persona · {name}")).url(crate::lb::profile_url(&user.lb_name)))
             .description(desc.chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new(format!("{} analyzed · {}", count(h.entries.len(), "play"), h.tz_note())))
@@ -231,7 +231,7 @@ impl Bot {
             ));
         }
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Sessions & marathons · {name}")).url(crate::lb::profile_url(&user.lb_name)))
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(format!("A 30+ minute gap starts a new session · {}", h.tz_note())))
@@ -271,7 +271,7 @@ impl Bot {
             desc.push_str(&format!("\n\n**👻 Ghosted favorites (6+ months silent)**\n{}", numbered(ghost_lines)));
         }
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Artist loyalty · {name}")).url(crate::lb::profile_url(&user.lb_name)))
             .description(desc.chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new("Loyalty: 10+ plays ranked by distinct years & span · Ghosted: 20+ plays, unplayed for 180+ days"))

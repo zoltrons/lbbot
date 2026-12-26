@@ -11,7 +11,7 @@ use twilight_util::builder::embed::ImageSource;
 
 use crate::{
     art::Art,
-    bot::{Bot, COLOR, Ctx, Hc, Out, escape, reply},
+    bot::{ARCHIVE_COLOR, Bot, Ctx, Hc, Out, escape, reply},
     db::{IdentityMatch, Kind, User},
     history::Entry,
     stats::{self, DAY},
@@ -799,7 +799,7 @@ impl Bot {
             h.tz_note()
         );
         let embed = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .title(format!("Daily overview for {}", ctx.name).chars().take(256).collect::<String>())
             .description(sections.join("\n\n").chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new(footer))
@@ -989,7 +989,7 @@ fn pct_delta(plays: usize, before: usize) -> f64 {
 
 /// A reply that is one picture, with a footer.
 pub(crate) fn picture(file: &str, png: Vec<u8>, footer: String, note: Option<&str>) -> Out {
-    let mut embed = EmbedBuilder::new().color(COLOR).footer(EmbedFooterBuilder::new(footer));
+    let mut embed = EmbedBuilder::new().color(ARCHIVE_COLOR).footer(EmbedFooterBuilder::new(footer));
     if let Ok(img) = ImageSource::attachment(file) {
         embed = embed.image(img);
     }
@@ -997,7 +997,7 @@ pub(crate) fn picture(file: &str, png: Vec<u8>, footer: String, note: Option<&st
 }
 
 pub(crate) fn embed(title: String, desc: String) -> EmbedBuilder {
-    let mut e = EmbedBuilder::new().color(COLOR).description(desc.chars().take(4096).collect::<String>());
+    let mut e = EmbedBuilder::new().color(ARCHIVE_COLOR).description(desc.chars().take(4096).collect::<String>());
     if !title.is_empty() {
         e = e.title(title.chars().take(256).collect::<String>());
     }

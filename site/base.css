@@ -12,10 +12,10 @@
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF; }
 :root {
   color-scheme: dark; /* the site is dark only, so built-in scrollbars and controls match */
-  /* ListenBrainz's own two colours: its purple (#353070), deepened for the page, and its orange (#eb743b) as the accent. */
+  /* ListenBrainz's purple (#353070), deepened for the page, with Ember Orange (#ec6544) as the accent. */
   --page: #24204a; --card: #2c2858; --raised: #363166; --raised-hover: #403a73;
   --ink: #f4f2fb; --soft: #c9c5e2; --muted: #a9a4cb; --line: rgba(244, 242, 251, .12); --line-strong: rgba(244, 242, 251, .22);
-  --orange: #eb743b; --on-orange: #16132e; /* 6.1:1 on the orange */
+  --orange: #ec6544; --on-orange: #16132e; /* 5.6:1 on Ember Orange */
   --ease: cubic-bezier(.22, 1, .36, 1);
   --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   --serif: "Instrument Serif", Georgia, serif;

@@ -34,7 +34,7 @@ use twilight_util::builder::{
 
 use crate::covers::*;
 use crate::{
-    bot::{Bot, COLOR, Ctx, Out, escape, login_first, reply},
+    bot::{ARCHIVE_COLOR, Bot, Ctx, Out, escape, login_first, reply},
     db::Kind,
     draw::{FALLBACK, SANS, xml},
     hist::{capitalized, kind_word, mention, now, with_note},
@@ -766,7 +766,7 @@ impl Bot {
         };
         let title = format!("{}x{} {} {kind} chart for {name}", c.cols, c.rows, period_name(c.days));
         let mut embed = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .title(title.chars().take(256).collect::<String>())
             .image(ImageSource::attachment("chart.jpg")?)
             .footer(EmbedFooterBuilder::new(footer));

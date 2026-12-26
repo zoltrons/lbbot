@@ -1,6 +1,6 @@
-# How lbbot works
+# How LBbot works
 
-lbbot is a Discord bot in the style of fmbot, built on ListenBrainz (LB) instead of Last.fm. Its main job is counting: how many times you played an artist, album or track, and how that compares with other people in the same server or across the bot. Every design choice below serves that comparison.
+LBbot is a Discord bot in the style of fmbot, built on ListenBrainz (LB) instead of Last.fm. Its main job is counting: how many times you played an artist, album or track, and how that compares with other people in the same server or across the bot. Every design choice below serves that comparison.
 
 ## Connecting an account
 
@@ -41,7 +41,7 @@ Every count uses only the counted rows: WhoKnows, charts, history commands, mile
 
 ## Matching names so counts line up
 
-Different players send the same song in different ways. One sends "Röyksopp feat. Susanne Sundfør", another "Röyksopp, Susanne Sundfør", a third "Tell Him - 2022 Remaster". If the bot grouped by the raw text, one song would split into several entries and the WhoKnows lists would disagree. Last.fm corrects names on its side, so fmbot receives clean data. LB stores the raw text, so lbbot normalizes names itself when it reads a listen (`TrackMetadata` in `src/lb.rs`).
+Different players send the same song in different ways. One sends "Röyksopp feat. Susanne Sundfør", another "Röyksopp, Susanne Sundfør", a third "Tell Him - 2022 Remaster". If the bot grouped by the raw text, one song would split into several entries and the WhoKnows lists would disagree. Last.fm corrects names on its side, so fmbot receives clean data. LB stores the raw text, so LBbot normalizes names itself when it reads a listen (`TrackMetadata` in `src/lb.rs`).
 
 The artist is the primary artist only, as on Last.fm. The bot takes the first artist from LB's MusicBrainz mapping (`mbid_mapping.artists[0]`). If the listen isn't mapped, it uses the first entry of the client's `additional_info.artist_names`. Failing both, it cuts the raw name at "feat.", "ft." or "featuring". It never splits on `&` or `,`, because names like "Simon & Garfunkel" and "Tyler, The Creator" would break.
 
@@ -111,7 +111,7 @@ Most listens come from streaming services, so an album's cover is its digital re
 
 Like fmbot, the bot changes its profile picture once an hour, on the hour (`src/featured.rs`). It picks a random user who is indexed, hasn't turned on `/privacy`, and has listened in the last 30 days. Then it picks one of four sources at random: that user's 50 newest listens, or their top albums of the week, the month or all time from LB's stats. The first album with a Cover Art Archive cover that hasn't been used in the last 28 days and isn't blocked becomes the new avatar. Albums are compared by MusicBrainz release group, since one album has many releases and each has its own cover. If a user has nothing usable, the bot tries another user, up to five times, then waits for the next hour.
 
-The bot records each rotation in `featured_log` (album, artist, release group, cover URL, pick mode, timestamp and user) and links `featured_avatar` to the active entry, so the 28-day non-repeat check survives restarts and `/featured` / `/featuredlog` (`,fl`, `,rf`) can display the current avatar and User/Members/Global featured history. `/featured` congratulates the featured user or notes their server display name when they share a server. The current release group and Discord avatar hash stay in `featured_avatar`, so the owner can still block the displayed cover after a restart; a manually replaced avatar does not restore the previous album. Nothing detects explicit covers automatically. When one comes up, the bot owner types `,featured block`: the bot stores the album's release group in `featured_block` (hiding it from `/featured` and `/featuredlog`), never uses it again, and picks a new avatar right away. If no new album can be set (none found, or Discord refuses the change), it resets the avatar to Discord's default, so the blocked cover doesn't stay up. The reply says which of the two happened. fmbot also skips albums with few listeners; lbbot doesn't.
+The bot records each rotation in `featured_log` (album, artist, release group, cover URL, pick mode, timestamp and user) and links `featured_avatar` to the active entry, so the 28-day non-repeat check survives restarts and `/featured` / `/featuredlog` (`,fl`, `,rf`) can display the current avatar and User/Members/Global featured history. `/featured` congratulates the featured user or notes their server display name when they share a server. The current release group and Discord avatar hash stay in `featured_avatar`, so the owner can still block the displayed cover after a restart; a manually replaced avatar does not restore the previous album. Nothing detects explicit covers automatically. When one comes up, the bot owner types `,featured block`: the bot stores the album's release group in `featured_block` (hiding it from `/featured` and `/featuredlog`), never uses it again, and picks a new avatar right away. If no new album can be set (none found, or Discord refuses the change), it resets the avatar to Discord's default, so the blocked cover doesn't stay up. The reply says which of the two happened. fmbot also skips albums with few listeners; LBbot doesn't.
 
 ## History commands
 

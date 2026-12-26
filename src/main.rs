@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
     let intents = gateway_intents();
     let total = http.gateway().authed().await?.model().await?.shards;
     // Also given at login, so a shard that reconnects shows a status before the next count.
-    let presence = UpdatePresencePayload::new(vec![status("/np · lbbot".into())], false, None, Status::Online)?;
+    let presence = UpdatePresencePayload::new(vec![status("/np · LBbot".into())], false, None, Status::Online)?;
     let config = ConfigBuilder::new(token, intents).presence(presence).build();
     fonts.await.context("loading chart fonts")?;
     let shards: Vec<Shard> = (0..total).map(|i| Shard::with_config(ShardId::new(i, total), config.clone())).collect();
@@ -221,7 +221,7 @@ fn gateway_intents() -> Intents {
 
 const DESCRIPTION: &str = "Shows what you're listening to and who in your server listens to the same artist, album or track, from your ListenBrainz history. Start with /login.\n\nOpen source: https://github.com/zoltrons/lbbot";
 
-/// fmbot-style status: "/np · lbbot · N servers · M users", refreshed every 10 minutes on every shard.
+/// fmbot-style status: "/np · LBbot · N servers · M users", refreshed every 10 minutes on every shard.
 async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<bot::Bot>) {
     // Let the shards connect and the GUILD_CREATE events arrive before the first count.
     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -234,7 +234,7 @@ async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<b
                 String::new()
             }
         };
-        match UpdatePresence::new(vec![status(format!("/np · lbbot · {}{users}", bot::count(servers, "server")))], false, None, Status::Online) {
+        match UpdatePresence::new(vec![status(format!("/np · LBbot · {}{users}", bot::count(servers, "server")))], false, None, Status::Online) {
             Ok(presence) => senders.iter().for_each(|s| {
                 let _ = s.command(&presence);
             }),

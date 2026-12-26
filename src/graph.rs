@@ -7,14 +7,14 @@ use crate::draw::{DISPLAY, FALLBACK, MONO, SANS, clip, xml};
 
 const W: f32 = 800.0;
 const SURFACE: &str = "#191919";
-/// ListenBrainz orange, the cards' accent, so a picture and its card read as one thing.
-const BAR: &str = "#eb743b";
+/// Electric LB Violet, the archive cards' accent, so a picture and its card read as one thing.
+const BAR: &str = "#937def";
 const INK: &str = "#ececec";
 const MUTED: &str = "#9a9a9a";
 const GRID: &str = "#ffffff";
 /// One-hue sequential ramp of the accent (dark to light on the dark surface), for the heatmap.
 const RAMP: [(u8, u8, u8); 7] =
-    [(0x5a, 0x26, 0x0f), (0x80, 0x37, 0x16), (0xa8, 0x4a, 0x1f), (0xd0, 0x5f, 0x2a), (0xeb, 0x74, 0x3b), (0xf3, 0xa0, 0x76), (0xf9, 0xcd, 0xb3)];
+    [(0x31, 0x26, 0x5c), (0x48, 0x39, 0x82), (0x60, 0x4f, 0xa8), (0x79, 0x66, 0xcd), (0x93, 0x7d, 0xef), (0xb5, 0xa6, 0xf5), (0xd9, 0xd1, 0xfa)];
 const EMPTY: &str = "#262626";
 
 /// The text above a chart: what is counted (`kicker`), whose (`title`) and over what (`label`).
@@ -40,7 +40,7 @@ fn open(h: f32, head: &Heading) -> String {
 
 fn close(s: &mut String, h: f32) {
     s.push_str(&format!(
-        r##"<text x="{}" y="{}" text-anchor="end" font-family="{MONO}, {FALLBACK}" font-size="10" letter-spacing="2" fill="{MUTED}" fill-opacity="0.6">LBBOT · LISTENBRAINZ</text></svg>"##,
+        r##"<text x="{}" y="{}" text-anchor="end" font-family="{MONO}, {FALLBACK}" font-size="10" letter-spacing="2" fill="{MUTED}" fill-opacity="0.6">LBbot · LISTENBRAINZ</text></svg>"##,
         W - 24.0,
         h - 14.0
     ));
@@ -191,8 +191,8 @@ mod tests {
         assert_eq!(short(1_500), "1.5K");
         assert_eq!(short(2_000_000), "2M");
         assert_eq!(shade(0, 10), EMPTY);
-        assert_eq!(shade(10, 10), "#f9cdb3");
-        assert_eq!(shade(1, 1_000_000), "#5a260f");
+        assert_eq!(shade(10, 10), "#d9d1fa");
+        assert_eq!(shade(1, 1_000_000), "#31265c");
     }
 
     #[test]

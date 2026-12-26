@@ -8,7 +8,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>lbbot card preview</title>
+<title>LBbot card preview</title>
 <style>
   :root {
     --bg: #313338; --text: #dbdee1; --muted: #949ba4; --head: #f2f3f5; --link: #00a8fc;
@@ -112,8 +112,8 @@
 </head>
 <body>
 <header class="page">
-  <h1>lbbot card preview</h1>
-  <p>Left: fmbot, rebuilt by hand from its source (layout, colours, buttons). Right: lbbot's real <code>card()</code>
+  <h1>LBbot card preview</h1>
+  <p>Left: fmbot, rebuilt by hand from its source (layout, colours, buttons). Right: LBbot's real <code>card()</code>
     output for the samples in <code>src/card.rs</code>. Dark theme, approximate Discord CSS.</p>
 </header>
 <main id="out"></main>
@@ -292,13 +292,13 @@ const names = [...Object.keys(FMBOT), ...BRAINZ.map(b => b.name).filter(n => !(n
 document.getElementById("out").innerHTML = names.map(n => {
   const ours = BRAINZ.find(b => b.name === n);
   const fm = FMBOT[n] ? message("fmbot", "#ba0000", FMBOT[n]) : `<div class="empty">no fmbot fixture</div>`;
-  const lb = ours ? message("lbbot", "#353070", { components: ours.components }) : `<div class="empty">no lbbot sample</div>`;
+  const lb = ours ? message("LBbot", "#ec6544", { components: ours.components }) : `<div class="empty">no LBbot sample</div>`;
   const notes = NOTES[n] ? `<ul class="notes">${NOTES[n].map(t => `<li>${t}</li>`).join("")}</ul>` : "";
   return `<section class="pair"><h2>${esc(n)}</h2><div class="cols">
-    <div class="col"><div class="who">fmbot</div>${fm}</div><div class="col"><div class="who">lbbot</div>${lb}</div>
+    <div class="col"><div class="who">fmbot</div>${fm}</div><div class="col"><div class="who">LBbot</div>${lb}</div>
   </div>${notes}</section>`;
 }).join("") + (LIVE.length ? `<section class="pair"><h2>Real replies (live_cards)</h2><div class="cols">${
-  LIVE.map(c => { FILES = c.files || {}; const html = `<div class="col"><div class="who">${esc(c.name)}</div>${message("lbbot", "#353070", c)}</div>`; FILES = {}; return html; }).join("")
+  LIVE.map(c => { FILES = c.files || {}; const html = `<div class="col"><div class="who">${esc(c.name)}</div>${message("LBbot", "#ec6544", c)}</div>`; FILES = {}; return html; }).join("")
 }</div></section>` : "");
 </script>
 </body>

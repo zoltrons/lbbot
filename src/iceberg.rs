@@ -150,7 +150,7 @@ fn svg(title: &str, label: &str, tiers: &[Vec<String>]) -> String {
         }
     }
     s.push_str(&format!(
-        r##"<text x="{}" y="{}" text-anchor="end" font-family="{MONO}, {FALLBACK}" font-size="10" letter-spacing="2" fill="#ffffff" fill-opacity="0.35">LBBOT · LISTENBRAINZ</text></svg>"##,
+        r##"<text x="{}" y="{}" text-anchor="end" font-family="{MONO}, {FALLBACK}" font-size="10" letter-spacing="2" fill="#ffffff" fill-opacity="0.35">LBbot · LISTENBRAINZ</text></svg>"##,
         W - 16.0,
         H - 12.0
     ));

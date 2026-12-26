@@ -1,6 +1,6 @@
 # Privacy
 
-This page describes what lbbot stores, where it gets it from, and how to delete it. It covers the code in this repository. If you use an instance someone else runs, they control the server and its logs.
+This page describes what LBbot stores, where it gets it from, and how to delete it. It covers the code in this repository. If you use an instance someone else runs, they control the server and its logs.
 
 ## What the bot stores
 

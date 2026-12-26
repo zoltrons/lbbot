@@ -5,7 +5,7 @@ fetch("https://api.github.com/repos/zoltrons/lbbot")
     const n = d && d.stargazers_count;
     if (typeof n !== "number") return;
     for (const s of document.querySelectorAll(".gh .stars")) { s.lastChild.textContent = n.toLocaleString("en-US"); s.hidden = false; }
-    for (const a of document.querySelectorAll("a.gh")) a.setAttribute("aria-label", `lbbot on GitHub, ${n} ${n === 1 ? "star" : "stars"}`);
+    for (const a of document.querySelectorAll("a.gh")) a.setAttribute("aria-label", `LBbot on GitHub, ${n} ${n === 1 ? "star" : "stars"}`);
   })
   .catch(() => {});
 

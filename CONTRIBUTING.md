@@ -1,4 +1,4 @@
-# Contributing to lbbot
+# Contributing to LBbot
 
 Thanks for helping. This page covers how to set up the bot locally, what a pull request needs, and what happens after you open one.
 
@@ -6,7 +6,7 @@ Thanks for helping. This page covers how to set up the bot locally, what a pull 
 
 For a bug fix or a small change, open a pull request directly.
 
-For a new command or anything that changes what the bot stores, open an issue first and describe what you want to build. lbbot follows fmbot's commands where ListenBrainz has the data for them, and keeps as little data about people as it can (see [PRIVACY.md](PRIVACY.md)). Agreeing on the shape early saves you from rewriting the change later.
+For a new command or anything that changes what the bot stores, open an issue first and describe what you want to build. LBbot follows fmbot's commands where ListenBrainz has the data for them, and keeps as little data about people as it can (see [PRIVACY.md](PRIVACY.md)). Agreeing on the shape early saves you from rewriting the change later.
 
 Security problems go through [GitHub's private vulnerability reporting](https://github.com/zoltrons/lbbot/security/advisories/new), never a public issue or pull request. See [SECURITY.md](SECURITY.md).
 
@@ -73,4 +73,4 @@ Once it's approved and the checks pass, the maintainer squash-merges it into `ma
 
 ## License
 
-lbbot is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). By opening a pull request you agree that your contribution is licensed the same way.
+LBbot is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). By opening a pull request you agree that your contribution is licensed the same way.

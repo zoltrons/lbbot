@@ -1,8 +1,8 @@
-# lbbot
+# LBbot
 
-lbbot is a Discord bot for [ListenBrainz](https://listenbrainz.org), modeled on [fmbot](https://github.com/fmbot-discord/fmbot). It shows what you are listening to and who else in your server listens to the same artist, album or track.
+LBbot is a Discord bot for [ListenBrainz](https://listenbrainz.org), modeled on [fmbot](https://github.com/fmbot-discord/fmbot). It shows what you are listening to and who else in your server listens to the same artist, album or track.
 
-[Add lbbot to your server](https://discord.com/oauth2/authorize?client_id=1575552236925493248) · [Website and command preview](https://zoltrons.github.io/lbbot/)
+[Add LBbot to your server](https://discord.com/oauth2/authorize?client_id=1575552236925493248) · [Website and command preview](https://zoltrons.github.io/lbbot/)
 
 ## Commands
 
@@ -131,4 +131,4 @@ Without `TELEMETRY_FILE`, the buffers are cleared on restart.
 
 ## License
 
-lbbot is free software under the [GNU Affero General Public License v3.0](LICENSE) or later. If you run a modified version for other people, for example as a public Discord bot, you have to share its source code under the same license.
+LBbot is free software under the [GNU Affero General Public License v3.0](LICENSE) or later. If you run a modified version for other people, for example as a public Discord bot, you have to share its source code under the same license.

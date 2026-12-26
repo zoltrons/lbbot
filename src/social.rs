@@ -18,7 +18,7 @@ use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFoote
 
 use crate::{
     art::with_art,
-    bot::{Bot, COLOR, Ctx, Out, PERIOD_CHOICES, bold_count, count, escape, link_text, num, reply},
+    bot::{ARCHIVE_COLOR, Bot, COLOR, Ctx, Out, PERIOD_CHOICES, bold_count, count, escape, link_text, num, reply},
     db::{IdentityMatch, Kind, User},
     hist::{
         account_changed, ago, date, embed, extract_mention, kind_word, lb_user, member_missing,
@@ -476,7 +476,7 @@ impl Bot {
         }).collect();
         let page_tag = if page > 0 { format!(" · p{}", page + 1) } else { String::new() };
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label}{page_tag})", kind_word(kind))).url(crate::lb::profile_url(lb_name)))
             .description(lines.join("\n"))
             .build();
@@ -577,7 +577,7 @@ impl Bot {
             count(slice.len(), "play"),
         );
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label})", kind_word(kind))).url(crate::lb::profile_url(&user.lb_name)))
             .description(desc)
             .footer(EmbedFooterBuilder::new(footer))
@@ -909,7 +909,7 @@ impl Bot {
             }
         };
         let mut e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .title(format!("Profile · {name}"))
             .url(crate::lb::profile_url(&user.lb_name))
             .description(lines.join("\n"))
@@ -956,7 +956,7 @@ impl Bot {
             lines.push(self.format_resolved_pin(&pin).await);
         }
         let mut e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .title(format!("Profile · {lb_name}"))
             .url(crate::lb::profile_url(lb_name))
             .description(lines.join("\n"))
@@ -1017,7 +1017,7 @@ impl Bot {
             format!("**{title}** — {} · {}", escape(&artist), ago(f.created))
         });
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("{icon} {word} · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new("Straight from ListenBrainz recording feedback"))
@@ -1054,7 +1054,7 @@ impl Bot {
             format!("**{}** — {}{active} · {}{blurb}", escape(&track), escape(&artist), ago(p.created))
         });
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("📌 Pinned recordings · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new("ListenBrainz pinned recordings"))
@@ -1123,7 +1123,7 @@ impl Bot {
             lines.join("\n")
         };
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .title(format!("👑 Crowns for {name}"))
             .description(desc)
             .footer(EmbedFooterBuilder::new(format!("Page {}/{pages} · {} in total", page + 1, count(total, "crown"))))

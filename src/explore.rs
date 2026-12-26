@@ -6,7 +6,7 @@ use anyhow::Result;
 use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder, ImageSource};
 
 use crate::{
-    bot::{Bot, COLOR, Ctx, Out, bold_count, count, escape, link_text, num, reply},
+    bot::{ARCHIVE_COLOR, Bot, COLOR, Ctx, Out, bold_count, count, escape, link_text, num, reply},
     db::{Kind, User},
     hist::{extract_mention, lb_user, numbered, opts},
 };
@@ -152,7 +152,7 @@ impl Bot {
             format!("{} **{}** `{bar}` {}{plays}", country_flag(&r.country), country_label(&r.country), count(r.artist_count, "artist"))
         });
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Artist map ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("{} {} in total · ListenBrainz", rows.len(), if rows.len() == 1 { "country" } else { "countries" })))
@@ -189,7 +189,7 @@ impl Bot {
             }
         });
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Recommendations · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new("Recommended by ListenBrainz"))
@@ -222,7 +222,7 @@ impl Bot {
             format!("**{name}**{date}")
         });
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Made for {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new("ListenBrainz Weekly Jams, Exploration & Daily Jams"))
@@ -266,7 +266,7 @@ impl Bot {
     async fn explore_color(&self, raw: &str) -> Result<Out> {
         let hex = raw.trim().trim_start_matches('#').to_ascii_lowercase();
         if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(reply("Give a 6-digit hex color, e.g. `,color #eb743b` or `/explore color hex:eb743b`.").into());
+            return Ok(reply("Give a 6-digit hex color, e.g. `,color #ec6544` or `/explore color hex:ec6544`.").into());
         }
         let accent = u32::from_str_radix(&hex, 16).unwrap_or(COLOR);
         let releases = self.ingest.lb.explore_color(&hex).await?;
@@ -361,7 +361,7 @@ impl Bot {
             }
         }
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Year in Music {y} · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(if lines.is_empty() { "No Year in Music summary available.".into() } else { lines.join("\n") })
             .footer(EmbedFooterBuilder::new("Official ListenBrainz Year in Music stats"))
@@ -488,7 +488,7 @@ impl Bot {
             "ListenBrainz top listeners".into()
         };
         let mut e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Top listeners ({label}) · {heading}")).url(crate::lb::page_url(page_kind, &mbid)))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(footer));
@@ -522,7 +522,7 @@ impl Bot {
             format!("**{}** `{bar}` {}", escape(&crate::draw::clip(genre, 40)), count(*plays, "play"))
         });
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Top genres ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("{} in total · ListenBrainz", count(rows.len(), "genre"))))
@@ -561,7 +561,7 @@ impl Bot {
         });
         let footer = format!("Peak year: {} ({}) · ListenBrainz", peak_year.0, count(peak_year.1, "play"));
         let e = EmbedBuilder::new()
-            .color(COLOR)
+            .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Eras ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(lines.collect::<Vec<_>>().join("\n"))
             .footer(EmbedFooterBuilder::new(footer))

@@ -38,8 +38,12 @@ use crate::{art::{Art, ArtKey, with_art}, roster::{MemberState, Repair, RosterGa
 
 const DEFAULT_PREFIX: &str = ",";
 const SETTINGS: &str = "[listenbrainz.org/settings](https://listenbrainz.org/settings/)";
-/// ListenBrainz's orange: the default card accent. LB's purple (0x353070) barely shows on Discord's dark theme.
-pub(crate) const COLOR: u32 = 0xEB743B;
+/// Ember Orange (ListenBrainz orange warmed with 20% LB purple): live/now-playing/social/default accent.
+/// Passes WCAG UI contrast on all four Discord themes (Ash 3.90, Dark 5.38, Onyx 6.51, Light 3.12).
+pub(crate) const COLOR: u32 = 0xEC6544;
+/// Electric LB Violet (ListenBrainz purple lifted for Discord): stats, charts, history, and profile accent.
+/// Passes WCAG UI contrast on all four Discord themes (Ash 3.85, Dark 5.30, Onyx 6.42, Light 3.16).
+pub(crate) const ARCHIVE_COLOR: u32 = 0x937DEF;
 /// Errors get Discord's red, so they don't look like answers.
 const ERROR_COLOR: u32 = 0xED4245;
 
@@ -521,7 +525,7 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             )
             .option(
                 SubCommandBuilder::new("color", "Find albums matching a cover color")
-                    .option(StringBuilder::new("hex", "Hex color, e.g. #eb743b").required(true)),
+                    .option(StringBuilder::new("hex", "Hex color, e.g. #ec6544").required(true)),
             )
             .option(
                 SubCommandBuilder::new("yim", "ListenBrainz Year in Music highlights")
@@ -556,9 +560,9 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("wk", "Who listens to an artist in this server").option(query("Artist")).build(),
         cmd("wkalbum", "Who listens to an album in this server").option(query("Artist - Album")).build(),
         cmd("wktrack", "Who listens to a track in this server").option(query("Artist - Track")).build(),
-        cmd("gwk", "Who listens to an artist across lbbot").option(query("Artist")).build(),
-        cmd("gwkalbum", "Who listens to an album across lbbot").option(query("Artist - Album")).build(),
-        cmd("gwktrack", "Who listens to a track across lbbot").option(query("Artist - Track")).build(),
+        cmd("gwk", "Who listens to an artist across LBbot").option(query("Artist")).build(),
+        cmd("gwkalbum", "Who listens to an album across LBbot").option(query("Artist - Album")).build(),
+        cmd("gwktrack", "Who listens to a track across LBbot").option(query("Artist - Track")).build(),
         cmd("crowns", "Artist crowns held in this server").option(target_user()).build(),
         cmd("crownleaderboard", "Members with the most crowns in this server").build(),
         cmd("server", "Server leaderboards, iceberg and awards")

@@ -206,7 +206,7 @@ async fn fetch_featured_albums(lb: &crate::lb::Lb, user: &str, mode: i32) -> Res
 const AVATAR_MIN_EDGE: u32 = 256;
 const AVATAR_MAX_EDGE: u32 = 512;
 
-/// Stamps the F1 ListenBrainz badge (tight `#EB743B` pill with thin `#1E1F22` outline at bottom-center)
+/// Stamps the F1 ListenBrainz badge (tight `#EC6544` pill with thin `#1E1F22` outline at bottom-center)
 /// onto a center-cropped square copy of the cover and returns a PNG data URI for Discord.
 fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
     use base64::Engine;
@@ -225,7 +225,7 @@ fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 128 128">
   <rect x="44" y="92" width="40" height="24" rx="12" fill="#1e1f22"/>
-  <rect x="46.5" y="94.5" width="35" height="19" rx="9.5" fill="#eb743b"/>
+  <rect x="46.5" y="94.5" width="35" height="19" rx="9.5" fill="#ec6544"/>
   <text x="64" y="109.5" text-anchor="middle" font-size="16" font-weight="800" fill="#ffffff" font-family="{}, {}" letter-spacing="0.3">LB</text>
 </svg>"##,
         crate::draw::DISPLAY,
@@ -621,14 +621,14 @@ mod tests {
         let cover_px = out.pixel(AVATAR_MAX_EDGE / 2, 50).unwrap();
         assert!([(cover_px.red(), 20), (cover_px.green(), 40), (cover_px.blue(), 80)].iter().all(|&(got, want)| got.abs_diff(want) <= 3), "{cover_px:?}");
 
-        // Pill interior contains ListenBrainz orange (#EB743B), white `LB` letters, and `#1E1F22` outline.
+        // Pill interior contains Ember Orange (#EC6544), white `LB` letters, and `#1E1F22` outline.
         let (mut orange, mut white, mut outline) = (0usize, 0usize, 0usize);
         let (x0, x1) = (44 * AVATAR_MAX_EDGE / 128, 84 * AVATAR_MAX_EDGE / 128);
         let (y0, y1) = (92 * AVATAR_MAX_EDGE / 128, 116 * AVATAR_MAX_EDGE / 128);
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = out.pixel(x, y).unwrap();
-                if (p.red(), p.green(), p.blue()) == (0xEB, 0x74, 0x3B) {
+                if (p.red(), p.green(), p.blue()) == (0xEC, 0x65, 0x44) {
                     orange += 1;
                 } else if p.red() > 240 && p.green() > 240 && p.blue() > 240 {
                     white += 1;
