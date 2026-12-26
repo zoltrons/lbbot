@@ -122,7 +122,7 @@ impl Bot {
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("{} from your artists on ListenBrainz", count(releases.len(), "release"))));
         if let Some(url) = cover
-            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, 250))
+            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, crate::lb::CARD_COVER_PX))
         {
             e = e.thumbnail(img);
         }
@@ -289,7 +289,7 @@ impl Bot {
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new("ListenBrainz cover art color index"));
         if let Some(url) = cover
-            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, 250))
+            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, crate::lb::CARD_COVER_PX))
         {
             e = e.thumbnail(img);
         }
@@ -399,7 +399,7 @@ impl Bot {
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new("Sitewide ListenBrainz statistics"));
         if let Some(url) = cover
-            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, 250))
+            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, crate::lb::CARD_COVER_PX))
         {
             e = e.thumbnail(img);
         }
@@ -493,7 +493,7 @@ impl Bot {
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(footer));
         if let Some(url) = stats.cover.as_deref()
-            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, 250))
+            && let Ok(img) = ImageSource::url(crate::lb::thumb(url, crate::lb::CARD_COVER_PX))
         {
             e = e.thumbnail(img);
         }

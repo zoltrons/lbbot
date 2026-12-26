@@ -735,7 +735,7 @@ impl Bot {
         if let Some(url) = art.url {
             card = card.url(url);
         }
-        if let Some(image) = art.cover.and_then(|url| ImageSource::url(url).ok()) {
+        if let Some(image) = art.cover.and_then(|url| ImageSource::url(crate::lb::thumb(&url, crate::lb::CARD_COVER_PX)).ok()) {
             card = card.image(image);
         } else {
             card = card.description("No cover available. Open the album title to look it up on ListenBrainz.");
