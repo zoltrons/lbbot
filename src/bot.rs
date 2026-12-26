@@ -1197,241 +1197,267 @@ impl Bot {
             guild: interaction_guild(i),
             name: display_name(user, i.member.as_ref().and_then(|m| m.nick.as_deref())),
         };
-        let client = self.http.interaction(self.app_id);
         match &i.data {
             Some(InteractionData::ApplicationCommand(data)) if i.kind == InteractionType::ApplicationCommandAutocomplete => {
-                return self.autocomplete(i, data, received).await;
+                self.autocomplete(i, data, received).await
             }
             Some(InteractionData::ApplicationCommand(data)) => {
-                let Some(cmd) = parse_slash(data) else {
-                    return self.ephemeral(i, "This command is outdated. Try reloading Discord.").await;
-                };
-                // Enforce Manage Server in code as well as Discord's default command permissions.
-                if cmd.requires_manage_guild() && !has_manage_guild(i) {
-                    return self.ephemeral(i, "You need the **Manage Server** permission to run this command.").await;
-                }
-                if cmd == Cmd::RefreshMembers {
-                    // Acknowledge before waiting for any roster write already in progress.
-                    self.defer(i.id, &i.token, true).await?;
-                    let text = match ctx.guild.map(|g| Id::new(g as u64)) {
-                        Some(g) => match self.request_members(g, sender).await {
-                            Ok(()) => "Reloading the member list. WhoKnows will reflect it once the list is complete.",
-                            Err(e) => {
-                                tracing::warn!(error = %redacted(e.as_ref()), "couldn't request server membership");
-                                "Couldn't request the member list. Please try again."
-                            }
-                        },
-                        None => "This command only works in servers.",
-                    };
-                    client.update_response(&i.token).flags(V2).components(Some(&card(&reply(text), &[]))).await?;
-                    return Ok(());
-                }
-                if cmd == Cmd::Login {
-                    client.create_response(i.id, &i.token, &login_modal()).await?;
-                    return Ok(());
-                }
-                // Fast O(1) in-memory registration check before deferring: avoids public channel spam for unregistered users.
-                if cmd.requires_account() && !self.db().is_registered(ctx.discord_id) {
-                    return self.ephemeral_out(i, &login_first()).await;
-                }
-                let ephemeral = matches!(
-                    cmd,
-                    Cmd::Privacy { .. } | Cmd::Remove { .. } | Cmd::Prefix(_) | Cmd::Chart { private: true, .. }
-                        | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
-                );
-                let sending = Instant::now();
-                let enrich = self.respond(i.id, &i.token, ephemeral, received, self.run_quick(&ctx, cmd)).await?;
-                tracing::debug!(cmd = %data.name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "slash reply delivered");
-                if let Some(enrich) = enrich {
-                    let (http, app, token) = (self.http.clone(), self.app_id, i.token.clone());
-                    tokio::spawn(traced(tracing::info_span!(parent: None, "enrich", cmd = %data.name, via = "interaction"), async move {
-                        let Some(out) = enrich.await else { return Ok(()) };
-                        http.interaction(app).update_response(&token).flags(V2).components(Some(&out.card())).await?;
-                        Ok(())
-                    }));
-                }
+                Box::pin(self.on_slash(i, data, sender, &ctx, received)).await
             }
             Some(InteractionData::MessageComponent(data)) => {
-                if let Some((owner, chart)) = crate::chart::from_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can edit this chart.").await;
+                Box::pin(self.on_component(i, data, &ctx)).await
+            }
+            Some(InteractionData::ModalSubmit(data)) => {
+                Box::pin(self.on_modal(i, data, &ctx, received, login_guard)).await
+            }
+            _ => self.ephemeral(i, "This interaction is no longer supported. Please run the command again.").await,
+        }
+    }
+
+    async fn on_slash(&self, i: &Interaction, data: &CommandData, sender: &MessageSender, ctx: &Ctx, received: Instant) -> Result<()> {
+        let client = self.http.interaction(self.app_id);
+        let Some(cmd) = parse_slash(data) else {
+            return self.ephemeral(i, "This command is outdated. Try reloading Discord.").await;
+        };
+        // Enforce Manage Server in code as well as Discord's default command permissions.
+        if cmd.requires_manage_guild() && !has_manage_guild(i) {
+            return self.ephemeral(i, "You need the **Manage Server** permission to run this command.").await;
+        }
+        if cmd == Cmd::RefreshMembers {
+            // Acknowledge before waiting for any roster write already in progress.
+            self.defer(i.id, &i.token, true).await?;
+            let text = match ctx.guild.map(|g| Id::new(g as u64)) {
+                Some(g) => match self.request_members(g, sender).await {
+                    Ok(()) => "Reloading the member list. WhoKnows will reflect it once the list is complete.",
+                    Err(e) => {
+                        tracing::warn!(error = %redacted(e.as_ref()), "couldn't request server membership");
+                        "Couldn't request the member list. Please try again."
                     }
-                    client.create_response(i.id, &i.token, &crate::chart::modal(owner, &chart)).await?;
-                    return Ok(());
+                },
+                None => "This command only works in servers.",
+            };
+            client.update_response(&i.token).flags(V2).components(Some(&card(&reply(text), &[]))).await?;
+            return Ok(());
+        }
+        if cmd == Cmd::Login {
+            client.create_response(i.id, &i.token, &login_modal()).await?;
+            return Ok(());
+        }
+        // Fast O(1) in-memory registration check before deferring: avoids public channel spam for unregistered users.
+        if cmd.requires_account() && !self.db().is_registered(ctx.discord_id) {
+            return self.ephemeral_out(i, &login_first()).await;
+        }
+        let ephemeral = matches!(
+            cmd,
+            Cmd::Privacy { .. } | Cmd::Remove { .. } | Cmd::Prefix(_) | Cmd::Chart { private: true, .. }
+                | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
+        );
+        let sending = Instant::now();
+        let enrich = self.respond(i.id, &i.token, ephemeral, received, self.run_quick(ctx, cmd)).await?;
+        tracing::debug!(cmd = %data.name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "slash reply delivered");
+        if let Some(enrich) = enrich {
+            let (http, app, token) = (self.http.clone(), self.app_id, i.token.clone());
+            tokio::spawn(traced(tracing::info_span!(parent: None, "enrich", cmd = %data.name, via = "interaction"), async move {
+                let Some(out) = enrich.await else { return Ok(()) };
+                http.interaction(app).update_response(&token).flags(V2).components(Some(&out.card())).await?;
+                Ok(())
+            }));
+        }
+        Ok(())
+    }
+
+    async fn on_component(
+        &self, i: &Interaction, data: &twilight_model::application::interaction::message_component::MessageComponentInteractionData, ctx: &Ctx,
+    ) -> Result<()> {
+        let client = self.http.interaction(self.app_id);
+        if let Some((owner, chart)) = crate::chart::from_button(&data.custom_id) {
+            if owner != ctx.discord_id {
+                return self.ephemeral(i, "Only the person who ran the command can edit this chart.").await;
+            }
+            client.create_response(i.id, &i.token, &crate::chart::modal(owner, &chart)).await?;
+            return Ok(());
+        }
+        if data.custom_id == LOGIN_BUTTON {
+            client.create_response(i.id, &i.token, &login_modal()).await?;
+            return Ok(());
+        }
+        if let Some((source, owner)) = parse_reexport_button(&data.custom_id) {
+            return Box::pin(self.reexport_press(i, ctx, source, owner)).await;
+        }
+        if let Some((action, owner)) = parse_remove_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, "confirm this", Box::pin(async {
+                if action == "confirm" {
+                    self.run(ctx, Cmd::Remove { confirm: true, interactive: false }).await
+                } else {
+                    Ok(reply("Cancelled. Your account and data were kept.").into())
                 }
-                if data.custom_id == LOGIN_BUTTON {
-                    client.create_response(i.id, &i.token, &login_modal()).await?;
-                    return Ok(());
-                }
-                if let Some((source, owner)) = parse_reexport_button(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        let what = if source == "u" { "start this re-import" } else { "re-import this history" };
-                        return self.ephemeral(i, &format!("Only the person who ran the command can {what}.")).await;
-                    }
-                    let Some(user) = self.db().user_by_discord(ctx.discord_id).await? else {
-                        return self.ephemeral_out(i, &login_first()).await;
-                    };
-                    if source == "c" && user.indexed && !user.reexport_needed {
-                        return self.ephemeral(i, "Your history is already in sync. Run `,update full` if you still want a fresh export.").await;
-                    }
-                    match self.plan_full_export(&user, true) {
-                        ReexportPlan::NeedsToken => {
-                            client.create_response(i.id, &i.token, &login_modal()).await?;
-                            return Ok(());
-                        }
-                        ReexportPlan::AlreadyRunning(msg) => {
-                            return self.ephemeral(i, &msg).await;
-                        }
-                        ReexportPlan::Ready { message, guard, notification, force } => {
-                            if source == "u" {
-                                let resp = InteractionResponse {
-                                    kind: InteractionResponseType::UpdateMessage,
-                                    data: Some(InteractionResponseData {
-                                        components: Some(card(&reply(message), &[])),
-                                        embeds: Some(Vec::new()),
-                                        flags: Some(V2),
-                                        ..Default::default()
-                                    }),
-                                };
-                                client.create_response(i.id, &i.token, &resp).await?;
-                            } else {
-                                self.ephemeral(i, &message).await?;
-                            }
-                            self.notify_when_indexed(user.id, ctx.discord_id, Some(i.token.clone()), ctx.received, guard, notification, force);
-                            return Ok(());
-                        }
-                    }
-                }
-                if let Some((action, owner)) = parse_remove_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, "confirm this", async {
-                        if action == "confirm" {
-                            self.run(&ctx, Cmd::Remove { confirm: true, interactive: false }).await
-                        } else {
-                            Ok(reply("Cancelled. Your account and data were kept.").into())
-                        }
-                    }).await;
-                }
-                if let Some(owner) = parse_privacy_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, "change this setting", async {
-                        let Some(user) = self.registered(&ctx).await? else { return Ok(login_first()) };
-                        let hidden = self.db().toggle_private(user.id).await?;
-                        Ok(self.privacy_card(ctx.discord_id, hidden, &user, None))
-                    }).await;
-                }
-                if let Some(owner) = parse_delete_token_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, "change this setting", async {
-                        let Some(user) = self.registered(&ctx).await? else { return Ok(login_first()) };
-                        let notice = self.delete_stored_token(&user).await?;
-                        let (hidden, fresh) = (self.db().is_private(user.id).await?, self.db().user(user.id).await?);
-                        Ok(self.privacy_card(ctx.discord_id, hidden, &fresh, Some(notice)))
-                    }).await;
-                }
-                if let Some(owner) = parse_help_select(&data.custom_id) {
-                    if owner != ctx.discord_id {
-                        return self.ephemeral(i, "Only the person who ran the command can browse this help menu.").await;
-                    }
-                    let category = data.values.first().map(String::as_str);
-                    let out = self.help_card(ctx.discord_id, category);
+            })).await;
+        }
+        if let Some(owner) = parse_privacy_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, "change this setting", Box::pin(async {
+                let Some(user) = self.registered(ctx).await? else { return Ok(login_first()) };
+                let hidden = self.db().toggle_private(user.id).await?;
+                Ok(self.privacy_card(ctx.discord_id, hidden, &user, None))
+            })).await;
+        }
+        if let Some(owner) = parse_delete_token_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, "change this setting", Box::pin(async {
+                let Some(user) = self.registered(ctx).await? else { return Ok(login_first()) };
+                let notice = self.delete_stored_token(&user).await?;
+                let (hidden, fresh) = (self.db().is_private(user.id).await?, self.db().user(user.id).await?);
+                Ok(self.privacy_card(ctx.discord_id, hidden, &fresh, Some(notice)))
+            })).await;
+        }
+        if let Some(owner) = parse_help_select(&data.custom_id) {
+            if owner != ctx.discord_id {
+                return self.ephemeral(i, "Only the person who ran the command can browse this help menu.").await;
+            }
+            let category = data.values.first().map(String::as_str);
+            let out = self.help_card(ctx.discord_id, category);
+            let resp = InteractionResponse {
+                kind: InteractionResponseType::UpdateMessage,
+                data: Some(InteractionResponseData {
+                    components: Some(out.card()),
+                    embeds: Some(Vec::new()),
+                    flags: Some(V2),
+                    ..Default::default()
+                }),
+            };
+            client.create_response(i.id, &i.token, &resp).await?;
+            return Ok(());
+        }
+        if let Some(artist_id) = crate::social::parse_np_wk(&data.custom_id) {
+            // Anyone may press this one; the answer is a new message.
+            if !self.db().is_registered(ctx.discord_id) {
+                return self.ephemeral_out(i, &login_first()).await;
+            }
+            self.defer(i.id, &i.token, false).await?;
+            let out = Box::pin(self.wk_press(ctx, Kind::Artist, false, artist_id, 0)).await.unwrap_or_else(failed);
+            client.update_response(&i.token).flags(V2).components(Some(&out.card())).await?;
+            return Ok(());
+        }
+        if let Some((owner, kind, global, entity_id, page)) = crate::social::parse_wk_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.wk_press(ctx, kind, global, entity_id, page))).await;
+        }
+        if let Some((owner, target_user_id, kind, days, page)) = crate::social::parse_top_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.top_turn(ctx, target_user_id, kind, days, page))).await;
+        }
+        if let Some((owner, target)) = crate::social::parse_profile_select(&data.custom_id) {
+            let Some(period) = data.values.first().filter(|v| crate::stats::period(v).is_some()) else {
+                return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
+            };
+            let cmd = Cmd::Profile { arg: format!("{target} {period}") };
+            return self.redraw(i, ctx, owner, "change the period", Box::pin(self.run(ctx, cmd))).await;
+        }
+        if let Some((owner, target_user_id, page)) = crate::social::parse_crowns_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.crowns_turn(ctx, target_user_id, page))).await;
+        }
+        if let Some((owner, kind, global)) = crate::social::parse_namesake_select(&data.custom_id) {
+            let Some(entity_id) = data.values.first().and_then(|v| v.parse::<i32>().ok()) else {
+                return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
+            };
+            return self.redraw(i, ctx, owner, "pick a match", Box::pin(self.wk_press(ctx, kind, global, entity_id, 0))).await;
+        }
+        if let Some((owner, target_uid)) = crate::featured::parse_log_select(&data.custom_id) {
+            let Some(view) = data.values.first().and_then(|v| crate::featured::FeaturedView::from_code(v)) else {
+                return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
+            };
+            return self.redraw(i, ctx, owner, "switch this view", Box::pin(self.featuredlog_turn(ctx, view, target_uid, 0))).await;
+        }
+        if let Some((owner, view, target_uid, page)) = crate::featured::parse_log_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.featuredlog_turn(ctx, view, target_uid, page))).await;
+        }
+        if let Some((owner, today, page, target_uid)) = crate::hist::overview_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.overview_turn(ctx, today, page, target_uid))).await;
+        }
+        self.ephemeral(i, "This button or menu is outdated. Please run the command again.").await
+    }
+
+    async fn reexport_press(&self, i: &Interaction, ctx: &Ctx, source: &str, owner: i64) -> Result<()> {
+        if owner != ctx.discord_id {
+            let what = if source == "u" { "start this re-import" } else { "re-import this history" };
+            return self.ephemeral(i, &format!("Only the person who ran the command can {what}.")).await;
+        }
+        let Some(user) = self.db().user_by_discord(ctx.discord_id).await? else {
+            return self.ephemeral_out(i, &login_first()).await;
+        };
+        if source == "c" && user.indexed && !user.reexport_needed {
+            return self.ephemeral(i, "Your history is already in sync. Run `,update full` if you still want a fresh export.").await;
+        }
+        let client = self.http.interaction(self.app_id);
+        match self.plan_full_export(&user, true) {
+            ReexportPlan::NeedsToken => {
+                client.create_response(i.id, &i.token, &login_modal()).await?;
+                Ok(())
+            }
+            ReexportPlan::AlreadyRunning(msg) => self.ephemeral(i, &msg).await,
+            ReexportPlan::Ready { message, guard, notification, force } => {
+                if source == "u" {
                     let resp = InteractionResponse {
                         kind: InteractionResponseType::UpdateMessage,
                         data: Some(InteractionResponseData {
-                            components: Some(out.card()),
+                            components: Some(card(&reply(message), &[])),
                             embeds: Some(Vec::new()),
                             flags: Some(V2),
                             ..Default::default()
                         }),
                     };
                     client.create_response(i.id, &i.token, &resp).await?;
-                    return Ok(());
-                }
-                if let Some(artist_id) = crate::social::parse_np_wk(&data.custom_id) {
-                    // Anyone may press this one; the answer is a new message.
-                    if !self.db().is_registered(ctx.discord_id) {
-                        return self.ephemeral_out(i, &login_first()).await;
-                    }
-                    self.defer(i.id, &i.token, false).await?;
-                    let out = self.wk_press(&ctx, Kind::Artist, false, artist_id, 0).await.unwrap_or_else(failed);
-                    client.update_response(&i.token).flags(V2).components(Some(&out.card())).await?;
-                    return Ok(());
-                }
-                if let Some((owner, kind, global, entity_id, page)) = crate::social::parse_wk_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.wk_press(&ctx, kind, global, entity_id, page)).await;
-                }
-                if let Some((owner, target_user_id, kind, days, page)) = crate::social::parse_top_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.top_turn(&ctx, target_user_id, kind, days, page)).await;
-                }
-                if let Some((owner, target)) = crate::social::parse_profile_select(&data.custom_id) {
-                    let Some(period) = data.values.first().filter(|v| crate::stats::period(v).is_some()) else {
-                        return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
-                    };
-                    let cmd = Cmd::Profile { arg: format!("{target} {period}") };
-                    return self.redraw(i, &ctx, owner, "change the period", self.run(&ctx, cmd)).await;
-                }
-                if let Some((owner, target_user_id, page)) = crate::social::parse_crowns_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.crowns_turn(&ctx, target_user_id, page)).await;
-                }
-                if let Some((owner, kind, global)) = crate::social::parse_namesake_select(&data.custom_id) {
-                    let Some(entity_id) = data.values.first().and_then(|v| v.parse::<i32>().ok()) else {
-                        return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
-                    };
-                    return self.redraw(i, &ctx, owner, "pick a match", self.wk_press(&ctx, kind, global, entity_id, 0)).await;
-                }
-                if let Some((owner, target_uid)) = crate::featured::parse_log_select(&data.custom_id) {
-                    let Some(view) = data.values.first().and_then(|v| crate::featured::FeaturedView::from_code(v)) else {
-                        return self.ephemeral(i, "Invalid selection. Please run the command again.").await;
-                    };
-                    return self.redraw(i, &ctx, owner, "switch this view", self.featuredlog_turn(&ctx, view, target_uid, 0)).await;
-                }
-                if let Some((owner, view, target_uid, page)) = crate::featured::parse_log_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.featuredlog_turn(&ctx, view, target_uid, page)).await;
-                }
-                if let Some((owner, today, page, target_uid)) = crate::hist::overview_button(&data.custom_id) {
-                    return self.redraw(i, &ctx, owner, TURN_PAGES, self.overview_turn(&ctx, today, page, target_uid)).await;
-                }
-                return self.ephemeral(i, "This button or menu is outdated. Please run the command again.").await;
-            }
-            Some(InteractionData::ModalSubmit(data)) if data.custom_id.starts_with("chm:") => {
-                let value = |id: &str| data.components.iter().find_map(|c| modal_values(c, id)).unwrap_or_default();
-                let Some((owner, chart)) = crate::chart::from_modal(&data.custom_id, value) else {
-                    return self.ephemeral(i, "This form is outdated. Please run the chart command again.").await;
-                };
-                if owner != ctx.discord_id {
-                    return self.ephemeral(i, "Only the person who ran the command can edit this chart.").await;
-                }
-                let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
-                client.create_response(i.id, &i.token, &resp).await?;
-                // An error keeps the Edit button, so a hiccup doesn't end the chart.
-                let out = self.chart(&ctx, &chart).await.unwrap_or_else(|e| Out { components: vec![crate::chart::edit_button(owner, &chart)], ..failed(e) });
-                // Keeping no old attachments drops the previous picture, also when the new reply has none.
-                let card = out.card();
-                let update = client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&card));
-                let sending = Instant::now();
-                update.keep_attachment_ids(&[]).attachments(&out.files).await?;
-                tracing::debug!(elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "chart edit delivered");
-            }
-            Some(InteractionData::ModalSubmit(data)) if data.custom_id == "login" => {
-                let guard = Self::acknowledge_login(login_guard, self.defer(i.id, &i.token, true)).await?;
-                let out = if let Some(guard) = guard {
-                    let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
-                    let keep_token = data.components.iter().find_map(|c| modal_values(c, "keep_token"))
-                        .and_then(|v| v.into_iter().next()).as_deref() != Some("delete");
-                    self.login(&ctx, token.trim(), keep_token, &i.token, guard).await.unwrap_or_else(error_reply)
                 } else {
-                    reply("Your account is already being linked or updated. Try again shortly.")
-                };
-                client.update_response(&i.token).flags(V2).components(Some(&card(&out, &[]))).await?;
-            }
-            _ => {
-                return self.ephemeral(i, "This interaction is no longer supported. Please run the command again.").await;
+                    self.ephemeral(i, &message).await?;
+                }
+                self.notify_when_indexed(user.id, ctx.discord_id, Some(i.token.clone()), ctx.received, guard, notification, force);
+                Ok(())
             }
         }
-        Ok(())
+    }
+
+    async fn on_modal(
+        &self, i: &Interaction, data: &twilight_model::application::interaction::modal::ModalInteractionData,
+        ctx: &Ctx, received: Instant, login_guard: Option<crate::ingest::BusyGuard>,
+    ) -> Result<()> {
+        let client = self.http.interaction(self.app_id);
+        if data.custom_id.starts_with("chm:") {
+            let value = |id: &str| data.components.iter().find_map(|c| modal_values(c, id)).unwrap_or_default();
+            let Some((owner, chart)) = crate::chart::from_modal(&data.custom_id, value) else {
+                return self.ephemeral(i, "This form is outdated. Please run the chart command again.").await;
+            };
+            if owner != ctx.discord_id {
+                return self.ephemeral(i, "Only the person who ran the command can edit this chart.").await;
+            }
+            let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+            client.create_response(i.id, &i.token, &resp).await?;
+            // An error keeps the Edit button, so a hiccup doesn't end the chart.
+            let out = self.chart(ctx, &chart).await.unwrap_or_else(|e| Out { components: vec![crate::chart::edit_button(owner, &chart)], ..failed(e) });
+            // Keeping no old attachments drops the previous picture, also when the new reply has none.
+            let card = out.card();
+            let update = client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&card));
+            let sending = Instant::now();
+            update.keep_attachment_ids(&[]).attachments(&out.files).await?;
+            tracing::debug!(elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "chart edit delivered");
+            return Ok(());
+        }
+        if data.custom_id == "login" {
+            let guard = Self::acknowledge_login(login_guard, self.defer(i.id, &i.token, true)).await?;
+            let out = if let Some(guard) = guard {
+                let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
+                let keep_token = data.components.iter().find_map(|c| modal_values(c, "keep_token"))
+                    .and_then(|v| v.into_iter().next()).as_deref() != Some("delete");
+                self.login(ctx, token.trim(), keep_token, &i.token, guard).await.unwrap_or_else(error_reply)
+            } else {
+                reply("Your account is already being linked or updated. Try again shortly.")
+            };
+            client.update_response(&i.token).flags(V2).components(Some(&card(&out, &[]))).await?;
+            return Ok(());
+        }
+        self.ephemeral(i, "This interaction is no longer supported. Please run the command again.").await
     }
 
     /// A press that only `owner` may make ("Only the person who ran the command can `what`."): replaces the card with
     /// the one `run` gives. `run` doesn't start for anyone else.
     async fn redraw(
-        &self, i: &Interaction, ctx: &Ctx, owner: i64, what: &str, run: impl std::future::Future<Output = Result<Out>>,
+        &self, i: &Interaction, ctx: &Ctx, owner: i64, what: &str,
+        run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Out>> + Send + '_>>,
     ) -> Result<()> {
         if owner != ctx.discord_id {
             return self.ephemeral(i, &format!("Only the person who ran the command can {what}.")).await;
@@ -1920,7 +1946,7 @@ impl Bot {
             },
             _ => "",
         };
-        let mut desc = np_text(&t.track_name, &t.artist_name, album, art.url.as_deref().or(t.origin_url.as_deref()), played_at);
+        let mut desc = np_text(&t.track_name, &t.artist_name, album, np_track_url(art.url.as_deref(), t.origin_url.as_deref()), played_at);
         if !badge.is_empty() {
             if let Some(pos) = desc.find('\n') {
                 desc.insert_str(pos, badge);
@@ -2250,10 +2276,15 @@ impl Bot {
             .with_reexport(ctx.discord_id, true, user))
     }
 
-/// The listen's mapping with the Spotify ids its player sent (`spotify_album`, `spotify_artist`) and the release it
-/// said it played (`played_release`: the mapping's own `release_mbid` is the recording's canonical one), for the art.
+/// The listen's mapping with the Spotify ids its player sent (`spotify_album`, `spotify_track`, `spotify_artist`)
+/// and the release it said it played (`played_release`: the mapping's own `release_mbid` is the recording's canonical one), for the art.
 pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> Value {
-    for (key, id) in [("spotify_album", &t.spotify_album), ("spotify_artist", &t.spotify_artist), ("played_release", &t.release_mbid)] {
+    for (key, id) in [
+        ("spotify_album", &t.spotify_album),
+        ("spotify_track", &t.spotify_track),
+        ("spotify_artist", &t.spotify_artist),
+        ("played_release", &t.release_mbid),
+    ] {
         let Some(id) = id.as_deref().filter(|s| !s.is_empty()) else { continue };
         set_mapping_field(&mut mapping, key, Value::String(id.to_owned()));
     }
@@ -2569,6 +2600,15 @@ fn error_reply(e: anyhow::Error) -> Embed {
 }
 
 /// np's text: the track (linked when its page is known), the artist and album, and when a past listen was played.
+/// Title link for `/np`: the resolved ListenBrainz track page first, else the listen's `origin_url`,
+/// else ListenBrainz's search fallback.
+fn np_track_url<'a>(art_url: Option<&'a str>, origin_url: Option<&'a str>) -> Option<&'a str> {
+    match art_url {
+        Some(u) if !u.starts_with("https://listenbrainz.org/search/") => Some(u),
+        fallback => origin_url.or(fallback),
+    }
+}
+
 fn np_text(track: &str, artist: &str, album: Option<&str>, url: Option<&str>, played_at: Option<i64>) -> String {
     let track = match url {
         Some(url) => format!("[{}]({url})", link_text(track)),
@@ -3778,6 +3818,18 @@ pub(crate) mod tests {
         assert_eq!(np_footer([Some(1204), Some(402), Some(77)]), "1,204 artist plays · 402 album plays · 77 track plays");
         assert_eq!(np_footer([Some(5), None, Some(1)]), "5 artist plays · 1 track play");
         assert_eq!(np_footer([None; 3]), "Plays unavailable: no unambiguous identity");
+        assert_eq!(
+            np_track_url(Some("https://listenbrainz.org/track/abc/"), Some("https://youtu.be/x")),
+            Some("https://listenbrainz.org/track/abc/"),
+        );
+        assert_eq!(
+            np_track_url(Some("https://listenbrainz.org/search/?search_term=a"), Some("https://youtu.be/x")),
+            Some("https://youtu.be/x"),
+        );
+        assert_eq!(
+            np_track_url(Some("https://listenbrainz.org/search/?search_term=a"), None),
+            Some("https://listenbrainz.org/search/?search_term=a"),
+        );
     }
 
     #[test]
@@ -4138,6 +4190,7 @@ pub(crate) mod tests {
             (format!("help:{o}"), "stats"), (format!("wkp:{o}:a:1:1:0:0"), ""), (format!("top:{o}:{id}:a:7:0:0"), ""),
             (format!("crp:{o}:{id}:0:0"), ""), (format!("ns:{o}:a:1"), "1"), (format!("fls:{o}:0"), "g"), (format!("prf:{o}:"), "month"),
             (format!("flp:{o}:g:0:0:0"), ""), (format!("ov:{o}:1:0:0"), ""), (format!("ch:{o}:0:a:3x3:7:1:0:0:0"), ""),
+            (format!("reexp:u:{o}"), ""), (format!("reexp:c:{o}"), ""),
         ] {
             let sent = press(stranger, custom_id.clone(), value).await?;
             assert!(sent.len() == 1 && sent[0].contains("Only the person who ran the command can"), "{custom_id}: {sent:?}");
