@@ -8,7 +8,7 @@ use twilight_gateway::{Event, MessageSender};
 use twilight_http::Client;
 use twilight_model::{
     application::{
-        command::{Command, CommandType},
+        command::{Command, CommandOptionType, CommandType},
         interaction::{
             Interaction, InteractionContextType, InteractionData, InteractionType,
             application_command::{CommandData, CommandOptionValue},
@@ -449,6 +449,8 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
     }
 }
 
+const SLASH_DESC_PREFIX: &str = "🟠 ";
+
 /// Slash and User context commands that depend on a server's member list or custom settings and are hidden in DMs.
 const SERVER_ONLY_SLASH: [&str; 14] = [
     "wk", "wkalbum", "wktrack", "taste", "affinity",
@@ -554,9 +556,9 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("wk", "Who listens to an artist in this server").option(query("Artist")).build(),
         cmd("wkalbum", "Who listens to an album in this server").option(query("Artist - Album")).build(),
         cmd("wktrack", "Who listens to a track in this server").option(query("Artist - Track")).build(),
-        cmd("gwk", "Who listens to an artist across the bot").option(query("Artist")).build(),
-        cmd("gwkalbum", "Who listens to an album across the bot").option(query("Artist - Album")).build(),
-        cmd("gwktrack", "Who listens to a track across the bot").option(query("Artist - Track")).build(),
+        cmd("gwk", "Who listens to an artist across lbbot").option(query("Artist")).build(),
+        cmd("gwkalbum", "Who listens to an album across lbbot").option(query("Artist - Album")).build(),
+        cmd("gwktrack", "Who listens to a track across lbbot").option(query("Artist - Track")).build(),
         cmd("crowns", "Artist crowns held in this server").option(target_user()).build(),
         cmd("crownleaderboard", "Members with the most crowns in this server").build(),
         cmd("server", "Server leaderboards, iceberg and awards")
@@ -666,6 +668,14 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         vec![ApplicationIntegrationType::GuildInstall]
     };
     for command in &mut out {
+        if command.kind == CommandType::ChatInput {
+            command.description.insert_str(0, SLASH_DESC_PREFIX);
+            for opt in &mut command.options {
+                if opt.kind == CommandOptionType::SubCommand {
+                    opt.description.insert_str(0, SLASH_DESC_PREFIX);
+                }
+            }
+        }
         if SERVER_ONLY_SLASH.contains(&command.name.as_str()) {
             command.contexts = Some(vec![InteractionContextType::Guild]);
             command.integration_types = Some(vec![ApplicationIntegrationType::GuildInstall]);
@@ -4118,6 +4128,16 @@ pub(crate) mod tests {
             };
             for command in &commands {
                 twilight_validate::command::command(command).unwrap_or_else(|e| panic!("{}: {e}", command.name));
+                if command.kind == CommandType::ChatInput {
+                    assert!(command.description.starts_with(SLASH_DESC_PREFIX), "/{} missing visual prefix", command.name);
+                    for opt in &command.options {
+                        if opt.kind == CommandOptionType::SubCommand {
+                            assert!(opt.description.starts_with(SLASH_DESC_PREFIX), "/{} {} missing visual prefix", command.name, opt.name);
+                        }
+                    }
+                } else {
+                    assert!(command.description.is_empty(), "User command '{}' must have empty description", command.name);
+                }
                 if SERVER_ONLY_SLASH.contains(&command.name.as_str()) {
                     assert_eq!(command.contexts.as_deref(), Some(&[InteractionContextType::Guild][..]), "{}", command.name);
                     assert_eq!(command.integration_types.as_deref(), Some(&[ApplicationIntegrationType::GuildInstall][..]), "{}", command.name);

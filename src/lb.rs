@@ -764,16 +764,6 @@ impl Lb {
         Ok(featured_candidates(&self.json(req, Prio::Background).await?))
     }
 
-    /// Downloads and validates a JPEG or PNG within the byte limit before returning a data URI.
-    pub async fn image_data_uri(&self, url: &str, max_bytes: usize) -> Result<String> {
-        let (kind, bytes) = self.image_bytes(url, max_bytes).await?;
-        tokio::task::spawn_blocking(move || {
-            use base64::Engine;
-            crate::draw::decode_cover(&kind, &bytes)?;
-            Ok(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
-        }).await?
-    }
-
     /// Owns its client, so a chart can let a slow download finish after it stops waiting.
     pub(crate) fn image_bytes(
         &self, url: &str, max_bytes: usize,
@@ -2064,8 +2054,8 @@ pub(crate) mod tests {
             println!("{range:?}: {} albums, first {:?}", albums.len(), albums.first());
         }
         let albums = lb.featured_albums("rob", Some("all_time")).await.unwrap();
-        let uri = lb.image_data_uri(&albums[0].cover, 8 << 20).await.unwrap();
-        assert!(uri.starts_with("data:image/"), "{}", &uri[..40]);
+        let uri = crate::featured::fetch_featured_avatar(&lb, &albums[0].cover).await.unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"), "{}", &uri[..40]);
         println!("data uri {} KB", uri.len() / 1024);
     }
 

@@ -202,6 +202,45 @@ async fn fetch_featured_albums(lb: &crate::lb::Lb, user: &str, mode: i32) -> Res
     Ok((mode_idx, mode_name, albums))
 }
 
+/// Avatar canvas bounds: big enough for crisp badge text, small enough for fast Discord uploads.
+const AVATAR_MIN_EDGE: u32 = 256;
+const AVATAR_MAX_EDGE: u32 = 512;
+
+/// Stamps the F1 ListenBrainz badge (tight `#EB743B` pill with thin `#1E1F22` outline at bottom-center)
+/// onto a center-cropped square copy of the cover and returns a PNG data URI for Discord.
+fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
+    use base64::Engine;
+    use resvg::tiny_skia::{Color, Pixmap, Transform};
+
+    let decoded = crate::draw::decode_cover(kind, bytes)?;
+    let tile = crate::covers::CoverImage::new(decoded, AVATAR_MAX_EDGE);
+    let src_edge = tile.pixels.width();
+    let size = src_edge.clamp(AVATAR_MIN_EDGE, AVATAR_MAX_EDGE);
+
+    let mut canvas = Pixmap::new(size, size).ok_or_else(|| anyhow::anyhow!("avatar canvas allocation failed"))?;
+    canvas.fill(Color::from_rgba8(0x1E, 0x1F, 0x22, 0xFF));
+    let scale = size as f32 / src_edge as f32;
+    canvas.draw_pixmap(0, 0, tile.pixels.as_ref(), &crate::covers::COVER_PAINT, Transform::from_scale(scale, scale), None);
+
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 128 128">
+  <rect x="44" y="92" width="40" height="24" rx="12" fill="#1e1f22"/>
+  <rect x="46.5" y="94.5" width="35" height="19" rx="9.5" fill="#eb743b"/>
+  <text x="64" y="109.5" text-anchor="middle" font-size="16" font-weight="800" fill="#ffffff" font-family="{}, {}" letter-spacing="0.3">LB</text>
+</svg>"##,
+        crate::draw::DISPLAY,
+        crate::draw::FALLBACK,
+    );
+    crate::draw::paint(&svg, &mut canvas.as_mut())?;
+    let png = crate::draw::encode_opaque_png(canvas)?;
+    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png)))
+}
+
+pub(crate) async fn fetch_featured_avatar(lb: &crate::lb::Lb, url: &str) -> Result<String> {
+    let (kind, bytes) = lb.image_bytes(url, 8 << 20).await?;
+    tokio::task::spawn_blocking(move || badge_avatar(&kind, &bytes)).await?
+}
+
 /// Sets a new avatar and returns its "Album - Artist", or `None` when no user had a new album with a cover.
 async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Option<String>> {
     // shortcut: no automatic check for explicit covers (fmbot keeps a hand-made list too); the owner blocks them.
@@ -223,7 +262,7 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
                 continue;
             }
         };
-        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| ingest.lb.image_data_uri(url, 8 << 20)).await else {
+        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| fetch_featured_avatar(&ingest.lb, url)).await else {
             continue;
         };
         let me = http.update_current_user().avatar(Some(&data)).await?.model().await?;
@@ -563,6 +602,53 @@ mod tests {
         assert_eq!(parse_log_button("flp:42:u:5:0:0"), Some((42, FeaturedView::User, 5, 0)));
         assert_eq!(parse_log_button("flp:42:u:5:0"), None);
         assert_eq!(parse_log_button("flp:42:u:5:0:0:extra"), None);
+    }
+
+    #[test]
+    fn badge_avatar_crops_squares_and_stamps_f1_pill() -> Result<()> {
+        use base64::Engine;
+        let mut src = resvg::tiny_skia::Pixmap::new(1000, 800).unwrap();
+        src.fill(resvg::tiny_skia::Color::from_rgba8(20, 40, 80, 255));
+        let raw_jpeg = crate::draw::encode_jpeg(&src)?;
+
+        let uri = badge_avatar("image/jpeg", &raw_jpeg)?;
+        let b64 = uri.strip_prefix("data:image/png;base64,").expect("png data uri");
+        let out_bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        let out = crate::draw::decode_png(&out_bytes, AVATAR_MAX_EDGE)?;
+        assert_eq!((out.width(), out.height()), (AVATAR_MAX_EDGE, AVATAR_MAX_EDGE));
+
+        // Top-center preserves the album cover color (within JPEG rounding).
+        let cover_px = out.pixel(AVATAR_MAX_EDGE / 2, 50).unwrap();
+        assert!([(cover_px.red(), 20), (cover_px.green(), 40), (cover_px.blue(), 80)].iter().all(|&(got, want)| got.abs_diff(want) <= 3), "{cover_px:?}");
+
+        // Pill interior contains ListenBrainz orange (#EB743B), white `LB` letters, and `#1E1F22` outline.
+        let (mut orange, mut white, mut outline) = (0usize, 0usize, 0usize);
+        let (x0, x1) = (44 * AVATAR_MAX_EDGE / 128, 84 * AVATAR_MAX_EDGE / 128);
+        let (y0, y1) = (92 * AVATAR_MAX_EDGE / 128, 116 * AVATAR_MAX_EDGE / 128);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = out.pixel(x, y).unwrap();
+                if (p.red(), p.green(), p.blue()) == (0xEB, 0x74, 0x3B) {
+                    orange += 1;
+                } else if p.red() > 240 && p.green() > 240 && p.blue() > 240 {
+                    white += 1;
+                } else if (p.red(), p.green(), p.blue()) == (0x1E, 0x1F, 0x22) {
+                    outline += 1;
+                }
+            }
+        }
+        assert!(orange > 200, "expected orange pill pixels, got {orange}");
+        assert!(white > 50, "expected white LB text pixels, got {white}");
+        assert!(outline > 100, "expected dark pill outline pixels, got {outline}");
+
+        // Tiny covers upscale cleanly to AVATAR_MIN_EDGE so the badge stays readable.
+        let mut tiny = resvg::tiny_skia::Pixmap::new(64, 64).unwrap();
+        tiny.fill(resvg::tiny_skia::Color::from_rgba8(10, 10, 10, 255));
+        let tiny_uri = badge_avatar("image/png", &crate::draw::encode_opaque_png(tiny)?)?;
+        let tiny_bytes = base64::engine::general_purpose::STANDARD.decode(tiny_uri.strip_prefix("data:image/png;base64,").unwrap())?;
+        let tiny_out = crate::draw::decode_png(&tiny_bytes, AVATAR_MAX_EDGE)?;
+        assert_eq!((tiny_out.width(), tiny_out.height()), (AVATAR_MIN_EDGE, AVATAR_MIN_EDGE));
+        Ok(())
     }
 
     #[tokio::test]
