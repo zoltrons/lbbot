@@ -458,7 +458,7 @@ fn cell(images: u32) -> u32 {
 impl Bot {
     /// Draws a chart, or explains why it can't; both come with the Edit button.
     pub(crate) async fn chart(&self, ctx: &Ctx, c: &Chart) -> Result<Out> {
-        let with_edit = |embed: Embed| Out { embed, components: vec![edit_button(ctx.discord_id, c)], files: Vec::new() };
+        let with_edit = |embed: Embed| Out { embed, components: vec![edit_button(ctx.discord_id, c)], files: Vec::new(), reexport_owner: None };
         if let Some(why) = c.invalid() {
             return Ok(with_edit(reply(why)));
         }
@@ -723,7 +723,7 @@ impl Bot {
             } else {
                 format!("No {} match these settings ({}).", kind_word(c.kind), period_name(c.days))
             };
-            return Ok(with_edit(with_note(reply(text), note)));
+            return Ok(with_edit(with_note(reply(text), note)).with_reexport(ctx.discord_id, target_guild.is_none(), &user));
         }
         let shown = tiles.len();
         let missing = tiles.iter().filter(|t| t.image.is_none()).count();
@@ -773,7 +773,7 @@ impl Bot {
         if !settings.is_empty() {
             embed = embed.description(settings.join("\n"));
         }
-        let mut out = with_edit(with_note(embed.build(), note));
+        let mut out = with_edit(with_note(embed.build(), note)).with_reexport(ctx.discord_id, target_guild.is_none(), &user);
         out.files = vec![Attachment::from_bytes("chart.jpg".into(), jpeg, 0)];
         Ok(out)
     }

@@ -34,7 +34,7 @@ use twilight_util::builder::{
     embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder},
 };
 
-use crate::{art::{Art, ArtKey, with_art}, roster::{MemberState, Repair, RosterGate}, card::{V2, card}, db::{Db, IdentityMatch, Kind}, ingest::Ingest};
+use crate::{art::{Art, ArtKey, with_art}, roster::{MemberState, Repair, RosterGate}, card::{V2, card, card_with_reexport}, db::{Db, IdentityMatch, Kind}, ingest::Ingest};
 
 const DEFAULT_PREFIX: &str = ",";
 const SETTINGS: &str = "[listenbrainz.org/settings](https://listenbrainz.org/settings/)";
@@ -202,17 +202,28 @@ pub(crate) struct Out {
     pub embed: Embed,
     pub components: Vec<Component>,
     pub files: Vec<twilight_model::http::attachment::Attachment>,
+    /// Discord id of the caller when this card shows their own `REEXPORT_NOTE`, enabling a one-click Re-sync button.
+    pub reexport_owner: Option<i64>,
 }
 
 impl From<Embed> for Out {
     fn from(embed: Embed) -> Self {
-        Self { embed, components: Vec::new(), files: Vec::new() }
+        Self { embed, components: Vec::new(), files: Vec::new(), reexport_owner: None }
     }
 }
 
 impl Out {
     pub(crate) fn card(&self) -> Vec<Component> {
-        card(&self.embed, &self.components)
+        card_with_reexport(&self.embed, &self.components, self.reexport_owner)
+    }
+
+    /// Marks this card as showing the caller's own drifted history so `card()` renders the drift note as an
+    /// interactive Components V2 `Section` with a one-click Re-sync button.
+    pub(crate) fn with_reexport(mut self, owner_discord: i64, is_self: bool, user: &crate::db::User) -> Self {
+        if is_self && user.indexed && user.reexport_needed {
+            self.reexport_owner = Some(owner_discord);
+        }
+        self
     }
 }
 
@@ -220,11 +231,9 @@ fn failed(e: anyhow::Error) -> Out {
     error_reply(e).into()
 }
 
-/// fmbot's "Connect Last.fm account": the button opens the same token form as `/login`.
-pub(crate) fn login_first() -> Out {
-    // The token page is a button beside Connect, not a link in the text: the two steps sit side by side, in order.
-    let embed = reply("Connect your ListenBrainz account first. You'll need the **User token** from your ListenBrainz settings.");
-    let token = Component::Button(Button {
+/// Link button to ListenBrainz's settings page where users copy their User token.
+fn get_token_button() -> Component {
+    Component::Button(Button {
         custom_id: None,
         disabled: false,
         emoji: None,
@@ -233,7 +242,14 @@ pub(crate) fn login_first() -> Out {
         sku_id: None,
         style: ButtonStyle::Link,
         url: Some("https://listenbrainz.org/settings/".into()),
-    });
+    })
+}
+
+/// fmbot's "Connect Last.fm account": the button opens the same token form as `/login`.
+pub(crate) fn login_first() -> Out {
+    // The token page is a button beside Connect, not a link in the text: the two steps sit side by side, in order.
+    let embed = reply("Connect your ListenBrainz account first. You'll need the **User token** from your ListenBrainz settings.");
+    let token = get_token_button();
     let button = Component::Button(Button {
         custom_id: Some(LOGIN_BUTTON.into()),
         disabled: false,
@@ -244,7 +260,40 @@ pub(crate) fn login_first() -> Out {
         style: ButtonStyle::Primary,
         url: None,
     });
-    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], files: Vec::new() }
+    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], files: Vec::new(), reexport_owner: None }
+}
+
+/// One-click Re-sync button placed as a Components V2 `Section` accessory on the owner's own drifted cards.
+pub(crate) fn reexport_card_button(owner: i64) -> Component {
+    Component::Button(Button {
+        custom_id: Some(format!("reexp:c:{owner}")),
+        disabled: false,
+        emoji: None,
+        id: None,
+        label: Some("Re-sync".into()),
+        sku_id: None,
+        style: ButtonStyle::Secondary,
+        url: None,
+    })
+}
+
+/// Interactive action row on `/update` / `,update` replies when a full re-import is recommended.
+fn reexport_update_row(owner: i64, no_token: bool) -> Component {
+    let mut buttons = Vec::new();
+    if no_token {
+        buttons.push(get_token_button());
+    }
+    buttons.push(Component::Button(Button {
+        custom_id: Some(format!("reexp:u:{owner}")),
+        disabled: false,
+        emoji: None,
+        id: None,
+        label: Some("Re-import full history".into()),
+        sku_id: None,
+        style: ButtonStyle::Primary,
+        url: None,
+    }));
+    Component::ActionRow(ActionRow { components: buttons, id: None })
 }
 
 const LOGIN_BUTTON: &str = "login";
@@ -1214,6 +1263,45 @@ impl Bot {
                     client.create_response(i.id, &i.token, &login_modal()).await?;
                     return Ok(());
                 }
+                if let Some((source, owner)) = parse_reexport_button(&data.custom_id) {
+                    if owner != ctx.discord_id {
+                        let what = if source == "u" { "start this re-import" } else { "re-import this history" };
+                        return self.ephemeral(i, &format!("Only the person who ran the command can {what}.")).await;
+                    }
+                    let Some(user) = self.db().user_by_discord(ctx.discord_id).await? else {
+                        return self.ephemeral_out(i, &login_first()).await;
+                    };
+                    if source == "c" && user.indexed && !user.reexport_needed {
+                        return self.ephemeral(i, "Your history is already in sync. Run `,update full` if you still want a fresh export.").await;
+                    }
+                    match self.plan_full_export(&user, true) {
+                        ReexportPlan::NeedsToken => {
+                            client.create_response(i.id, &i.token, &login_modal()).await?;
+                            return Ok(());
+                        }
+                        ReexportPlan::AlreadyRunning(msg) => {
+                            return self.ephemeral(i, &msg).await;
+                        }
+                        ReexportPlan::Ready { message, guard, notification, force } => {
+                            if source == "u" {
+                                let resp = InteractionResponse {
+                                    kind: InteractionResponseType::UpdateMessage,
+                                    data: Some(InteractionResponseData {
+                                        components: Some(card(&reply(message), &[])),
+                                        embeds: Some(Vec::new()),
+                                        flags: Some(V2),
+                                        ..Default::default()
+                                    }),
+                                };
+                                client.create_response(i.id, &i.token, &resp).await?;
+                            } else {
+                                self.ephemeral(i, &message).await?;
+                            }
+                            self.notify_when_indexed(user.id, ctx.discord_id, Some(i.token.clone()), ctx.received, guard, notification, force);
+                            return Ok(());
+                        }
+                    }
+                }
                 if let Some((action, owner)) = parse_remove_button(&data.custom_id) {
                     return self.redraw(i, &ctx, owner, "confirm this", async {
                         if action == "confirm" {
@@ -1717,6 +1805,10 @@ impl Bot {
                 }
                 None => Ok(login_first()),
             },
+            Cmd::Update | Cmd::FullUpdate => match caller {
+                Some(user) => self.update_cmd(ctx, &user, matches!(cmd, Cmd::FullUpdate)).await,
+                None => Ok(login_first()),
+            },
             Cmd::Remove { confirm: false, interactive: true } => match caller {
                 Some(_) => Ok(remove_confirm_card(ctx.discord_id)),
                 None => Ok(login_first()),
@@ -1847,7 +1939,7 @@ impl Bot {
                 (Some(_), _) => np_footer(plays?),
             }));
         let components = artist_id.ok().flatten().map(|id| vec![crate::social::np_wk_button(id)]).unwrap_or_default();
-        Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
+        Ok(Out { embed: with_art(embed, art), components, files: Vec::new(), reexport_owner: None })
     }
 
     /// The card's accent: its cover's colour when a chart already holds that image, else `COLOR`. Never
@@ -1900,95 +1992,6 @@ impl Bot {
                     Ok(reply(format!("I don't know that time zone. {hint}")))
                 }
             },
-            Cmd::Update | Cmd::FullUpdate => {
-                if !user.indexed {
-                    // The previous index stopped on an error; its token is kept until an index finishes.
-                    if user.lb_token.is_none() {
-                        return Ok(reply("Run `/login` again to download your history."));
-                    }
-                    let status = self.ingest.import_status(user.id).map(|s| format!("\n{s}")).unwrap_or_default();
-                    let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
-                        return Ok(reply(format!("Your history is being imported; a message comes when it finishes.{status}")));
-                    };
-                    let guard = self.ingest.claim(user.discord_hash);
-                    let restarted = guard.is_some();
-                    self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, guard, notification, false);
-                    return Ok(reply(if restarted {
-                        "Restarted the import of your history. You'll get a DM when it finishes.".to_owned()
-                    } else {
-                        format!("Your history is being imported now. You'll get a DM when it finishes.{status}")
-                    }));
-                }
-                if self.ingest.is_busy(user.discord_hash) {
-                    return Ok(reply("Your history is downloading now. It will be up to date when it finishes."));
-                }
-                if matches!(cmd, Cmd::FullUpdate) {
-                    if user.lb_token.is_none() {
-                        return Ok(reply(format!(
-                            "Your token wasn't saved after your last import. Run {} to re-import your full history (keep it encrypted to use `,update full` in one command next time).",
-                            self.cmd_mention("login"),
-                        )));
-                    }
-                    let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
-                        return Ok(reply("A full export import is already pending; you'll get a DM when it finishes."));
-                    };
-                    let Some(guard) = self.ingest.claim(user.discord_hash) else {
-                        return Ok(reply("Your history is updating right now. Try again shortly."));
-                    };
-                    self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, Some(guard), notification, true);
-                    return Ok(reply("Requested a fresh export of your full history. Your stats stay usable while it downloads; you'll get a DM when it finishes."));
-                }
-                use crate::ingest::{SyncStatus, drastic_drift};
-                let (n, status) = self.ingest.sync(&user).await?;
-                let stored = self.db().user(user.id).await?;
-                let no_token = stored.lb_token.is_none();
-                let reexport_hint = |diff: i64| {
-                    if no_token {
-                        format!(
-                            "Your ListenBrainz history changed a lot (**{}** listens differ). Run {} to re-import your full history.",
-                            num(diff), self.cmd_mention("login"),
-                        )
-                    } else {
-                        format!(
-                            "Your ListenBrainz history changed a lot (**{}** listens differ). Run `,update full` to re-import your full history.",
-                            num(diff),
-                        )
-                    }
-                };
-                let status = match status {
-                    SyncStatus::Reconciled => "Reconciled recent edits with ListenBrainz.".to_owned(),
-                    SyncStatus::Current => "Your history is in sync with ListenBrainz. Use `,update full` for older edits.".to_owned(),
-                    SyncStatus::MissingRows(diff) => {
-                        if drastic_drift(stored.stored_rows(), stored.stored_rows() + diff).is_some() {
-                            reexport_hint(diff)
-                        } else if no_token {
-                            format!("ListenBrainz has {} more listens than are stored. Run {} for a fresh import.", num(diff), self.cmd_mention("login"))
-                        } else {
-                            format!("ListenBrainz has {} more listens than are stored. Run `,update full` for a fresh import.", num(diff))
-                        }
-                    }
-                    SyncStatus::DeletedRows(diff) => {
-                        if drastic_drift(stored.stored_rows(), stored.stored_rows().saturating_sub(diff)).is_some() {
-                            reexport_hint(diff)
-                        } else {
-                            format!(
-                                "ListenBrainz shows {} fewer listens than stored (counter lag or older deletions). For older deletions {}.",
-                                num(diff),
-                                if no_token { format!("run {} for a fresh import", self.cmd_mention("login")) } else { "use `,update full`".into() },
-                            )
-                        }
-                    }
-                    SyncStatus::NeedsExport => {
-                        if no_token {
-                            format!("Your history needs a full re-import. Run {} to sync it again.", self.cmd_mention("login"))
-                        } else {
-                            "Your history needs a full re-import. Run `,update full` to sync it.".to_owned()
-                        }
-                    }
-                    SyncStatus::Unverified => "The total could not be verified. Run the update again to check.".to_owned(),
-                };
-                Ok(reply(format!("Updated: {n} new listens, **{}** in total. {status}{}", stored.listens, stored.uncounted_note())))
-            }
             Cmd::Remove { confirm: false, .. } => {
                 Ok(reply(format!("All your data will be deleted. To confirm, run {} or `,remove confirm`.", self.cmd_mention("remove"))))
             }
@@ -2005,10 +2008,146 @@ impl Bot {
             | Cmd::Profile { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Explore(_) | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
-            | Cmd::Login | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::Featured | Cmd::FeaturedLog { .. } | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
+            | Cmd::Login | Cmd::Update | Cmd::FullUpdate | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::Featured | Cmd::FeaturedLog { .. } | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
                 unreachable!("handled above")
             }
         }
+    }
+
+    /// Reserves notification + busy guard for a full export (or restarted incomplete import) without spawning yet,
+    /// so interaction handlers can acknowledge Discord before the background task can emit a followup.
+    fn plan_full_export(&self, user: &crate::db::User, has_interaction: bool) -> ReexportPlan {
+        let delivery = if has_interaction { "message" } else { "DM" };
+        if !user.indexed {
+            if user.lb_token.is_none() {
+                return ReexportPlan::NeedsToken;
+            }
+            let status = self.ingest.import_status(user.id).map(|s| format!("\n{s}")).unwrap_or_default();
+            let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
+                return ReexportPlan::AlreadyRunning(format!("Your history is being imported; a message comes when it finishes.{status}"));
+            };
+            let guard = self.ingest.claim(user.discord_hash);
+            let message = if guard.is_some() {
+                format!("Restarted the import of your history. You'll get a {delivery} when it finishes.")
+            } else {
+                format!("Your history is being imported now. You'll get a {delivery} when it finishes.{status}")
+            };
+            return ReexportPlan::Ready { message, guard, notification, force: false };
+        }
+        if user.lb_token.is_none() {
+            return ReexportPlan::NeedsToken;
+        }
+        if self.ingest.is_busy(user.discord_hash) {
+            return ReexportPlan::AlreadyRunning("Your history is downloading now. It will be up to date when it finishes.".into());
+        }
+        let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
+            return ReexportPlan::AlreadyRunning(format!("A full export import is already pending; you'll get a {delivery} when it finishes."));
+        };
+        let Some(guard) = self.ingest.claim(user.discord_hash) else {
+            return ReexportPlan::AlreadyRunning("Your history is updating right now. Try again shortly.".into());
+        };
+        ReexportPlan::Ready {
+            message: format!("Requested a fresh export of your full history. Your stats stay usable while it downloads; you'll get a {delivery} when it finishes."),
+            guard: Some(guard),
+            notification,
+            force: true,
+        }
+    }
+
+    async fn update_cmd(&self, ctx: &Ctx, user: &crate::db::User, full: bool) -> Result<Out> {
+        if !user.indexed || full {
+            return Ok(match self.plan_full_export(user, false) {
+                ReexportPlan::NeedsToken => {
+                    let text = if !user.indexed {
+                        format!("Run {} or click below to download your history.", self.cmd_mention("login"))
+                    } else {
+                        format!(
+                            "Your token wasn't saved after your last import. Click **Re-import full history** or run {} to re-import it (keep it encrypted to use `,update full` in one command next time).",
+                            self.cmd_mention("login"),
+                        )
+                    };
+                    Out {
+                        embed: reply(text),
+                        components: vec![reexport_update_row(ctx.discord_id, true)],
+                        files: Vec::new(),
+                        reexport_owner: None,
+                    }
+                }
+                ReexportPlan::AlreadyRunning(msg) => reply(msg).into(),
+                ReexportPlan::Ready { message, guard, notification, force } => {
+                    self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, guard, notification, force);
+                    reply(message).into()
+                }
+            });
+        }
+        if self.ingest.is_busy(user.discord_hash) {
+            return Ok(reply("Your history is downloading now. It will be up to date when it finishes.").into());
+        }
+        use crate::ingest::{SyncStatus, drastic_drift};
+        let (n, status) = self.ingest.sync(user).await?;
+        let stored = self.db().user(user.id).await?;
+        let no_token = stored.lb_token.is_none();
+        let reexport_hint = |diff: i64| {
+            if no_token {
+                format!(
+                    "Your ListenBrainz history changed a lot (**{}** listens differ). Click **Re-import full history** or run {} to re-import it.",
+                    num(diff), self.cmd_mention("login"),
+                )
+            } else {
+                format!(
+                    "Your ListenBrainz history changed a lot (**{}** listens differ). Click **Re-import full history** or run `,update full` to re-import it.",
+                    num(diff),
+                )
+            }
+        };
+        let mut show_reexport_btn = stored.reexport_needed;
+        let status = match status {
+            SyncStatus::Reconciled => {
+                show_reexport_btn = false;
+                "Reconciled recent edits with ListenBrainz.".to_owned()
+            }
+            SyncStatus::Current => {
+                show_reexport_btn = false;
+                "Your history is in sync with ListenBrainz. Use `,update full` for older edits.".to_owned()
+            }
+            SyncStatus::MissingRows(diff) => {
+                if drastic_drift(stored.stored_rows(), stored.stored_rows() + diff).is_some() {
+                    show_reexport_btn = true;
+                    reexport_hint(diff)
+                } else if no_token {
+                    format!("ListenBrainz has {} more listens than are stored. Run {} for a fresh import.", num(diff), self.cmd_mention("login"))
+                } else {
+                    format!("ListenBrainz has {} more listens than are stored. Run `,update full` for a fresh import.", num(diff))
+                }
+            }
+            SyncStatus::DeletedRows(diff) => {
+                if drastic_drift(stored.stored_rows(), stored.stored_rows().saturating_sub(diff)).is_some() {
+                    show_reexport_btn = true;
+                    reexport_hint(diff)
+                } else {
+                    format!(
+                        "ListenBrainz shows {} fewer listens than stored (counter lag or older deletions). For older deletions {}.",
+                        num(diff),
+                        if no_token { format!("run {} for a fresh import", self.cmd_mention("login")) } else { "use `,update full`".into() },
+                    )
+                }
+            }
+            SyncStatus::NeedsExport => {
+                show_reexport_btn = true;
+                if no_token {
+                    format!("Your history needs a full re-import. Click **Re-import full history** or run {} to sync it again.", self.cmd_mention("login"))
+                } else {
+                    "Your history needs a full re-import. Click **Re-import full history** or run `,update full` to sync it.".to_owned()
+                }
+            }
+            SyncStatus::Unverified => {
+                show_reexport_btn = false;
+                "The total could not be verified. Run the update again to check.".to_owned()
+            }
+        };
+        let embed = reply(format!("Updated: {n} new listens, **{}** in total. {status}{}", stored.listens, stored.uncounted_note()));
+        let components = if show_reexport_btn { vec![reexport_update_row(ctx.discord_id, no_token)] } else { Vec::new() };
+        Ok(Out { embed, components, files: Vec::new(), reexport_owner: None })
     }
 
     async fn wk_cmd(&self, ctx: &Ctx, user: &crate::db::User, kind: Kind, global: bool, query: Option<String>) -> Result<Out> {
@@ -2107,7 +2246,8 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
+        Ok(Out { embed: with_art(embed, art), components, files: Vec::new(), reexport_owner: None }
+            .with_reexport(ctx.discord_id, true, user))
     }
 
 /// The listen's mapping with the Spotify ids its player sent (`spotify_album`, `spotify_artist`) and the release it
@@ -2508,7 +2648,33 @@ fn remove_confirm_card(owner: i64) -> Out {
         embed,
         components: vec![Component::ActionRow(ActionRow { components: vec![confirm, cancel], id: None })],
         files: Vec::new(),
+        reexport_owner: None,
     }
+}
+
+/// Parses `reexp:{u|c}:{owner}`.
+fn parse_reexport_button(id: &str) -> Option<(&str, i64)> {
+    let mut parts = id.strip_prefix("reexp:")?.split(':');
+    let source = parts.next()?;
+    if !matches!(source, "u" | "c") {
+        return None;
+    }
+    let owner = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((source, owner))
+}
+
+enum ReexportPlan {
+    NeedsToken,
+    AlreadyRunning(String),
+    Ready {
+        message: String,
+        guard: Option<crate::ingest::BusyGuard>,
+        notification: IndexNotification,
+        force: bool,
+    },
 }
 
 /// Parses `rm:confirm:{owner}` or `rm:cancel:{owner}`.
@@ -2620,6 +2786,7 @@ impl Bot {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: buttons, id: None })],
             files: Vec::new(),
+            reexport_owner: None,
         }
     }
 
@@ -2743,6 +2910,7 @@ impl Bot {
             embed: reply(desc),
             components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
             files: Vec::new(),
+            reexport_owner: None,
         }
     }
 }
@@ -2953,7 +3121,7 @@ pub(crate) mod tests {
         assert!(out.description.unwrap().contains("Connected as"));
         let user = db.user_by_discord(ctx.discord_id).await?.unwrap();
         for _ in 0..3 {
-            let out = bot.run_embed(&ctx, user.clone(), Cmd::Update).await?;
+            let out = bot.update_cmd(&ctx, &user, false).await?.embed;
             assert!(out.description.unwrap().contains("a message comes when it finishes"));
         }
         release.send(()).unwrap();
@@ -3032,10 +3200,10 @@ pub(crate) mod tests {
             let ctx = Ctx { received: Instant::now(), discord_id: 9140, guild: None, name: "Update caller".into() };
             let user = db.user(id).await?;
             let existing = already_running.then(|| bot.ingest.claim(user.discord_hash).unwrap());
-            let out = bot.run_embed(&ctx, user, Cmd::Update).await?;
+            let out = bot.update_cmd(&ctx, &user, false).await?.embed;
             assert!(out.description.unwrap().contains("You'll get a DM"));
             for _ in 0..3 {
-                let out = bot.run_embed(&ctx, db.user(id).await?, Cmd::Update).await?;
+                let out = bot.update_cmd(&ctx, &db.user(id).await?, false).await?.embed;
                 assert!(out.description.unwrap().contains("a message comes when it finishes"));
             }
             release.send(()).unwrap();
@@ -4095,6 +4263,214 @@ pub(crate) mod tests {
         assert!(again.contains("No ListenBrainz token"), "{again}");
 
         bot.db().delete_user(u2).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn reexport_button_parsing_and_rows() {
+        assert_eq!(parse_reexport_button("reexp:u:42"), Some(("u", 42)));
+        assert_eq!(parse_reexport_button("reexp:c:999999999999"), Some(("c", 999999999999)));
+        assert_eq!(parse_reexport_button("reexp:x:42"), None);
+        assert_eq!(parse_reexport_button("reexp:u:abc"), None);
+        assert_eq!(parse_reexport_button("reexp:u:42:extra"), None);
+        assert_eq!(parse_reexport_button("reexp:42"), None);
+
+        let with_token = reexport_update_row(42, false);
+        let Component::ActionRow(r) = &with_token else { panic!() };
+        assert_eq!(r.components.len(), 1);
+        assert!(matches!(&r.components[0], Component::Button(b) if b.custom_id.as_deref() == Some("reexp:u:42") && b.style == ButtonStyle::Primary));
+        twilight_validate::message::components(&card(&reply("Drifted."), &[with_token]), true).unwrap();
+
+        let no_token = reexport_update_row(42, true);
+        let Component::ActionRow(r) = &no_token else { panic!() };
+        assert_eq!(r.components.len(), 2);
+        assert!(matches!(&r.components[0], Component::Button(b) if b.style == ButtonStyle::Link && b.url.is_some()));
+        assert!(matches!(&r.components[1], Component::Button(b) if b.custom_id.as_deref() == Some("reexp:u:42")));
+        twilight_validate::message::components(&card(&reply("Drifted."), &[no_token]), true).unwrap();
+
+        let drifted = crate::db::User {
+            id: 1,
+            discord_hash: 1,
+            lb_name: "alice".into(),
+            lb_token: None,
+            keep_token: false,
+            indexed: true,
+            last_ts: 0,
+            listens: 100,
+            skipped: 0,
+            duplicates: 0,
+            tz: None,
+            export_id: None,
+            export_requested_at: None,
+            export_boundary_verified: true,
+            counting_version: crate::db::COUNTING_VERSION,
+            reexport_needed: true,
+        };
+        let own = Out::from(reply("hi")).with_reexport(42, true, &drifted);
+        assert_eq!(own.reexport_owner, Some(42));
+        let other = Out::from(reply("hi")).with_reexport(42, false, &drifted);
+        assert_eq!(other.reexport_owner, None);
+        let mut clean = drifted.clone();
+        clean.reexport_needed = false;
+        assert_eq!(Out::from(reply("hi")).with_reexport(42, true, &clean).reexport_owner, None);
+        let mut unindexed = drifted;
+        unindexed.indexed = false;
+        assert_eq!(Out::from(reply("hi")).with_reexport(42, true, &unindexed).reexport_owner, None);
+    }
+
+    #[tokio::test]
+    async fn reexport_buttons_handle_tokenless_modal_and_direct_reexport() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let owner_id = 9155_i64;
+        let id = db.upsert_user_opt(owner_id, "reexport-btn-user", "tok", false).await?;
+        db.finish_index(id).await?;
+        db.set_reexport_needed(id, true).await?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let lb = crate::lb::Lb::with_base(&format!("http://{address}"), String::new());
+        let mut bot = crate::meta::tests::bot(db.clone(), lb);
+        bot.http = Arc::new(Client::builder().proxy(address, true).ratelimiter(None).build());
+
+        // Tokenless FullUpdate returns interactive [Get token, Re-import full history] buttons.
+        let ctx = Ctx { received: Instant::now(), discord_id: owner_id, guild: None, name: "Alice".into() };
+        let user = db.user(id).await?;
+        let out = bot.update_cmd(&ctx, &user, true).await?;
+        let Component::ActionRow(row) = &out.components[0] else { panic!("expected action row") };
+        assert_eq!(row.components.len(), 2);
+        assert!(matches!(&row.components[1], Component::Button(b) if b.custom_id.as_deref() == Some("reexp:u:9155")));
+
+        // Helper to build a MessageComponent interaction JSON and deserialize it.
+        let make_click = |caller: i64, custom_id: &str| -> Interaction {
+            serde_json::from_value(serde_json::json!({
+                "id": "1001",
+                "application_id": "1",
+                "type": 3,
+                "token": "inter-tok",
+                "version": 1,
+                "attachment_size_limit": 0,
+                "authorizing_integration_owners": {},
+                "entitlements": [],
+                "user": { "id": caller.to_string(), "username": "u", "discriminator": "0" },
+                "data": { "custom_id": custom_id, "component_type": 2 }
+            })).unwrap()
+        };
+
+        // 0) update_cmd on drastic drift (missing rows) attaches [Get token, Re-import full history];
+        //    in-sync returns 0 buttons.
+        let (sync_tx, sync_rx) = tokio::sync::oneshot::channel();
+        let sync_server = tokio::spawn(async move {
+            let mut responses = Vec::new();
+            let mut req_idx = 0usize;
+            let mut done = sync_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut done => break,
+                    accepted = listener.accept() => {
+                        let (mut socket, _) = accepted?;
+                        let mut req = Vec::new();
+                        loop {
+                            let mut buf = [0u8; 4096];
+                            let n = socket.read(&mut buf).await?;
+                            if n == 0 { break; }
+                            req.extend_from_slice(&buf[..n]);
+                            if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&req[..end]);
+                                let len = headers.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                                if req.len() >= end + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&req).into_owned();
+                        let line = text.lines().next().unwrap_or_default().to_owned();
+                        let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+                        if line.contains("/api/v10/interactions/") {
+                            responses.push(body);
+                            socket.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                        } else if line.contains("/listen-count") {
+                            // First 2 listen-count calls (drifted sync): 500 listens vs 0 stored -> drastic drift.
+                            // Next 2 listen-count calls (in-sync): 0 listens vs 0 stored -> Current.
+                            let count = if req_idx < 2 { 500 } else { 0 };
+                            req_idx += 1;
+                            let payload = format!(r#"{{"payload":{{"count":{count}}}}}"#);
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{payload}", payload.len());
+                            socket.write_all(resp.as_bytes()).await?;
+                        } else if line.contains("/listens") {
+                            let payload = r#"{"payload":{"listens":[]}}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{payload}", payload.len());
+                            socket.write_all(resp.as_bytes()).await?;
+                        } else if line.contains("/1/export") {
+                            // 403 stops retries immediately via `token_refused` so the background task ends without sleeping.
+                            let payload = r#"{"code":403,"error":"test"}"#;
+                            let resp = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{payload}", payload.len());
+                            socket.write_all(resp.as_bytes()).await?;
+                        } else {
+                            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await?;
+                        }
+                    }
+                }
+            }
+            anyhow::Ok(responses)
+        });
+
+        let drifted_update = bot.update_cmd(&ctx, &db.user(id).await?, false).await?;
+        assert_eq!(drifted_update.components.len(), 1, "drastic drift shows re-import button");
+        let in_sync_update = bot.update_cmd(&ctx, &db.user(id).await?, false).await?;
+        assert!(in_sync_update.components.is_empty(), "in-sync update shows no button");
+
+        let shard = twilight_gateway::Shard::new(twilight_gateway::ShardId::ONE, String::new(), twilight_gateway::Intents::empty());
+        let sender = shard.sender();
+
+        // 1) Wrong user clicking reexp:c:9155 gets an ephemeral refusal (type 4).
+        bot.on_interaction(&make_click(9999, "reexp:c:9155"), &sender, Instant::now(), None).await?;
+        // 2) Stale card button when reexport_needed is false gets ephemeral "already in sync" (type 4).
+        db.set_reexport_needed(id, false).await?;
+        bot.on_interaction(&make_click(owner_id, "reexp:c:9155"), &sender, Instant::now(), None).await?;
+        // 3) Tokenless owner clicking reexp:c:9155 while drifted AND busy still opens login modal (type 9).
+        db.set_reexport_needed(id, true).await?;
+        let busy = bot.ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        bot.on_interaction(&make_click(owner_id, "reexp:c:9155"), &sender, Instant::now(), None).await?;
+        drop(busy);
+        // 4) Token-stored owner clicking reexp:u:9155 while busy gets ephemeral busy reply (type 4).
+        let id = db.upsert_user_opt(owner_id, "reexport-btn-user", "tok", true).await?;
+        db.finish_index(id).await?;
+        let busy = bot.ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        bot.on_interaction(&make_click(owner_id, "reexp:u:9155"), &sender, Instant::now(), None).await?;
+        drop(busy);
+        // 5) Token-stored owner clicking reexp:u:9155 when idle sends UpdateMessage (type 7) and starts export.
+        bot.on_interaction(&make_click(owner_id, "reexp:u:9155"), &sender, Instant::now(), None).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !bot.index_notifications.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        // 6) Token-stored owner clicking reexp:c:9155 when idle & drifted sends ephemeral (type 4) and starts export.
+        // Step 5's 403 revoked the stored token, so restore it before testing the card button's happy path.
+        let id = db.upsert_user_opt(owner_id, "reexport-btn-user", "tok", true).await?;
+        db.finish_index(id).await?;
+        db.set_reexport_needed(id, true).await?;
+        bot.on_interaction(&make_click(owner_id, "reexp:c:9155"), &sender, Instant::now(), None).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !bot.index_notifications.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+
+        let _ = sync_tx.send(());
+        let bodies = tokio::time::timeout(Duration::from_secs(5), sync_server).await???;
+        assert!(bodies[0].contains(r#""type":4"#) && bodies[0].contains("Only the person who ran the command"), "{}", bodies[0]);
+        assert!(bodies[1].contains(r#""type":4"#) && bodies[1].contains("already in sync"), "{}", bodies[1]);
+        assert!(bodies[2].contains(r#""type":9"#) && bodies[2].contains(r#""custom_id":"login""#), "{}", bodies[2]);
+        assert!(bodies[3].contains(r#""type":4"#) && bodies[3].contains("downloading now"), "{}", bodies[3]);
+        assert!(bodies[4].contains(r#""type":7"#) && bodies[4].contains("Requested a fresh export"), "{}", bodies[4]);
+        assert!(bodies[5].contains(r#""type":4"#) && bodies[5].contains("Requested a fresh export"), "{}", bodies[5]);
+
+        db.delete_user(id).await?;
         Ok(())
     }
 

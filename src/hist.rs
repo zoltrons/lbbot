@@ -347,7 +347,7 @@ impl Bot {
         // The server iceberg reads the members' counters, not this user's history.
         if cmd == Hc::ServerIceberg {
             return match ctx.guild {
-                Some(g) => self.server_iceberg(g, note).await,
+                Some(g) => Ok(self.server_iceberg(g, note).await?.with_reexport(ctx.discord_id, true, user)),
                 None => Ok(reply("The server iceberg only works in servers.").into()),
             };
         }
@@ -380,7 +380,7 @@ impl Bot {
                 Err(response) => return Ok(response.into()),
             };
             let Some(mine) = self.load_window(user, from, true).await? else { return Ok(account_changed().into()) };
-            return Ok(with_note(self.taste(&mine, &theirs, &other, taste_kind, from, &label).await?, note).into());
+            return Ok(Out::from(with_note(self.taste(&mine, &theirs, &other, taste_kind, from, &label).await?, note)).with_reexport(ctx.discord_id, true, user));
         }
         if cmd == Hc::Affinity {
             let Some(guild) = ctx.guild else { return Ok(reply("Affinity only works in servers.").into()) };
@@ -400,6 +400,8 @@ impl Bot {
             guild: ctx.guild,
             name: target_name,
         };
+        let is_self = target_guild.is_none();
+        let owner_discord = ctx.discord_id;
         let user = &target_user;
         let arg = cleaned_arg.as_str();
         if let Some(card) = self.first_import(user, &target_ctx.name).await {
@@ -412,7 +414,7 @@ impl Bot {
         if cmd == Hc::Overview {
             let tz = Tz::new(user.tz.as_deref());
             let target_uid = target_guild.map(|_| user.id);
-            return self.load_overview(ctx.discord_id, &target_ctx, user, target_guild, target_uid, tz.day(now()), 0, note).await;
+            return self.load_overview(owner_discord, &target_ctx, user, target_guild, target_uid, tz.day(now()), 0, note).await;
         }
         let o = opts(arg);
         if cmd == Hc::Milestone {
@@ -427,7 +429,7 @@ impl Bot {
             };
             let names = self.names_of(Kind::Track, [entry.track]).await?;
             let out = embed(format!("{}'s {} listen", target_ctx.name, ordinal(n)), format!("**{}**\n{} ({})", names[&entry.track], date(entry.ts), ago(entry.ts)));
-            return Ok(with_note(out.build(), note).into());
+            return Ok(Out::from(with_note(out.build(), note)).with_reexport(owner_discord, is_self, user));
         }
         if matches!(cmd, Hc::Total | Hc::TopDays) {
             // Only timestamps matter. Skip artist, credit and recording identity lookups.
@@ -441,7 +443,7 @@ impl Bot {
             let title = if cmd == Hc::TopDays { "busiest days" } else { "plays" };
             let out = embed(format!("{}'s {title} · {label}", target_ctx.name), day_report(&entries, &tz, cmd == Hc::TopDays))
                 .footer(EmbedFooterBuilder::new(tz_note(&tz)));
-            return Ok(with_note(out.build(), note).into());
+            return Ok(Out::from(with_note(out.build(), note)).with_reexport(owner_discord, is_self, user));
         }
         let (from, need_artists) = match cmd {
             Hc::Pace | Hc::Hidden | Hc::Unlinked => (i64::MIN, false),
@@ -563,7 +565,7 @@ impl Bot {
             },
             Hc::Iceberg => {
                 let (from, label) = since(&o, None, "all time");
-                return self.iceberg(ctx, &h, from, &label, note).await;
+                return Ok(self.iceberg(ctx, &h, from, &label, note).await?.with_reexport(owner_discord, is_self, user));
             }
             Hc::Receipt => {
                 let (from, label) = since(&o, Some(30), "month");
@@ -573,16 +575,16 @@ impl Bot {
             Hc::Comebacks => self.comebacks(&h, &o).await?,
             Hc::OnThisDay => self.on_this_day(&h).await?,
             Hc::Movers => self.movers(&h, &o).await?,
-            Hc::Growth => return self.growth(ctx, user, &h, arg, note).await,
+            Hc::Growth => return Ok(self.growth(ctx, user, &h, arg, note).await?.with_reexport(owner_discord, is_self, user)),
             Hc::Obsessions => self.obsessions(&h).await?,
             Hc::Hidden => self.hidden(user.id, &h, &o).await?,
             Hc::Obscurity => self.obscurity(ctx, user, &h, &o).await?,
-            Hc::Decades => return self.decades(ctx, &h, &o, note).await,
+            Hc::Decades => return Ok(self.decades(ctx, &h, &o, note).await?.with_reexport(owner_discord, is_self, user)),
             Hc::ListeningTime => self.listening_time(&h, &o).await?,
-            Hc::Clock => return self.clock(ctx, &h, &o, note).await,
+            Hc::Clock => return Ok(self.clock(ctx, &h, &o, note).await?.with_reexport(owner_discord, is_self, user)),
             Hc::Unlinked => self.unlinked(&h).await?,
         };
-        Ok(with_note(out.build(), note).into())
+        Ok(Out::from(with_note(out.build(), note)).with_reexport(owner_discord, is_self, user))
     }
 
     /// Resolves an optional `@user` target in a server; returns `(User, display_name, Option<guild_for_member_check>)`.
@@ -618,10 +620,10 @@ impl Bot {
             };
             let Some(name) = name else { return Ok(member_missing().into()) };
             let target_ctx = Ctx { received: ctx.received, discord_id: ctx.discord_id, guild: ctx.guild, name };
-            return self.load_overview(ctx.discord_id, &target_ctx, &user, Some(guild), Some(uid), today, page, None).await;
+            return self.load_overview(ctx.discord_id, &target_ctx, &user, Some(guild), Some(uid), today, page, user.indexing_note()).await;
         }
         let Some(user) = self.registered(ctx).await? else { return Ok(reply("Your account is gone.").into()) };
-        self.load_overview(ctx.discord_id, ctx, &user, None, None, today, page, None).await
+        self.load_overview(ctx.discord_id, ctx, &user, None, None, today, page, user.indexing_note()).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,7 +642,7 @@ impl Bot {
                 None => return Ok(account_changed().into()),
             },
         };
-        self.overview(owner_discord, ctx, &h, target_uid, today, page, note).await
+        Ok(self.overview(owner_discord, ctx, &h, target_uid, today, page, note).await?.with_reexport(owner_discord, guild.is_none(), user))
     }
 
     /// Genres of an artist from ListenBrainz's tags: the card cache first, else its record by the stored id, cached for
@@ -803,7 +805,7 @@ impl Bot {
             .footer(EmbedFooterBuilder::new(footer))
             .build();
         let components = if pages > 1 { vec![page_buttons(owner_discord, today, page, pages, target_uid)] } else { Vec::new() };
-        Ok(Out { embed: with_note(embed, note), components, files: Vec::new() })
+        Ok(Out { embed: with_note(embed, note), components, files: Vec::new(), reexport_owner: None })
     }
 
     async fn streak(&self, h: &Hist) -> Result<EmbedBuilder> {
@@ -991,7 +993,7 @@ pub(crate) fn picture(file: &str, png: Vec<u8>, footer: String, note: Option<&st
     if let Ok(img) = ImageSource::attachment(file) {
         embed = embed.image(img);
     }
-    Out { embed: with_note(embed.build(), note), components: Vec::new(), files: vec![Attachment::from_bytes(file.into(), png, 0)] }
+    Out { embed: with_note(embed.build(), note), components: Vec::new(), files: vec![Attachment::from_bytes(file.into(), png, 0)], reexport_owner: None }
 }
 
 pub(crate) fn embed(title: String, desc: String) -> EmbedBuilder {

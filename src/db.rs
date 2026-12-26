@@ -55,6 +55,10 @@ pub struct AlreadyLinked;
 const LINK_CONFLICT: &str = "SELECT EXISTS (SELECT 1 FROM users WHERE lower(lb_name) = lower($1))
     AND NOT EXISTS (SELECT 1 FROM users WHERE discord_hash = $2 AND lower(lb_name) = lower($1))";
 
+/// Footer note shown when drastic history drift requires a fresh export.
+/// Neutral phrasing because cards can be viewed for another member (never leaks whether they kept a token).
+pub const REEXPORT_NOTE: &str = "This history has drifted significantly from ListenBrainz and needs a fresh export (/update full or /login).";
+
 impl User {
     /// Rows ListenBrainz holds for this account, counted or not; what its listen count compares with.
     pub fn stored_rows(&self) -> i64 {
@@ -80,7 +84,7 @@ impl User {
         if !self.indexed {
             Some("This history is still being imported, so its counts may be missing or incomplete.")
         } else if self.reexport_needed {
-            Some("This history has drifted significantly from ListenBrainz and needs a fresh export (/update full or /login).")
+            Some(REEXPORT_NOTE)
         } else {
             None
         }

@@ -261,6 +261,7 @@ impl Bot {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
             files: Vec::new(),
+            reexport_owner: None,
         })
     }
 
@@ -361,7 +362,8 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_art(embed, art), components, files: Vec::new() })
+        Ok(Out { embed: with_art(embed, art), components, files: Vec::new(), reexport_owner: None }
+            .with_reexport(ctx.discord_id, true, user))
     }
 
     /// `,recent` / `,r` — shows the user's most recent 10 listens (plus now playing if active).
@@ -434,7 +436,7 @@ impl Bot {
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(footer))
             .build();
-        Ok(with_note(e, user.indexing_note()).into())
+        Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, target_guild.is_none(), &user))
     }
 
     /// `,recent` while the first import runs: the listens straight from ListenBrainz, or the import's status
@@ -586,7 +588,8 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_note(e, user.indexing_note()), components, files: Vec::new() })
+        Ok(Out { embed: with_note(e, user.indexing_note()), components, files: Vec::new(), reexport_owner: None }
+            .with_reexport(owner_discord, target_guild.is_none(), user))
     }
 
     /// `,artist` / `,album` / `,track` — detailed entity card with cover, tags, personal stats, sub-items, and server rank.
@@ -717,7 +720,7 @@ impl Bot {
         if !footer_lines.is_empty() {
             eb = eb.footer(EmbedFooterBuilder::new(footer_lines.join("\n")));
         }
-        Ok(with_art(eb, art).into())
+        Ok(Out::from(with_art(eb, art)).with_reexport(ctx.discord_id, true, user))
     }
 
     pub(crate) async fn album_cover(&self, user: &User, query: Option<String>) -> Result<Out> {
@@ -761,7 +764,7 @@ impl Bot {
             sections.push("No matches in your stored library. Try fewer words or run /update.".into());
         }
         let result = embed(format!("Library search · {query}"), sections.join("\n\n")).build();
-        Ok(with_note(result, user.indexing_note()).into())
+        Ok(Out::from(with_note(result, user.indexing_note())).with_reexport(ctx.discord_id, true, user))
     }
 
     async fn matching_entries<'a>(&self, h: &'a crate::hist::Hist, kind: Kind, id: i32)
@@ -790,19 +793,19 @@ impl Bot {
             IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved().into()),
             IdentityMatch::Missing => {
                 let title = match name { Some(name) => format!("{artist} - {name}"), None => artist };
-                return Ok(with_note(embed(title, format!("**0** plays · {label}")).build(), user.indexing_note()).into());
+                return Ok(Out::from(with_note(embed(title, format!("**0** plays · {label}")).build(), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
             }
         };
         if list.is_none() && from == i64::MIN {
             let n = self.db().plays(kind, id, user.id, false).await?;
             let text = format!("**{}** has {} for **{}**.", escape(&ctx.name), bold_count(n, "play"), escape(&title));
-            return Ok(with_note(reply(text), user.indexing_note()).into());
+            return Ok(Out::from(with_note(reply(text), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
         }
         let Some(h) = self.load_window(user, from, kind == Kind::Artist).await? else { return Ok(account_changed().into()) };
         let matching = self.matching_entries(&h, kind, id).await?;
         let Some(list) = list else {
             let body = format!("{} · {label}", bold_count(matching.count(), "play"));
-            return Ok(with_note(embed(title, body).build(), user.indexing_note()).into());
+            return Ok(Out::from(with_note(embed(title, body).build(), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
         };
         let (mut total, mut missing) = (0usize, 0usize);
         let counted = matching.inspect(|e| {
@@ -825,7 +828,7 @@ impl Bot {
                 body.push_str(&format!("\n{} without album metadata.", count(missing, "play")));
             }
         }
-        Ok(with_note(embed(title, body).build(), user.indexing_note()).into())
+        Ok(Out::from(with_note(embed(title, body).build(), user.indexing_note())).with_reexport(ctx.discord_id, true, user))
     }
 
     /// `,profile` / `,user` / `,stats` — user summary card with `@user` support, and the top artists and tracks of a
@@ -921,7 +924,8 @@ impl Bot {
             e = e.thumbnail(url);
         }
         let menu = profile_menu(ctx.discord_id, &target_id.map_or_else(String::new, |id| format!("<@{id}>")), days);
-        Ok(Out { embed: with_note(e.build(), user.indexing_note()), components: vec![menu], files: Vec::new() })
+        Ok(Out { embed: with_note(e.build(), user.indexing_note()), components: vec![menu], files: Vec::new(), reexport_owner: None }
+            .with_reexport(ctx.discord_id, target_guild.is_none(), &user))
     }
 
     /// A Discord user's avatar (ListenBrainz has no profile pictures), or their default one. `None` when Discord
@@ -966,7 +970,7 @@ impl Bot {
             e = e.field(top_field(kind, label, lines, "No ListenBrainz stats for this period right now."));
         }
         let menu = profile_menu(ctx.discord_id, lb_name, days);
-        Ok(Out { embed: with_note(e.build(), Some(OUTSIDER_STATS_NOTE)), components: vec![menu], files: Vec::new() })
+        Ok(Out { embed: with_note(e.build(), Some(OUTSIDER_STATS_NOTE)), components: vec![menu], files: Vec::new(), reexport_owner: None })
     }
 
     /// Resolves missing metadata on a single pinned recording (e.g. merged recording, LB-1461) before formatting.
@@ -1129,7 +1133,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: e, components, files: Vec::new() })
+        Ok(Out { embed: e, components, files: Vec::new(), reexport_owner: None })
     }
 
     /// `,crownleaderboard` / `,clb` — server members ranked by crown count.

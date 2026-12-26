@@ -167,7 +167,7 @@ impl Bot {
             .description(desc.chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new(format!("{} analyzed · {}", count(h.entries.len(), "play"), h.tz_note())))
             .build();
-        Ok(with_note(e, user.indexing_note()).into())
+        Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, user.id == caller.id, &user))
     }
 
     /// `,sessions` / `,marathon` — Listening sessions, longest marathon, daily streak, and longest drought.
@@ -236,7 +236,7 @@ impl Bot {
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(format!("A 30+ minute gap starts a new session · {}", h.tz_note())))
             .build();
-        Ok(with_note(e, user.indexing_note()).into())
+        Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, user.id == caller.id, &user))
     }
 
     /// `,loyalty` / `,loyal` / `,ghosted` — Lifelong ride-or-die artists & ghosted past favorites.
@@ -276,7 +276,7 @@ impl Bot {
             .description(desc.chars().take(4096).collect::<String>())
             .footer(EmbedFooterBuilder::new("Loyalty: 10+ plays ranked by distinct years & span · Ghosted: 20+ plays, unplayed for 180+ days"))
             .build();
-        Ok(with_note(e, user.indexing_note()).into())
+        Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, user.id == caller.id, &user))
     }
 
     /// `,roast` / `,judge` — Deterministic, 100% data-backed witty roast of a user's listening habits.
@@ -364,7 +364,7 @@ impl Bot {
             .description(burn_lines.join("\n"))
             .footer(EmbedFooterBuilder::new("100% real numbers from your ListenBrainz history · all in good fun"))
             .build();
-        Ok(with_note(e, user.indexing_note()).into())
+        Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, user.id == caller.id, &user))
     }
 
     /// `,roulette` / `,spin` — Random rediscovery from your vault, or `,roulette server` for a random server member's favorite you haven't heard.
@@ -426,7 +426,7 @@ impl Bot {
             num(vault.len())
         )))
         .build();
-        Ok(with_note(e, user.indexing_note()).into())
+        Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, true, user))
     }
 
     /// `,awards` / `,superlatives` — Fun server-wide awards card.

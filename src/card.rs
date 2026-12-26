@@ -19,6 +19,12 @@ const MESSAGE_TEXT: usize = 4000;
 const TEXT: usize = 2000;
 
 pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
+    card_with_reexport(e, rows, None)
+}
+
+/// Like `card`, turning `crate::db::REEXPORT_NOTE` in the footer into an interactive Components V2 `Section`
+/// with a one-click Re-sync button when `reexport_owner` is `Some(discord_id)`.
+pub(crate) fn card_with_reexport(e: &Embed, rows: &[Component], reexport_owner: Option<i64>) -> Vec<Component> {
     // Discord shows escapes inside link text as they are, so a link's text only loses its square brackets.
     let header_line = |prefix: &str, suffix: &str, t: &str, url: Option<&String>| -> String {
         if let Some(u) = url {
@@ -47,9 +53,20 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     }
     // Embed footers show no Markdown, so their text is escaped; keep footer within both per-display and total budgets.
     let header_used: usize = header.iter().map(|h| h.chars().count() + 1).sum();
-    let footer_budget = MESSAGE_TEXT.saturating_sub(header_used).min(TEXT);
+    let drift_text = reexport_owner.and_then(|_| {
+        let has = e.footer.as_ref()?.text.lines().any(|l| l.trim() == crate::db::REEXPORT_NOTE);
+        has.then(|| format!("-# {}", escape("This history has drifted significantly from ListenBrainz and needs a fresh export.")))
+    });
+    let drift_used = drift_text.as_ref().map_or(0, |d| d.chars().count() + 1);
+    let footer_budget = MESSAGE_TEXT.saturating_sub(header_used + drift_used).min(TEXT);
     let footer = e.footer.as_ref().and_then(|f| {
-        let joined = f.text.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("-# {}", escape(l))).collect::<Vec<_>>().join("\n");
+        let joined = f
+            .text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !(drift_text.is_some() && l.trim() == crate::db::REEXPORT_NOTE))
+            .map(|l| format!("-# {}", escape(l)))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut cut: String = joined.chars().take(footer_budget).collect();
         if cut.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
             cut.pop();
@@ -57,7 +74,7 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
         (!cut.is_empty()).then_some(cut)
     });
     let fields: Vec<String> = e.fields.iter().map(|f| format!("**{}**\n{}", escape(&f.name), f.value)).collect();
-    let used = header_used + footer.as_ref().map_or(0, |f| f.chars().count()) + fields.iter().map(|f| f.chars().count()).sum::<usize>();
+    let used = header_used + drift_used + footer.as_ref().map_or(0, |f| f.chars().count()) + fields.iter().map(|f| f.chars().count()).sum::<usize>();
     let titled = e.title.is_some();
     let header_text = header.join("\n");
     let first_limit = if !titled && !header.is_empty() {
@@ -127,10 +144,10 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
         parts.push(text(f));
     }
     let mut rows = rows.to_vec();
+    if (footer.is_some() || drift_text.is_some()) && titled && e.image.is_none() {
+        parts.push(separator());
+    }
     if let Some(f) = footer {
-        if titled && e.image.is_none() {
-            parts.push(separator());
-        }
         match rows.as_slice() {
             // fmbot puts a lone button (the chart's Edit) beside the footer.
             [Component::ActionRow(row)] if matches!(row.components.as_slice(), [Component::Button(_)]) => {
@@ -139,6 +156,13 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
             }
             _ => parts.push(text(f)),
         }
+    }
+    if let (Some(owner), Some(drift)) = (reexport_owner, drift_text) {
+        parts.push(Component::Section(Section {
+            accessory: Box::new(crate::bot::reexport_card_button(owner)),
+            components: vec![text(drift)],
+            id: None,
+        }));
     }
     parts.extend(rows);
     let accent_color = e.color.map(Some);
@@ -443,6 +467,60 @@ pub(crate) mod tests {
         let clean = chunks(&spaced, 4000);
         assert!(clean.iter().all(|c| !c.trim().is_empty()));
         assert_eq!(clean, ["rest"]);
+    }
+
+    #[test]
+    fn reexport_section_renders_for_owner_and_passes_v2_validation() {
+        let footer = format!("bob has 5,000 plays all time\n{}", crate::db::REEXPORT_NOTE);
+        let chart_embed = EmbedBuilder::new()
+            .title("3x3 all time album chart for bob")
+            .image(ImageSource::attachment("chart.jpg").unwrap())
+            .footer(EmbedFooterBuilder::new(&footer))
+            .build();
+        let edit_row = row(vec![button("Edit", "edit", false)]);
+
+        // Another user's card keeps the neutral footer note and adds no Re-sync button.
+        let other = card_with_reexport(&chart_embed, std::slice::from_ref(&edit_row), None);
+        twilight_validate::message::components(&other, true).unwrap();
+        let Component::Container(c) = &other[0] else { panic!() };
+        assert_eq!(c.components.iter().filter(|comp| matches!(comp, Component::Section(_))).count(), 1);
+
+        // Owner's chart keeps Edit beside the chart footer AND renders a separate Section with Re-sync.
+        let own_chart = card_with_reexport(&chart_embed, std::slice::from_ref(&edit_row), Some(42));
+        twilight_validate::message::components(&own_chart, true).unwrap();
+        let Component::Container(c) = &own_chart[0] else { panic!() };
+        let sections: Vec<_> = c.components.iter().filter_map(|comp| match comp {
+            Component::Section(s) => Some(s),
+            _ => None,
+        }).collect();
+        assert_eq!(sections.len(), 2);
+        assert!(matches!(sections[0].accessory.as_ref(), Component::Button(b) if b.custom_id.as_deref() == Some("edit")));
+        assert!(matches!(sections[1].accessory.as_ref(), Component::Button(b) if b.custom_id.as_deref() == Some("reexp:c:42")));
+
+        // Owner's paginated card keeps footer text, adds Re-sync Section, and leaves pager ActionRow intact.
+        let paged_embed = EmbedBuilder::new()
+            .author(EmbedAuthorBuilder::new("Top artists for bob"))
+            .description("1. Radiohead · 500 plays")
+            .footer(EmbedFooterBuilder::new(format!("Page 1/3 · 500 plays\n{}", crate::db::REEXPORT_NOTE)))
+            .build();
+        let pager = row(vec![button("Prev", "prev", false), button("Next", "next", false)]);
+        let own_paged = card_with_reexport(&paged_embed, &[pager], Some(42));
+        twilight_validate::message::components(&own_paged, true).unwrap();
+        let Component::Container(c) = &own_paged[0] else { panic!() };
+        assert!(c.components.iter().any(|comp| matches!(
+            comp,
+            Component::Section(s) if matches!(s.accessory.as_ref(), Component::Button(b) if b.custom_id.as_deref() == Some("reexp:c:42"))
+        )));
+        assert!(matches!(c.components.last(), Some(Component::ActionRow(r)) if r.components.len() == 2));
+
+        // Owner's reply with ONLY the drift note in the footer and a huge body stays within Discord's 4000-char budget.
+        let big = EmbedBuilder::new()
+            .description("a".repeat(4500))
+            .footer(EmbedFooterBuilder::new(crate::db::REEXPORT_NOTE))
+            .build();
+        let own_big = card_with_reexport(&big, &[], Some(42));
+        twilight_validate::message::components(&own_big, true).unwrap();
+        assert!(all_text(&own_big[0]) <= MESSAGE_TEXT);
     }
 
     #[test]
