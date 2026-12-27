@@ -244,14 +244,14 @@ fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
         None,
     );
 
-    // Subtle spherical edge vignette so the cover curves into the glass rim (and light covers keep a clean edge).
+    // Subtle spherical edge vignette so the cover curves into the glass rim without darkening the center.
     let shade = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100">
   <defs>
-    <radialGradient id="s" cx="48%" cy="46%" r="52%">
-      <stop offset="56%" stop-color="#000000" stop-opacity="0"/>
-      <stop offset="84%" stop-color="#000000" stop-opacity="0.38"/>
-      <stop offset="96%" stop-color="#000000" stop-opacity="0.72"/>
+    <radialGradient id="s" cx="50%" cy="50%" r="50%">
+      <stop offset="68%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="88%" stop-color="#000000" stop-opacity="0.28"/>
+      <stop offset="97%" stop-color="#000000" stop-opacity="0.60"/>
       <stop offset="100%" stop-color="#0c0c10" stop-opacity="1"/>
     </radialGradient>
   </defs>
@@ -262,7 +262,7 @@ fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
 
     let bubble = bubble_overlay();
     let bubble_scale = size as f32 / bubble.width() as f32;
-    let paint = PixmapPaint { opacity: 0.96, blend_mode: BlendMode::Screen, quality: FilterQuality::Bilinear };
+    let paint = PixmapPaint { opacity: 0.68, blend_mode: BlendMode::Screen, quality: FilterQuality::Bilinear };
     canvas.draw_pixmap(0, 0, bubble.as_ref(), &paint, Transform::from_scale(bubble_scale, bubble_scale), None);
 
     let png = crate::draw::encode_opaque_png(canvas)?;
@@ -657,15 +657,15 @@ mod tests {
             "{center_px:?}"
         );
 
-        // Specular glass highlights from bubble.jpg lift brightness well above the dark cover.
+        // Rim shimmer highlights from bubble.jpg lift brightness well above the dark cover.
         let bright = (0..AVATAR_MAX_EDGE)
             .flat_map(|y| (0..AVATAR_MAX_EDGE).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let p = out.pixel(x, y).unwrap();
-                p.red() > 160 || p.green() > 160 || p.blue() > 160
+                p.red() > 130 || p.green() > 130 || p.blue() > 130
             })
             .count();
-        assert!(bright > 2_000, "expected glossy bubble highlights, got {bright}");
+        assert!(bright > 1_000, "expected subtle rim shimmer highlights, got {bright}");
 
         // Tiny covers upscale cleanly to AVATAR_MIN_EDGE so the bubble stays sharp.
         let mut tiny = resvg::tiny_skia::Pixmap::new(64, 64).unwrap();
