@@ -287,8 +287,6 @@ impl Bot {
         });
         let verified: HashMap<_, _> = futures_util::future::join_all(checks).await.into_iter().flatten().collect();
         if verified.len() != candidates.len() {
-            // A quick card must be redrawn even when a deferred refresh added zero listens.
-            crate::later::defer(async { true });
             return Ok((rows, None));
         }
         self.db().who_knows_and_reconcile_crown(guild, artist, PAGE_SIZE as i64, &verified).await

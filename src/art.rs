@@ -45,13 +45,7 @@ impl Bot {
                     let mut task = tokio::spawn(async move {
                         bot.fetch_art_cached(kind, &artist, track.as_deref(), album.as_deref(), mapping, key, name_key).await
                     });
-                    match tokio::time::timeout(crate::later::quick_wait(ART_WAIT, crate::later::FAST_WAIT), &mut task).await {
-                        Ok(found) => found.ok(),
-                        Err(_) => {
-                            crate::later::defer(async move { task.await.is_ok() });
-                            None
-                        }
-                    }
+                    tokio::time::timeout(ART_WAIT, &mut task).await.ok().and_then(Result::ok)
                 } else {
                     tokio::time::timeout(ART_WAIT, self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key)).await.ok()
                 };
@@ -516,36 +510,9 @@ mod tests {
         bot.warm_art(Kind::Track, "Artist", Some("Track"), None, mapping.clone()).await;
         server.await??;
         let started = std::time::Instant::now();
-        let (art, pending) = crate::later::quick(bot.art(Kind::Track, "Artist", Some("Track"), None, mapping)).await;
+        let art = bot.art(Kind::Track, "Artist", Some("Track"), None, mapping).await;
         assert!(started.elapsed() < Duration::from_millis(50), "a warmed card waited");
-        assert!(pending.is_empty());
         assert_eq!(art.cover, Some(format!("https://coverartarchive.org/release/{release}/7-1200.jpg")));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_quick_pass_sends_without_the_art_and_hands_the_lookup_to_the_enrichment() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
-        let bot = Arc::new_cyclic(|me| crate::bot::Bot { me: me.clone(), ..crate::meta::tests::bot(db, lb) });
-        let (track, release) = ("e97f805a-ab48-4c52-855e-07049142113d", "e97f805a-ab48-4c52-855e-07049142113f");
-        let body = format!(r#"{{"{track}":{{"release":{{"caa_release_mbid":"{release}","caa_id":7}}}}}}"#);
-        // Slower than a quick pass waits, faster than a full one.
-        let slow = crate::later::FAST_WAIT + Duration::from_millis(400);
-        let server = tokio::spawn(async move { reply_after(listener, async move { tokio::time::sleep(slow).await; Ok(()) }, &body).await });
-        let mapping = serde_json::json!({"recording_mbid": track});
-        let started = std::time::Instant::now();
-        let (first, pending) = crate::later::quick(bot.art(Kind::Track, "Artist", Some("Track"), None, mapping.clone())).await;
-        assert!(started.elapsed() < slow, "the quick pass waited for the lookup");
-        assert_eq!(first.cover, None);
-        assert_eq!(pending.len(), 1);
-        assert!(crate::later::settle(pending).await);
-        server.await??;
-        let cached = format!("https://coverartarchive.org/release/{release}/7-1200.jpg");
-        assert_eq!(bot.art(Kind::Track, "Artist", Some("Track"), None, mapping).await.cover.as_deref(), Some(cached.as_str()));
         Ok(())
     }
 

@@ -198,9 +198,6 @@ pub(crate) struct Ctx {
 /// Discord's callback took up to 1.8 s in prod, and the whole must stay under its 3 s limit.
 const DIRECT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// A sent card's enrichment (`Bot::run_quick`): the better card, if any.
-type Enrich = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Out>> + Send>>;
-
 /// A reply: one embed, plus buttons and files for the commands that have them.
 pub(crate) struct Out {
     pub embed: Embed,
@@ -1018,12 +1015,6 @@ fn interaction_guild(i: &Interaction) -> Option<i64> {
 }
 
 impl Cmd {
-    /// A copy of the command when its card is sent quickly and edited once slow lookups finish (`later`).
-    /// Only cheap, read-only cards with no files: the enrichment reruns the command.
-    fn enrichable(&self) -> Option<Cmd> {
-        matches!(self, Cmd::Np { .. } | Cmd::Wk { .. } | Cmd::Cover(_) | Cmd::Info { .. }).then(|| self.clone())
-    }
-
     /// Whether this command requires a connected ListenBrainz account before it can do work.
     fn requires_account(&self) -> bool {
         !matches!(
@@ -1174,8 +1165,7 @@ impl Bot {
         let prefix = self.prefix(guild);
         use tracing::Instrument as _;
         async {
-            // No enrichment: the caller gets the trace of this one reply.
-            let (out, _) = self.run_text(&ctx, &prefix, cmd).await;
+            let out = self.run_text(&ctx, &prefix, cmd).await;
             let sent = self.http.create_message(channel).flags(V2).components(&out.card()).attachments(&out.files).await;
             // Logged inside the span, so telemetry counts the failure against the command.
             sent.inspect_err(|e| tracing::error!(error = %redacted(e), "command reply failed"))?;
@@ -1194,13 +1184,12 @@ impl Bot {
         let typing = self.http.create_typing_trigger(msg.channel_id);
         let response = self.run_text(&ctx, prefix, cmd);
         tokio::pin!(response);
-        let (out, enrich) = tokio::select! {
+        let out = tokio::select! {
             out = &mut response => out,
             _ = typing => response.await,
         };
         let sending = Instant::now();
-        let sent = self
-            .http
+        self.http
             .create_message(msg.channel_id)
             .flags(V2)
             .components(&out.card())
@@ -1208,41 +1197,11 @@ impl Bot {
             .reply(msg.id)
             .await?;
         tracing::debug!(cmd = name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "text reply delivered");
-        if let Some(enrich) = enrich {
-            let (http, channel, cmd) = (self.http.clone(), msg.channel_id, name.to_owned());
-            tokio::spawn(traced(tracing::info_span!(parent: None, "enrich", cmd = %cmd, via = "text"), async move {
-                let Some(out) = enrich.await else { return Ok(()) };
-                let id = sent.model().await?.id;
-                http.update_message(channel, id).components(Some(&out.card())).await?;
-                Ok(())
-            }));
-        }
         Ok(())
     }
 
-    /// Runs `cmd`, an enrichable one as a quick pass (`later`). When that pass cut lookups short, also returns
-    /// the enrichment: it waits for them, reruns the command and yields the new card only if it changed.
-    async fn run_quick(&self, ctx: &Ctx, cmd: Cmd) -> (Result<Out>, Option<Enrich>) {
-        let Some(again) = cmd.enrichable() else { return (self.run(ctx, cmd).await, None) };
-        let (out, pending) = crate::later::quick(self.run(ctx, cmd)).await;
-        let enrich = match (&out, self.me.upgrade()) {
-            (Ok(first), Some(bot)) if !pending.is_empty() => {
-                let (ctx, before) = (ctx.clone(), first.card());
-                Some(Box::pin(async move {
-                    if !crate::later::settle(pending).await {
-                        return None;
-                    }
-                    let out = bot.run(&ctx, again).await.ok()?;
-                    (out.files.is_empty() && out.card() != before).then_some(out)
-                }) as Enrich)
-            }
-            _ => None,
-        };
-        (out, enrich)
-    }
-
-    async fn run_text(&self, ctx: &Ctx, prefix: &str, cmd: Cmd) -> (Out, Option<Enrich>) {
-        let out = match cmd {
+    async fn run_text(&self, ctx: &Ctx, prefix: &str, cmd: Cmd) -> Out {
+        match cmd {
             Cmd::Login => reply(format!("Use {} so your token stays private.", self.cmd_mention("login"))).into(),
             Cmd::Prefix(_) if ctx.guild.is_none() => reply(format!("Prefix: `{prefix}`. Custom prefixes only work in servers.")).into(),
             Cmd::Prefix(_) => reply(format!("Prefix: `{prefix}`. Use {} to change it (needs Manage Server).", self.cmd_mention("admin prefix"))).into(),
@@ -1251,12 +1210,8 @@ impl Bot {
             Cmd::CrownSettings { .. } if ctx.guild.is_none() => reply("This command only works in servers.").into(),
             Cmd::CrownSettings { .. } => reply(format!("Use {} to view or change crown settings (needs Manage Server).", self.cmd_mention("admin crownsettings"))).into(),
             Cmd::FeaturedBlock => self.featured_block(ctx).await.unwrap_or_else(error_reply).into(),
-            cmd => {
-                let (out, enrich) = self.run_quick(ctx, cmd).await;
-                return (out.unwrap_or_else(failed), enrich);
-            }
-        };
-        (out, None)
+            cmd => self.run(ctx, cmd).await.unwrap_or_else(failed),
+        }
     }
 
     async fn on_interaction(&self, i: &Interaction, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
@@ -1323,16 +1278,8 @@ impl Bot {
                 | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
         );
         let sending = Instant::now();
-        let enrich = self.respond(i.id, &i.token, ephemeral, received, self.run_quick(ctx, cmd)).await?;
+        self.respond(i.id, &i.token, ephemeral, received, self.run(ctx, cmd)).await?;
         tracing::debug!(cmd = %data.name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "slash reply delivered");
-        if let Some(enrich) = enrich {
-            let (http, app, token) = (self.http.clone(), self.app_id, i.token.clone());
-            tokio::spawn(traced(tracing::info_span!(parent: None, "enrich", cmd = %data.name, via = "interaction"), async move {
-                let Some(out) = enrich.await else { return Ok(()) };
-                http.interaction(app).update_response(&token).flags(V2).components(Some(&out.card())).await?;
-                Ok(())
-            }));
-        }
         Ok(())
     }
 
@@ -1572,16 +1519,16 @@ impl Bot {
 
     /// Sends a slash command's card: a card ready within `DIRECT_WAIT` (and without files) goes out as the
     /// interaction's one callback; a slower one is deferred first and sent with a second request, since Discord
-    /// drops an interaction whose first callback is later than 3 s. Returns the card's enrichment.
+    /// drops an interaction whose first callback is later than 3 s.
     async fn respond(
         &self, id: Id<twilight_model::id::marker::InteractionMarker>, token: &str, ephemeral: bool, received: Instant,
-        run: impl std::future::Future<Output = (Result<Out>, Option<Enrich>)>,
-    ) -> Result<Option<Enrich>> {
+        run: impl std::future::Future<Output = Result<Out>>,
+    ) -> Result<()> {
         let client = self.http.interaction(self.app_id);
         tokio::pin!(run);
         let ready = tokio::time::timeout(DIRECT_WAIT.saturating_sub(received.elapsed()), &mut run).await.ok();
-        Ok(match ready {
-            Some((out, enrich)) if out.as_ref().map_or(true, |o| o.files.is_empty()) => {
+        match ready {
+            Some(out) if out.as_ref().map_or(true, |o| o.files.is_empty()) => {
                 let out = out.unwrap_or_else(failed);
                 let flags = if ephemeral { MessageFlags::EPHEMERAL | V2 } else { V2 };
                 // Unlike update_response, a callback doesn't get the client's no-ping default: names and titles in
@@ -1589,19 +1536,18 @@ impl Bot {
                 let none = twilight_model::channel::message::AllowedMentions::default();
                 let resp = ChannelMessageBuilder::new().components(out.card()).flags(flags).allowed_mentions(none).build();
                 client.create_response(id, token, &resp).await?;
-                enrich
             }
             ready => {
                 self.defer(id, token, ephemeral).await?;
-                let (out, enrich) = match ready {
+                let out = match ready {
                     Some(done) => done,
                     None => run.await,
                 };
                 let out = out.unwrap_or_else(failed);
                 client.update_response(token).flags(V2).components(Some(&out.card())).attachments(&out.files).await?;
-                enrich
             }
-        })
+        }
+        Ok(())
     }
 
     async fn acknowledge_login(
@@ -2271,10 +2217,6 @@ impl Bot {
         // The refresh only adds listens, so it runs beside the LB call that names the subject.
         let (subject, refreshed) = tokio::join!(self.subject(user, kind, query), self.ingest.refresh_for_command(user));
         let ready = matches!(refreshed, Ok(Some(_)));
-        if !ready && kind == Kind::Artist && guild.is_some() {
-            // Even a zero-add refresh can make the next pass eligible to award a crown.
-            crate::later::defer(async { true });
-        }
         if let Err(e) = refreshed {
             tracing::warn!(error = %redacted(e.as_ref()), "update during wk failed");
         }
@@ -3032,103 +2974,6 @@ pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_quick_card_is_enriched_once_the_slow_cover_arrives_and_left_alone_after() -> Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
-        let bot = Arc::new_cyclic(|me| Bot { me: me.clone(), ..crate::meta::tests::bot(db.clone(), lb) });
-        let (track, release) = ("e97f805a-ab48-4c52-855e-07049142114d", "e97f805a-ab48-4c52-855e-07049142114f");
-        let playing = format!(
-            r#"{{"payload":{{"listens":[{{"track_metadata":{{"artist_name":"Quick Artist","track_name":"Quick Track","mbid_mapping":{{"recording_mbid":"{track}"}}}}}}]}}}}"#
-        );
-        let recording = format!(r#"{{"{track}":{{"release":{{"caa_release_mbid":"{release}","caa_id":7}}}}}}"#);
-        // ListenBrainz: playing-now answers at once, the cover lookup only after a quick pass stopped waiting.
-        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = asked.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
-                let mut request = [0; 2048];
-                let n = socket.read(&mut request).await?;
-                let path = String::from_utf8_lossy(&request[..n]).split_whitespace().nth(1).unwrap_or_default().to_owned();
-                let body = if path.contains("playing-now") {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    playing.clone()
-                } else if path.contains("metadata/recording") {
-                    tokio::time::sleep(crate::later::FAST_WAIT + Duration::from_millis(400)).await;
-                    recording.clone()
-                } else if path.contains("listen-count") {
-                    r#"{"payload":{"count":0}}"#.to_owned()
-                } else if path.contains("quick-enrich-failing/listens") {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    String::new()
-                } else if path.contains("/listens") {
-                    // A refresh the quick pass doesn't wait for, which finds no new listens.
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    r#"{"payload":{"listens":[]}}"#.to_owned()
-                } else {
-                    String::new()
-                };
-                let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
-                let response = format!("HTTP/1.1 {status}\r\nx-ratelimit-remaining: 10\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
-                socket.write_all(response.as_bytes()).await?;
-            }
-            anyhow::Ok(())
-        });
-        let user = db.upsert_user(9150, "quick-enrich", "token").await?;
-        let ctx = Ctx { received: Instant::now(), discord_id: 9150, guild: None, name: "Quick".into() };
-        let cover = format!("archive.org/download/mbid-{release}/mbid-{release}-7_thumb1200.jpg");
-        let card = |out: &Out| serde_json::to_string(&out.card()).unwrap();
-
-        let (first, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
-        let first = first?;
-        assert!(!card(&first).contains(&cover), "the quick card waited for the slow cover");
-        let enriched = tokio::time::timeout(Duration::from_secs(10), enrich.expect("the cut-short lookup has an enrichment")).await?;
-        assert!(card(&enriched.expect("the cover changes the card")).contains(&cover));
-
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "the card and its one rerun");
-
-        // The cover is cached now and the (now indexed) user's refresh brings no listens: the second card is
-        // complete at once, and its enrichment neither edits it nor runs the command again.
-        sqlx::query("UPDATE users SET indexed = true WHERE id = $1").bind(user).execute(&db.0).await?;
-        let (second, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
-        assert!(card(&second?).contains(&cover));
-        let enrich = enrich.expect("the refresh the quick pass didn't wait for");
-        assert!(tokio::time::timeout(Duration::from_secs(10), enrich).await?.is_none(), "an unchanged card was edited");
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "a refresh without new listens reran the command");
-
-        // A refresh that fails may have stored some listens before it stopped: that card is checked again.
-        let failing = db.upsert_user(9151, "quick-enrich-failing", "token").await?;
-        sqlx::query("UPDATE users SET indexed = true WHERE id = $1").bind(failing).execute(&db.0).await?;
-        let ctx = Ctx { discord_id: 9151, ..ctx };
-        let (_, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
-        tokio::time::timeout(Duration::from_secs(10), enrich.expect("the failing refresh")).await?;
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 5, "a failed refresh didn't rerun the command");
-        db.delete_user(failing).await?;
-
-        // Another refresh (warm's) holding the claim is storing listens: the card waits for it and is checked again.
-        let busy = db.upsert_user(9152, "quick-enrich-busy", "token").await?;
-        sqlx::query("UPDATE users SET indexed = true WHERE id = $1").bind(busy).execute(&db.0).await?;
-        let guard = bot.ingest.claim(db.user(busy).await?.discord_hash).expect("free claim");
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            drop(guard);
-        });
-        let ctx = Ctx { discord_id: 9152, ..ctx };
-        let (_, enrich) = bot.run_quick(&ctx, Cmd::Np { target: None, lb: None }).await;
-        tokio::time::timeout(Duration::from_secs(10), enrich.expect("the busy refresh")).await?;
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 7, "a card sent during another refresh wasn't checked again");
-        db.delete_user(busy).await?;
-        server.abort();
-        db.delete_user(user).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn slash_reply_uses_one_callback_when_quick_and_defers_when_slow() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3173,7 +3018,7 @@ pub(crate) mod tests {
                 if late {
                     tokio::time::sleep(DIRECT_WAIT + Duration::from_millis(200)).await;
                 }
-                (Ok(Out::from(reply("card"))), None)
+                Ok(Out::from(reply("card")))
             };
             bot.respond(Id::new(7), "tok", true, Instant::now(), run).await?;
             let (seen, expected) = tokio::time::timeout(Duration::from_secs(5), server).await???;
@@ -4342,11 +4187,11 @@ pub(crate) mod tests {
         let dm = Ctx { received: Instant::now(), discord_id: 410, guild: None, name: "DM user".into() };
         let server = Ctx { received: Instant::now(), discord_id: 410, guild: Some(411), name: "Server user".into() };
         assert_eq!(bot.prefix(None), DEFAULT_PREFIX);
-        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Help { category: None }).await.0.embed.description.unwrap().contains("**Commands**"));
-        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Prefix(None)).await.0.embed.description.unwrap().contains("only work in servers"));
-        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::Prefix(None)).await.0.embed.description.unwrap().contains("/admin prefix"));
-        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::RefreshMembers).await.0.embed.description.unwrap().contains("only works in servers"));
-        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::RefreshMembers).await.0.embed.description.unwrap().contains("/admin refreshmembers"));
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Help { category: None }).await.embed.description.unwrap().contains("**Commands**"));
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("only work in servers"));
+        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("/admin prefix"));
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("only works in servers"));
+        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("/admin refreshmembers"));
 
         let empty_prefix = bot.run(&server, Cmd::Prefix(None)).await.unwrap().embed.description.unwrap();
         assert!(empty_prefix.contains("1 to 5"));
@@ -4361,14 +4206,14 @@ pub(crate) mod tests {
             Cmd::Hist { cmd: Hc::Affinity, kind: Kind::Artist, arg: String::new() },
             Cmd::Hist { cmd: Hc::ServerIceberg, kind: Kind::Artist, arg: String::new() },
         ] {
-            let reply = bot.run_text(&registered_dm, DEFAULT_PREFIX, cmd).await.0.embed.description.unwrap();
+            let reply = bot.run_text(&registered_dm, DEFAULT_PREFIX, cmd).await.embed.description.unwrap();
             assert!(reply.contains("only work") || reply.contains("only compares") || reply.contains("only lists"), "{reply}");
         }
         // 1) Active full import (`progress` entry present): defers deletion until finish_index; a second call reports already scheduled.
         bot.ingest.mark_importing_for_test(u, true);
-        let deferred = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        let deferred = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.embed.description.unwrap();
         assert!(deferred.contains("as soon as it finishes"), "{deferred}");
-        let deferred_again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        let deferred_again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.embed.description.unwrap();
         assert!(deferred_again.contains("already set to be deleted"), "{deferred_again}");
         let mid = bot.db().user(u).await?;
         assert!(mid.lb_token.is_some() && !mid.keep_token);
@@ -4381,7 +4226,7 @@ pub(crate) mod tests {
         let retry_card = bot.run(&registered_dm, Cmd::Privacy { set: None, delete_token: false, interactive: true }).await?;
         assert!(retry_card.embed.description.as_deref().unwrap_or_default().contains("kept for import retry"));
         assert_eq!(match &retry_card.components[0] { Component::ActionRow(r) => r.components.len(), _ => 0 }, 2);
-        let cleared_retry = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        let cleared_retry = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.embed.description.unwrap();
         assert!(cleared_retry.contains("has been deleted"), "{cleared_retry}");
         assert!(bot.db().user(u_retry).await?.lb_token.is_none());
 
@@ -4391,12 +4236,12 @@ pub(crate) mod tests {
         let u2_row = bot.db().user(u2).await?;
         assert!(u2_row.lb_token.is_some());
         let refresh_guard = bot.ingest.claim(u2_row.discord_hash).expect("claim refresh");
-        let deleted = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        let deleted = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.embed.description.unwrap();
         assert!(deleted.contains("has been deleted"), "{deleted}");
         drop(refresh_guard);
         let after = bot.db().user(u2).await?;
         assert!(after.lb_token.is_none() && !after.keep_token);
-        let again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.0.embed.description.unwrap();
+        let again = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.embed.description.unwrap();
         assert!(again.contains("No ListenBrainz token"), "{again}");
 
         bot.db().delete_user(u2).await?;
@@ -4648,7 +4493,7 @@ pub(crate) mod tests {
             ("timezone", ""), ("c", ""), ("ac", "4x4 month"), ("help", ""),
         ] {
             let cmd = parse_text(word, rest).unwrap_or_else(|| panic!("{word}"));
-            let out = bot.run_text(&ctx, ",", cmd).await.0;
+            let out = bot.run_text(&ctx, ",", cmd).await;
             let mut files = serde_json::Map::new();
             for f in &out.files {
                 let path = format!("{dir}/{word}-{}", f.filename);

@@ -656,8 +656,7 @@ impl Ingest {
         self.db.append_listens(user_id, entries).await
     }
 
-    /// Wait briefly for fresh counts and let an already-started refresh finish in the background. A quick pass
-    /// (`later`) doesn't wait at all: the card goes out with the stored counts and the enrichment brings new ones.
+    /// Wait briefly for fresh counts and let an already-started refresh finish in the background.
     pub async fn refresh_for_command(self: &Arc<Self>, user: &User) -> Result<Option<usize>> {
         if self.recent.contains_key(&user.id) {
             return Ok(Some(0));
@@ -685,14 +684,9 @@ impl Ingest {
             }
             result
         });
-        match tokio::time::timeout(crate::later::quick_wait(Duration::from_secs(2), Duration::ZERO), &mut task).await {
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
             Ok(result) => result?,
-            Err(_) => {
-                // Rerun unless the refresh surely added nothing: a timed-out or failed one may have stored listens
-                // before it stopped, and doesn't say how many.
-                crate::later::defer(async move { !matches!(task.await, Ok(Ok(Some(0)))) });
-                Ok(None)
-            }
+            Err(_) => Ok(None),
         }
     }
 
