@@ -376,7 +376,7 @@ pub fn tier(listeners: i64) -> usize {
 }
 
 /// How much two listeners' artist shares overlap, 0..=1: the sum over artists of the smaller share.
-pub fn affinity(a: &HashMap<i32, i64>, a_total: i64, b: &HashMap<i32, i64>, b_total: i64) -> f64 {
+pub fn affinity<K: Eq + std::hash::Hash>(a: &HashMap<K, i64>, a_total: i64, b: &HashMap<K, i64>, b_total: i64) -> f64 {
     if a_total <= 0 || b_total <= 0 {
         return 0.0;
     }

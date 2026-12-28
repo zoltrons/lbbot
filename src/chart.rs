@@ -726,6 +726,7 @@ impl Bot {
             return Ok(with_edit(with_note(reply(text), note)).with_reexport(ctx.discord_id, target_guild.is_none(), &user));
         }
         let shown = tiles.len();
+        let tile_plays: i64 = tiles.iter().map(|t| i64::from(t.plays)).sum();
         let missing = tiles.iter().filter(|t| t.image.is_none()).count();
         let fetch_ms = fetch_started.elapsed().as_millis();
         let drawn = c.clone();
@@ -749,7 +750,8 @@ impl Bot {
         settings.extend(c.rainbow.then(|| "Rainbow sorted".to_owned()));
         let total = i64::from(h.listens);
         // fmbot's footer total, scoped so it isn't read as the chart period's count.
-        let mut footer = format!("{} has {} all time", user.lb_name, crate::bot::count(total, "play"));
+        let mut footer = format!("{} across {shown} tiles · {} has {} all time",
+            crate::bot::count(tile_plays, "play"), user.lb_name, crate::bot::count(total, "play"));
         if missing > 0 {
             footer.push_str(&format!(" · {missing} without a cover"));
         }

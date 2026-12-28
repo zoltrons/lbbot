@@ -361,7 +361,11 @@ impl Db {
     }
 
     pub async fn indexed_account(&self, user: &User) -> Result<Option<User>> {
-        Ok(sqlx::query_as("SELECT * FROM users WHERE id = $1 AND lb_name = $2 AND indexed")
+        Ok(self.current_account(user).await?.filter(|u| u.indexed))
+    }
+
+    pub async fn current_account(&self, user: &User) -> Result<Option<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE id = $1 AND lb_name = $2")
             .bind(user.id).bind(&user.lb_name).fetch_optional(&self.0).await?)
     }
 
@@ -1422,6 +1426,21 @@ impl Db {
         Ok(rows.into_iter().map(|s| s.to_ascii_lowercase()).collect())
     }
 
+    /// Keep different recordings of the same title separate, even across multiple spelling variants.
+    pub async fn recording_context(&self, user: &User, ids: &[&str]) -> Result<HashMap<String, (i64, i16)>> {
+        if ids.is_empty() { return Ok(HashMap::new()) }
+        let rows: Vec<(String, i64, i16)> = sqlx::query_as(
+            "WITH wanted AS (SELECT DISTINCT id::uuid AS mbid FROM unnest($2::text[]) AS x(id))
+             SELECT w.mbid::text, coalesce(sum(p.plays), 0)::bigint, coalesce(f.score, 0)::smallint
+             FROM wanted w JOIN users u ON u.id = $1 AND u.lb_name = $3
+             LEFT JOIN tracks t ON t.mbid = w.mbid AND t.base_id IS NOT NULL
+             LEFT JOIN user_recording_identities p ON p.track_id = t.id AND p.user_id = $1
+             LEFT JOIN user_feedback f ON f.recording = w.mbid AND f.user_id = $1
+             GROUP BY w.mbid, f.score",
+        ).bind(user.id).bind(ids).bind(&user.lb_name).fetch_all(&self.0).await?;
+        Ok(rows.into_iter().map(|(id, plays, score)| (id, (plays, score))).collect())
+    }
+
     /// Stored feedback score (`1` = love, `-1` = hate) for one recording, if imported.
     pub async fn stored_feedback(&self, user_id: i32, recording_mbid: &str) -> Result<Option<i16>> {
         Ok(sqlx::query_scalar(
@@ -1945,16 +1964,24 @@ impl Db {
     /// Limits the counters to the requested artists.
     pub async fn member_artist_plays(&self, guild: i64, artists: &[i32]) -> Result<Vec<(i32, String, i64, i32, i64)>> {
         Ok(sqlx::query_as(
-            "WITH exact AS (
+            "WITH members AS (
+                 SELECT gm.user_id, gm.name FROM ranked_members gm
+                 WHERE gm.guild_hash = $1 AND NOT EXISTS (
+                     SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id
+                 )
+             ), exact AS (
                  SELECT c.user_id, c.artist_id, a.base_id, c.plays::bigint,
                      EXISTS (SELECT 1 FROM artists v WHERE (v.base_id = a.base_id OR v.id = a.base_id) AND v.mbid <> a.mbid) AS ambiguous
                  FROM artist_identity_plays c JOIN artists a ON a.id = c.artist_id
-                 JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
+                 JOIN members gm ON gm.user_id = c.user_id
                  WHERE a.base_id = ANY($2) OR c.artist_id = ANY($2)
+             ), ambiguous_plays AS (
+                 SELECT user_id, base_id, sum(plays)::bigint AS plays FROM exact WHERE ambiguous GROUP BY user_id, base_id
              ), counts AS (
-                 SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce((
-                     SELECT sum(e.plays)::bigint FROM exact e WHERE e.user_id = c.user_id AND e.base_id = c.artist_id AND e.ambiguous
-                 ), 0) AS plays FROM artist_plays c WHERE c.artist_id = ANY($2)
+                 SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce(a.plays, 0) AS plays
+                 FROM artist_plays c JOIN members gm ON gm.user_id = c.user_id
+                 LEFT JOIN ambiguous_plays a ON a.user_id = c.user_id AND a.base_id = c.artist_id
+                 WHERE c.artist_id = ANY($2)
                  UNION ALL
                  SELECT user_id, artist_id, plays FROM exact WHERE ambiguous AND artist_id = ANY($2)
              ), credited AS (
@@ -1962,10 +1989,9 @@ impl Db {
                  WHERE user_id IN (SELECT DISTINCT user_id FROM counts) GROUP BY user_id
              )
              SELECT u.id, gm.name, u.listens::bigint + coalesce(cr.plays, 0), c.artist_id, c.plays
-             FROM counts c JOIN ranked_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
+             FROM counts c JOIN members gm ON gm.user_id = c.user_id
              JOIN users u ON u.id = c.user_id LEFT JOIN credited cr ON cr.user_id = c.user_id
-             WHERE c.plays > 0
-               AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = u.id)",
+             WHERE c.plays > 0",
         )
         .bind(self.1.id(guild)).bind(artists).fetch_all(&self.0).await?)
     }
@@ -2668,6 +2694,32 @@ mod tests {
         assert_eq!(db.plays(Kind::Artist, guest, id, false).await?, 1);
         let h = bot.load(&db.user(id).await?).await?.unwrap();
         assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Artist)).into_iter().find(|r| r.0 == guest).map(|r| r.1), Some(1));
+        let solo = "5da64f24-f9a1-4800-aaee-000000000205";
+        let guest = "5da64f24-f9a1-4800-aaee-000000000206";
+        let mut tx = db.0.begin().await?;
+        Db::write_feedback(&mut tx, id, &[(solo.into(), -1, 123), (guest.into(), 1, 124)]).await?;
+        tx.commit().await?;
+        let user = db.user(id).await?;
+        let context = db.recording_context(&user, &[solo, guest, guest]).await?;
+        assert_eq!(context[solo], (2, -1));
+        assert_eq!(context[guest], (1, 1));
+        let card = bot.collaborations(&h, 0, "Example", "all time").await?.build();
+        let desc = card.description.unwrap();
+        assert!(desc.contains("2 lineups") && desc.contains("66.7%") && desc.contains("Credit Guest"), "{desc}");
+        assert!(desc.find("Credit Song").unwrap() < desc.find("Credit Guest").unwrap());
+        for from in [6199, 6200, 6201] {
+            let card = bot.collaborations(&h, from, "Example", "window").await?.build();
+            assert_eq!(card.description.unwrap().contains("Credit Guest"), from <= 6200);
+        }
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"A","track_name":"Now"}}]}}"#)]).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        bot.ingest.mark_recent(id);
+        let ctx = crate::bot::Ctx { discord_id: 9021, guild: None, name: "Example".into(), received: std::time::Instant::now() };
+        let recent = bot.recent(&ctx, &user, "").await?.embed;
+        assert!(recent.footer.unwrap().text.contains("3 different tracks"));
+        assert!(recent.description.unwrap().contains("2×"));
+        server.await?;
+        assert!(h.credit_summary(&h.entries).unwrap().contains("4 plays"));
         db.delete_user(id).await?;
         Ok(())
     }
@@ -2885,6 +2937,13 @@ mod tests {
         assert!(db.history(&first, None).await?.is_none());
         assert_eq!(db.history(&db.user(id).await?, None).await?, Some(history.clone()));
         assert!(db.indexed_account(&first).await?.is_none());
+        assert!(db.current_account(&first).await?.is_none());
+        let rec = "5da64f24-f9a1-4800-aaee-000000000205";
+        let mut tx = db.0.begin().await?;
+        Db::write_feedback(&mut tx, id, &[(rec.into(), 1, 123)]).await?;
+        tx.commit().await?;
+        assert!(db.recording_context(&first, &[rec]).await?.is_empty());
+        assert_eq!(db.recording_context(&db.user(id).await?, &[rec]).await?[rec].1, 1);
         db.delete_user(id).await?;
         assert!(db.store(id, history, false).await.is_err());
         assert!(db.history(&first, None).await?.is_none());

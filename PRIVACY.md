@@ -16,6 +16,7 @@ After login, the bot downloads your ListenBrainz history and keeps:
 
 - Every listen as a timestamp, a track and an album. To recognize duplicate plays, the bot also saves playback timing and fingerprints of the submitted artist and title and the latest recording identifiers. The listens are compressed in chunks and stored by internal ids, not as text.
 - Play counts per artist, album and track.
+- Imported ListenBrainz feedback with the recording ID, score and time. Recommendations and radio can show your matching plays and loves in the channel where you run them. Now Playing can show the music service reported by your player. The bot does not save that service name in your history.
 - The time of your newest listen, how many listens are stored, and whether your history has finished downloading.
 - Whether you turned on `/privacy`.
 - Your time zone, if you set one with `/timezone`.
@@ -58,6 +59,8 @@ The bot writes logs to standard output, and the person running it decides how lo
 Your data stays until you delete it. Nothing expires on its own, including for users who stopped using the bot. When the bot is removed from a server, it deletes that server's member list and prefix.
 
 Export downloads use an unlinked temporary file. The operating system reclaims it when the bot closes it or exits. Cover images, photos and tags are cached in memory for up to 24 hours and are gone when the bot restarts. The suggestions shown while you type a slash command (your top artists, albums and tracks with play counts) are kept in memory for up to 20 minutes, and dropped at once when you run `/remove` or `/login` again.
+
+Server neighbors (`,aff`) caches public ListenBrainz genre counts and artist country counts by ListenBrainz username in memory for up to six hours. Countries refer to artists, not listeners. The bot clears the cached entry on `/remove`. A public lookup already in progress can still finish, but removed accounts are excluded from new server rankings.
 
 ## Deleting your data
 

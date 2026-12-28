@@ -414,7 +414,7 @@ impl Bot {
             source_line.push_str(&format!(" from {}", format_user_link(lb, Some(lb))));
         }
 
-        let mut desc = format!("{}\n\n{source_line}", format_album_artist(&entry, "\nby "));
+        let mut desc = format!("{}\n\n{source_line}\n-# Featured <t:{}:R>", format_album_artist(&entry, "\nby "), entry.featured_at);
         if is_self {
             let next_hour = (entry.featured_at / 3600 + 1) * 3600;
             desc.push_str(&format!("\n\n🥳 Congratulations, it's you! You'll be featured until <t:{next_hour}:t>."));

@@ -26,10 +26,24 @@ pub(crate) enum ExploreCmd {
     Eras { arg: String },
 }
 
+fn recording_badge((plays, score): (i64, i16)) -> String {
+    let mut badge = if score == 1 { " ❤️".to_owned() } else { String::new() };
+    if plays > 0 { badge.push_str(&format!(" · {}", count(plays, "play"))); }
+    badge
+}
+
+fn discovery_order(ids: &mut Vec<&str>, context: &std::collections::HashMap<String, (i64, i16)>) {
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|&id| seen.insert(id) && context.get(id).is_none_or(|&(_, score)| score != -1));
+    // Preserve ListenBrainz ranking within each group.
+    ids.sort_by_key(|&id| context.get(id).is_some_and(|&(plays, score)| plays > 0 || score == 1));
+    ids.truncate(10);
+}
+
 impl Bot {
     pub(crate) async fn explore(&self, ctx: &Ctx, caller: Option<&User>, cmd: ExploreCmd) -> Result<Out> {
         match cmd {
-            ExploreCmd::Radio { prompt, mode } => self.explore_radio(&prompt, &mode).await,
+            ExploreCmd::Radio { prompt, mode } => self.explore_radio(caller, &prompt, &mode).await,
             ExploreCmd::Color { hex } => self.explore_color(&hex).await,
             ExploreCmd::Trending { kind, period } => self.explore_trending(kind, &period).await,
             ExploreCmd::Listeners { kind, query, period } => self.explore_listeners(caller, kind, query, &period).await,
@@ -146,16 +160,17 @@ impl Bot {
             return Ok(reply(format!("ListenBrainz has no artist country map for **{}** ({label}) yet.", escape(&display))).into());
         }
         let max_artists = rows[0].artist_count.max(1);
+        let total: i64 = rows.iter().map(|r| r.artist_count).sum();
         let lines = rows.iter().take(15).map(|r| {
             let bar = bar(r.artist_count, max_artists);
             let plays = if r.listen_count > 0 { format!(" · {}", count(r.listen_count, "play")) } else { String::new() };
-            format!("{} **{}** `{bar}` {}{plays}", country_flag(&r.country), country_label(&r.country), count(r.artist_count, "artist"))
+            format!("{} **{}** `{bar}` {} ({:.1}%){plays}", country_flag(&r.country), country_label(&r.country), count(r.artist_count, "artist"), crate::fun::percent(r.artist_count as f64, total as f64))
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Artist map ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} {} in total · ListenBrainz", rows.len(), if rows.len() == 1 { "country" } else { "countries" })))
+            .footer(EmbedFooterBuilder::new(format!("{} mapped across {} {} · ListenBrainz", count(total, "artist"), rows.len(), if rows.len() == 1 { "country" } else { "countries" })))
             .build();
         Ok(e.into())
     }
@@ -165,7 +180,7 @@ impl Bot {
             Ok(v) => v,
             Err(e) => return Ok(e),
         };
-        let recs = match self.ingest.lb.cf_recommendations(&lb_name, 10).await {
+        let recs = match self.ingest.lb.cf_recommendations(&lb_name, 30).await {
             Ok(v) => v,
             Err(e) if crate::lb::not_found(&e) => {
                 return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(&lb_name))).into());
@@ -175,10 +190,16 @@ impl Bot {
         if recs.is_empty() {
             return Ok(reply(format!("No recommendations from ListenBrainz for **{}** yet.", escape(&display))).into());
         }
-        let ids: Vec<&str> = recs.iter().map(|(id, _)| id.as_str()).collect();
+        let mut ids: Vec<&str> = recs.iter().map(|(id, _)| id.as_str()).collect();
+        let context = self.db().recording_context(caller, &ids).await?;
+        if context.is_empty() { return Ok(crate::hist::account_changed().into()) }
+        discovery_order(&mut ids, &context);
+        if ids.is_empty() {
+            return Ok(reply("No recommendations left after applying your ListenBrainz feedback.").into());
+        }
         let titles = self.ingest.lb.recording_titles(&ids).await.unwrap_or_default();
-        let lines = recs.iter().map(|(mbid, _)| {
-            match titles.get(mbid.as_str()) {
+        let lines = ids.iter().map(|&mbid| {
+            let mut line = match titles.get(mbid) {
                 Some((title, artist)) => format!(
                     "**[{}]({})** — {}",
                     link_text(&crate::draw::clip(title, 90)),
@@ -186,13 +207,15 @@ impl Bot {
                     escape(&crate::draw::clip(artist, 70)),
                 ),
                 None => format!("[{mbid}]({})", crate::lb::page_url("track", mbid)),
-            }
+            };
+            if let Some(&data) = context.get(mbid) { line.push_str(&recording_badge(data)); }
+            line
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Recommendations · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new("Recommended by ListenBrainz"))
+            .footer(EmbedFooterBuilder::new(format!("ListenBrainz · Unplayed recordings first · Plays and loves from {}’s index", caller.lb_name)))
             .build();
         Ok(e.into())
     }
@@ -230,7 +253,7 @@ impl Bot {
         Ok(e.into())
     }
 
-    async fn explore_radio(&self, prompt: &str, mode: &str) -> Result<Out> {
+    async fn explore_radio(&self, caller: Option<&User>, prompt: &str, mode: &str) -> Result<Out> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return Ok(reply("Give an LB Radio prompt, e.g. `,radio artist:Radiohead` or `,radio tag:shoegaze`.").into());
@@ -245,6 +268,15 @@ impl Bot {
             let note = radio.feedback.first().map(|s| format!("\n{}", escape(&crate::draw::clip(s, 300)))).unwrap_or_default();
             return Ok(reply(format!("LB Radio returned no tracks for `{}`.{note}", escape(&crate::draw::clip(prompt, 120)))).into());
         }
+        let mut footer = format!("LB Radio ({mode_label}) · {}", count(radio.tracks.len(), "track"));
+        let context = if let Some(user) = caller {
+            let ids: Vec<_> = radio.tracks.iter().take(15).filter_map(|r| r.2.as_deref()).collect();
+            let data = self.db().recording_context(user, &ids).await?;
+            if data.values().any(|&(n, score)| n > 0 || score == 1) {
+                footer.push_str(&format!(" · Exact recording matches for {}", user.lb_name));
+            }
+            data
+        } else { Default::default() };
         let lines = radio.tracks.iter().take(15).map(|(title, artist, mbid)| {
             let title = crate::draw::clip(title, 90);
             let artist = crate::draw::clip(artist, 70);
@@ -252,13 +284,14 @@ impl Bot {
                 Some(id) => format!("[{}]({})", link_text(&title), crate::lb::page_url("track", id)),
                 None => escape(&title),
             };
-            format!("**{name}** — {}", escape(&artist))
+            let badge = mbid.as_ref().and_then(|id| context.get(id)).copied().map(recording_badge).unwrap_or_default();
+            format!("**{name}** — {}{badge}", escape(&artist))
         });
         let e = EmbedBuilder::new()
             .color(COLOR)
             .title(format!("📻 {}", escape(&crate::draw::clip(&radio.title, 200))))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("LB Radio ({mode_label}) · {}", count(radio.tracks.len(), "track"))))
+            .footer(EmbedFooterBuilder::new(footer))
             .build();
         Ok(e.into())
     }
@@ -397,7 +430,7 @@ impl Bot {
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Trending {plural} ({label}) · ListenBrainz")).url("https://listenbrainz.org/explore/"))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new("Sitewide ListenBrainz statistics"));
+            .footer(EmbedFooterBuilder::new(format!("{} across the top {} {plural} · ListenBrainz", count(rows.iter().map(|r| r.listens).sum::<i64>(), "play"), rows.len())));
         if let Some(url) = cover
             && let Ok(img) = ImageSource::url(crate::lb::thumb(url, crate::lb::CARD_COVER_PX))
         {
@@ -517,15 +550,16 @@ impl Bot {
             return Ok(reply(format!("ListenBrainz has no genre stats for **{}** ({label}) yet.", escape(&display))).into());
         }
         let max_plays = rows[0].1.max(1);
+        let total: i64 = rows.iter().map(|r| r.1).sum();
         let lines = rows.iter().take(15).map(|(genre, plays)| {
             let bar = bar(*plays, max_plays);
-            format!("**{}** `{bar}` {}", escape(&crate::draw::clip(genre, 40)), count(*plays, "play"))
+            format!("**{}** `{bar}` {} · {:.1}%", escape(&crate::draw::clip(genre, 40)), count(*plays, "play"), crate::fun::percent(*plays as f64, total as f64))
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Top genres ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} in total · ListenBrainz", count(rows.len(), "genre"))))
+            .footer(EmbedFooterBuilder::new(format!("{} · Share of genre assignments · A play can have multiple genres", count(rows.len(), "genre"))))
             .build();
         Ok(e.into())
     }
@@ -554,12 +588,13 @@ impl Bot {
                 peak_year = (year, plays);
             }
         }
+        let total: i64 = decades.values().sum();
         let max_plays = decades.values().copied().max().unwrap_or(1).max(1);
         let lines = decades.iter().rev().map(|(&decade, &plays)| {
             let bar = bar(plays, max_plays);
-            format!("**{decade}s** `{bar}` {}", count(plays, "play"))
+            format!("**{decade}s** `{bar}` {} · {:.1}%", count(plays, "play"), crate::fun::percent(plays as f64, total as f64))
         });
-        let footer = format!("Peak year: {} ({}) · ListenBrainz", peak_year.0, count(peak_year.1, "play"));
+        let footer = format!("{} with release years · Peak year {} ({})", count(total, "play"), peak_year.0, count(peak_year.1, "play"));
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("Eras ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
@@ -638,7 +673,42 @@ async fn fetch_radio(lb: &crate::lb::Lb, prompt: &str, mode: &'static str) -> Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_respects_feedback_and_ranking() {
+        let mut ids = vec!["love", "a", "skip", "b", "a", "played"];
+        let context = [("love".into(), (0, 1)), ("skip".into(), (4, -1)), ("played".into(), (2, 0))].into();
+        super::discovery_order(&mut ids, &context);
+        assert_eq!(ids, ["a", "b", "love", "played"]);
+        assert_eq!(super::recording_badge((2, 1)), " ❤️ · 2 plays");
+        assert_eq!(super::recording_badge((0, 0)), "");
+        let pool = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+        for size in 9..=11 {
+            let mut ids = pool[..size].to_vec();
+            super::discovery_order(&mut ids, &context);
+            assert_eq!(ids, pool[..size.min(10)]);
+        }
+    }
+
     use super::*;
+
+    #[tokio::test]
+    async fn neighbor_profiles_aggregate_and_reuse_public_stats() {
+        const BOTH: &str = r#"{"payload":{"genre_activity":[{"genre":"rock","listen_count":3},{"genre":"rock","listen_count":7}],"artist_map":[{"country":"TUR","artist_count":2,"listen_count":80},{"country":"ZZZ","artist_count":1}]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, BOTH), (200, 19, BOTH)]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
+        let profile = lb.taste_profile("alice").await.unwrap();
+        assert_eq!(profile.genres["rock"], 10);
+        assert_eq!(profile.countries.len(), 1);
+        assert_eq!(profile.countries["TUR"], 2);
+        assert!(std::sync::Arc::ptr_eq(&profile, &lb.taste_profile("alice").await.unwrap()));
+        assert_eq!(server.await.unwrap().len(), 2);
+        // A partial transient error must not cache an empty dimension for 6 hours.
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, BOTH), (503, 19, "{}"), (503, 18, "{}"), (503, 17, "{}")]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
+        assert!(lb.taste_profile("bob").await.is_none());
+        assert!(!lb.profiles.contains_key("bob"));
+        server.await.unwrap();
+    }
 
     #[test]
     fn country_flags_and_labels() {
@@ -652,7 +722,7 @@ mod tests {
     #[tokio::test]
     async fn explore_endpoints_parse_listenbrainz_payloads() -> Result<()> {
         const FRESH: &str = r#"{"payload":{"releases":[{"artist_credit_name":"Radiohead","release_name":"Kid A","release_date":"2026-10-02","release_group_primary_type":"Album","release_group_mbid":"5da64f24-f9a1-4800-aaee-000000000801","caa_id":123,"caa_release_mbid":"5da64f24-f9a1-4800-aaee-000000000802"}]}}"#;
-        const MAP: &str = r#"{"payload":{"artist_map":[{"country":"TUR","artist_count":12,"listen_count":400},{"country":"GBR","artist_count":25,"listen_count":900}]}}"#;
+        const MAP: &str = r#"{"payload":{"artist_map":[{"country":"TUR","artist_count":12,"listen_count":400},{"country":"GBR","artist_count":25,"listen_count":900},{"country":"ZZZ","artist_count":50},{"country":"","artist_count":66}]}}"#;
         const RECS: &str = r#"{"payload":{"mbids":[{"recording_mbid":"5da64f24-f9a1-4800-aaee-000000000803","score":8.5}]}}"#;
         const LISTS: &str = r#"{"playlists":[{"playlist":{"title":"Weekly Jams for alice","identifier":"https://listenbrainz.org/playlist/abc/","date":"2026-12-09T00:00:00Z"}}]}"#;
         const RADIO: &str = r#"{"payload":{"jspf":{"playlist":{"title":"Radiohead radio","track":[{"title":"Reckoner","creator":"Radiohead","identifier":["https://musicbrainz.org/recording/5da64f24-f9a1-4800-aaee-000000000804"]}]}},"feedback":["Generated 1 track"]}}"#;
@@ -666,6 +736,7 @@ mod tests {
         assert_eq!(fresh[0].artist_name, "Radiohead");
         assert!(fresh[0].cover.as_deref().unwrap().contains("123-1200.jpg"));
         let map = lb.artist_map("alice", "all_time").await?;
+        assert_eq!(map.len(), 2);
         assert_eq!(map[0].country, "GBR");
         assert_eq!(map[1].country, "TUR");
         let recs = lb.cf_recommendations("alice", 10).await?;

@@ -54,7 +54,7 @@ fn duration(ms: i64) -> String {
     }
 }
 
-fn percent(part: f64, whole: f64) -> f64 {
+pub(crate) fn percent(part: f64, whole: f64) -> f64 {
     if whole > 0.0 { part * 100.0 / whole } else { 0.0 }
 }
 
@@ -90,13 +90,11 @@ impl Bot {
         let shown = &rows[..rows.len().min(15)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(k, n, last)| format!("**{}**: {}, before that last played {}", names[k], crate::bot::count(*n, "play"), date(*last)));
-        let e = embed(format!("{} you came back to ({label})", capitalized(kind_word(kind))), numbered(lines));
-        let mut note = format!("Not played in the {label} before this one, but earlier");
-        // An empty list already says "Nothing yet"; the total only adds something when it's more than the rows shown.
-        if !rows.is_empty() {
-            note.push_str(&format!(" · {} in total", crate::bot::num(rows.len())));
+        let title = format!("{} you came back to ({label})", capitalized(kind_word(kind)));
+        if rows.is_empty() {
+            return Ok(embed(title, "No returns after a full period away. Try a shorter window, such as `/comebacks` with Weekly.".into()));
         }
-        Ok(footer(e, note))
+        Ok(footer(embed(title, numbered(lines)), format!("{} after skipping the previous period", crate::bot::count(rows.len(), "return"))))
     }
 
     /// This date in earlier years, and songs from your top 300 released on it.
@@ -130,7 +128,7 @@ impl Bot {
         let mut sections: Vec<String> = days_data
             .into_iter()
             .map(|(year, total, track, plays, new)| {
-                let mut text = format!("**{year}** · {} ({} years ago)\nTop: {} ({plays})", crate::bot::count(total, "play"), this_year - year, tracks[&track]);
+                let mut text = format!("**{year}** · {} ({} ago)\nTop: {} ({plays})", crate::bot::count(total, "play"), crate::bot::count(this_year - year, "year"), tracks[&track]);
                 if !new.is_empty() {
                     text.push_str(&format!("\nFirst listen: {}", new.iter().map(|a| artists[a].as_str()).collect::<Vec<_>>().join(", ")));
                 }
@@ -147,7 +145,7 @@ impl Bot {
         let born = pick_born_on_this_day(&top, &facts, md, this_year);
         if !born.is_empty() {
             let names = self.names_of(Kind::Track, born.iter().map(|b| b.0)).await?;
-            let lines = born.iter().map(|(t, n, y)| format!("**{}**: out {} years ago today ({y}), {}", names[t], this_year - i64::from(*y), crate::bot::count(*n, "play")));
+            let lines = born.iter().map(|(t, n, y)| format!("**{}**: out {} ago today ({y}), {}", names[t], crate::bot::count(this_year - i64::from(*y), "year"), crate::bot::count(*n, "play")));
             sections.push(format!("**Released on this day**\n{}", lines.collect::<Vec<_>>().join("\n")));
         }
         if sections.is_empty() {
@@ -224,7 +222,9 @@ impl Bot {
         let days_ = stats::binges(&h.entries, h.key(Kind::Track), |t| h.tz.day(t));
         let days_: Vec<_> = days_.into_iter().filter(|r| r.2 >= 3).take(10).collect();
         let names = self.names_of(Kind::Track, days_.iter().map(|r| r.0)).await?;
-        let lines = days_.iter().map(|(t, d, n)| format!("**{}**: {} on {}", names[t], crate::bot::count(*n, "play"), day_label(*d)));
+        let totals = stats::buckets(&h.entries, |ts| h.tz.day(ts));
+        let lines = days_.iter().map(|(t, d, n)| format!("**{}** · {} on {} · {:.0}% of that day",
+            names[t], crate::bot::count(*n, "play"), day_label(*d), percent(*n as f64, f64::from(totals[d]))));
         let mut desc = format!("**Biggest days with one song**\n{}", numbered(lines));
         let one = stats::one_track_artists(&h.entries, h.key(Kind::Artist), h.key(Kind::Track), 20, 0.8);
         let one = &one[..one.len().min(8)];
@@ -453,7 +453,10 @@ impl Bot {
         let (day, hour) = (0..7).flat_map(|d| (0..24).map(move |hr| (d, hr))).max_by_key(|&(d, hr)| (grid[d][hr], std::cmp::Reverse((d, hr)))).unwrap_or((0, 0));
         let (title, label) = (ctx.name.clone(), format!("{label} · {} · busiest: {} {hour:02}:00", h.tz.name(), WEEKDAYS[day]));
         let png = tokio::task::spawn_blocking(move || crate::graph::heatmap(&Heading { kicker: "When you listen", title: &title, label: &label }, &grid)).await??;
-        Ok(picture("clock.png", png, h.tz_note(), note))
+        let peak = grid[day][hour];
+        let footer = format!("{} · {} at the weekly peak ({:.1}%) · {}", crate::bot::count(slice.len(), "play"),
+            crate::bot::count(peak, "play"), percent(peak as f64, slice.len() as f64), h.tz_note());
+        Ok(picture("clock.png", png, footer, note))
     }
 
     /// Your most played tracks ListenBrainz can't link to a MusicBrainz recording, which the id-based stats miss.
@@ -468,7 +471,8 @@ impl Bot {
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(t, n)| format!("**{}**: {}", names[t], crate::bot::count(*n, "play")));
         let e = embed(format!("Unlinked tracks: {} of your top {}", missing.len(), top.len()), numbered(lines));
-        Ok(footer(e, "ListenBrainz couldn't match these tracks yet. Link them at https://listenbrainz.org/settings/link-listens"))
+        let plays: u64 = missing.iter().map(|r| u64::from(r.1)).sum();
+        Ok(footer(e, format!("{} across these unlinked tracks · Link them at https://listenbrainz.org/settings/link-listens", crate::bot::count(plays, "play"))))
     }
 }
 

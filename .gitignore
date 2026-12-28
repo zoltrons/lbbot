@@ -5,4 +5,5 @@
 # Internal reports, not published
 docs/*
 !docs/how-it-works.md
+!docs/command-audit.md
 .playwright-mcp/

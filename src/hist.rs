@@ -71,6 +71,19 @@ impl Hist {
         }
     }
 
+    pub(crate) fn credit_summary(&self, entries: &[Entry]) -> Option<String> {
+        let linked = entries.iter().filter(|e| e.recording != 0).count();
+        if linked == 0 { return None }
+        let multi = entries.iter().filter(|e| {
+            if !self.credits.contains_key(&e.recording) { return false }
+            let mut artists = self.key(Kind::Artist)(e);
+            artists.next().is_some_and(|main| artists.any(|id| id != main))
+        }).count();
+        let mut line = format!("**{:.1}%** of plays linked to MusicBrainz recordings", 100.0 * linked as f64 / entries.len() as f64);
+        if multi > 0 { line.push_str(&format!(" · {} with multiple artists", crate::bot::count(multi, "play"))); }
+        Some(line)
+    }
+
     fn single(&self, k: Option<i32>) -> Keys<'_> {
         Keys { first: k, rest: [].iter(), merge: None }
     }
@@ -131,7 +144,8 @@ fn day_report(entries: &[Entry], tz: &Tz, ranked: bool) -> String {
     let mut days: Vec<_> = days.into_iter().collect();
     days.sort_unstable_by_key(|&(day, plays)| std::cmp::Reverse((plays, day)));
     numbered(days.iter().take(10).map(|&(day, plays)| {
-        format!("{} · {}", day_label(day), crate::bot::bold_count(plays, "play"))
+        format!("{} · {} · {:.1}% of period", day_label(day), crate::bot::bold_count(plays, "play"),
+            crate::fun::percent(f64::from(plays), entries.len() as f64))
     }))
 }
 
@@ -314,6 +328,29 @@ pub(crate) fn since(o: &Opts, default_days: Option<i64>, default_label: &str) ->
     (d.map_or(i64::MIN, |d| now() - d * DAY), label)
 }
 
+pub(crate) fn affinity_button(id: &str) -> Option<(i64, usize)> {
+    let ["aff", owner, page, "0" | "1" | "2" | "3"] = id.split(':').collect::<Vec<_>>()[..] else { return None };
+    Some((owner.parse().ok()?, page.parse().ok()?))
+}
+
+fn overlap(a: &HashMap<String, i64>, b: &HashMap<String, i64>) -> Option<f64> {
+    (!a.is_empty() && !b.is_empty()).then(|| stats::affinity(a, a.values().sum(), b, b.values().sum()))
+}
+
+fn neighbor_score(artists: f64, genres: Option<f64>, countries: Option<f64>) -> (f64, String) {
+    let mut points = 6.0 * artists;
+    let mut weight = 6.0;
+    let mut detail = format!("`{:.0}%` artists", artists * 100.0);
+    for (score, w, label) in [(genres, 3.0, "genres"), (countries, 1.0, "countries")] {
+        if let Some(value) = score {
+            points += w * value;
+            weight += w;
+            detail.push_str(&format!(" · `{:.0}%` {label}", value * 100.0));
+        }
+    }
+    (points / weight, detail)
+}
+
 impl Bot {
     /// The import is still running for an account with nothing stored yet. Commands that count the stored
     /// history answer with this instead of an empty card; `None` once anything is stored.
@@ -449,7 +486,7 @@ impl Bot {
             Hc::Pace | Hc::Hidden | Hc::Unlinked => (i64::MIN, false),
             Hc::Receipt => (since(&o, Some(30), "month").0, false),
             Hc::Decades | Hc::Clock => (since(&o, None, "all time").0, false),
-            Hc::Iceberg | Hc::Obscurity => (since(&o, None, "all time").0, true),
+            Hc::Iceberg | Hc::Obscurity | Hc::Collabs => (since(&o, None, "all time").0, true),
             Hc::Growth => {
                 let tz = Tz::new(user.tz.as_deref());
                 let this = stats::civil(tz.day(now())).0;
@@ -471,6 +508,10 @@ impl Bot {
         let ctx = &target_ctx;
         let out = match cmd {
             Hc::Overview | Hc::Taste | Hc::Milestone | Hc::ServerIceberg | Hc::Total | Hc::TopDays => unreachable!("handled above"),
+            Hc::Collabs => {
+                let label = since(&o, None, "all time").1;
+                self.collaborations(&h, from, &ctx.name, &label).await?
+            }
             Hc::Streak => self.streak(&h).await?,
             Hc::Streaks => {
                 let kind = o.kind.unwrap_or(Kind::Artist);
@@ -483,7 +524,7 @@ impl Bot {
                 let kind = o.kind.unwrap_or(Kind::Artist);
                 let rows = stats::gaps(&h.entries, h.key(kind));
                 let names = self.names_of(kind, rows.iter().take(10).map(|r| r.0)).await?;
-                let lines = rows.iter().take(10).map(|(k, g, t)| format!("**{}**: back on {} after {}", names[k], date(*t), days(*g)));
+                let lines = rows.iter().take(10).map(|(k, g, t)| format!("**{}** · {} → {} · {}", names[k], date(*t - *g), date(*t), days(*g)));
                 // `,comebacks` is "came back to (period)"; this one is about the length of the break.
                 embed(format!("Longest breaks from {}", kind_word(kind)), numbered(lines))
             }
@@ -496,6 +537,8 @@ impl Bot {
                 let names = self.names_of(kind, new.iter().take(15).map(|r| r.0)).await?;
                 let lines = new.iter().take(15).map(|(k, n)| format!("**{}**: {}, first on {}", names[k], crate::bot::count(*n, "play"), date(first[k])));
                 embed(format!("New {} ({label}): {}", kind_word(kind), new.len()), numbered(lines))
+                    .footer(EmbedFooterBuilder::new(format!("{} played again · {} played once",
+                        new.iter().filter(|r| r.1 > 1).count(), new.iter().filter(|r| r.1 == 1).count())))
             }
             Hc::DiscoveryDate | Hc::LastListened => match self.find_in(user, kind, arg).await? {
                 Ok((name, id)) => {
@@ -508,7 +551,13 @@ impl Bot {
                         (_, _, Some(t)) => format!("You last listened to **{name}** on {} ({}).", date(t), ago(t)),
                         _ => format!("You haven't listened to **{name}**."),
                     };
-                    embed(String::new(), format!("{text}\n{} in total.", crate::bot::count(count, "play")))
+                    let mut body = format!("{text}\n{} in total.", crate::bot::count(count, "play"));
+                    if count > 1 {
+                        let distinct = ts.iter().map(|&t| h.tz.day(t)).collect::<foldhash::HashSet<_>>().len();
+                        let other = if cmd == Hc::DiscoveryDate { format!("Latest {}", date(ts[count - 1])) } else { format!("First {}", date(ts[0])) };
+                        body.push_str(&format!("\n{other} · {}", crate::bot::count(distinct, "active day")));
+                    }
+                    embed(String::new(), body)
                 }
                 Err(e) => return Ok(e.into()),
             },
@@ -560,7 +609,7 @@ impl Bot {
                 e.footer(EmbedFooterBuilder::new(footer))
             }
             Hc::Affinity => match ctx.guild {
-                Some(g) => self.affinity(user, &h, g).await?,
+                Some(g) => return self.affinity(ctx, user, &h, g, None).await,
                 None => unreachable!("checked above"),
             },
             Hc::Iceberg => {
@@ -824,6 +873,43 @@ impl Bot {
         })
     }
 
+    pub(crate) async fn collaborations(&self, h: &Hist, from: i64, name: &str, label: &str) -> Result<EmbedBuilder> {
+        let slice = stats::range(&h.entries, from, i64::MAX);
+        let title = format!("Top collaborations · {name} · {label}");
+        let mut groups = HashMap::new();
+        let mut total = 0;
+        for e in slice.iter().filter(|e| h.credits.contains_key(&e.recording)) {
+            let mut artists: Vec<_> = h.key(Kind::Artist)(e).collect();
+            artists.sort_unstable();
+            artists.dedup();
+            if artists.len() < 2 { continue }
+            let tracks = groups.entry(artists).or_insert_with(HashMap::new);
+            *tracks.entry(e.recording).or_insert(0u32) += 1;
+            total += 1;
+        }
+        if groups.is_empty() {
+            return Ok(embed(title, "No plays with multiple credited artists in this period. ListenBrainz needs a recording ID and artist credits to count a collaboration.".into()));
+        }
+        let mut rows: Vec<_> = groups.into_iter().map(|(artists, tracks)| {
+            let plays = tracks.values().sum::<u32>();
+            let best = tracks.into_iter().max_by_key(|&(id, n)| (n, std::cmp::Reverse(id))).unwrap();
+            (artists, plays, best)
+        }).collect();
+        rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let summary = format!("{} across {} · **{:.1}%** of all plays in this period",
+            crate::bot::bold_count(total, "play"), crate::bot::count(rows.len(), "lineup"), 100.0 * total as f64 / slice.len() as f64);
+        rows.truncate(10);
+        let artists = self.names_of(Kind::Artist, rows.iter().flat_map(|r| r.0.iter().take(3).copied())).await?;
+        let tracks = self.db().name_parts(Kind::Track, &rows.iter().map(|r| r.2.0).collect::<Vec<_>>()).await?;
+        let lines = numbered(rows.iter().map(|(ids, plays, (best, n))| {
+            let mut lineup = ids.iter().take(3).map(|id| crate::draw::clip(&artists[id], 34)).collect::<Vec<_>>().join(" × ");
+            if ids.len() > 3 { lineup.push_str(&format!(" +{}", ids.len() - 3)); }
+            format!("**{lineup}** · {}\n-# Most played · {} ({})", crate::bot::count(*plays, "play"),
+                escape(&crate::draw::clip(tracks.get(best).map_or("?", |t| &t.1), 68)), crate::bot::count(*n, "play"))
+        }));
+        Ok(embed(title, format!("{summary}\n\n{lines}")).footer(EmbedFooterBuilder::new("Each play counts once for the full credited lineup")))
+    }
+
     /// Plays, new artists, the busiest day and the top 5 of each kind in [from, to).
     async fn summary(&self, h: &Hist, from: i64, to: i64, title: String) -> Result<EmbedBuilder> {
         let slice = stats::range(&h.entries, from, to);
@@ -833,7 +919,8 @@ impl Bot {
         let first = stats::first_plays(&h.entries, h.key(Kind::Artist));
         let [artists, albums, tracks] = [Kind::Artist, Kind::Album, Kind::Track].map(|k| stats::top(slice, h.key(k)));
         let new = artists.iter().filter(|(k, _)| first[k] >= slice[0].ts).count();
-        let busiest = stats::top(slice, |e| Some(h.tz.day(e.ts) as i32))[0];
+        let days = stats::buckets(slice, |ts| h.tz.day(ts));
+        let (&day, &peak) = days.iter().max_by_key(|&(_, n)| n).unwrap();
         let mut desc = format!(
             "{} · {}{} · {} · {}\nBusiest day: {} with {}",
             crate::bot::bold_count(slice.len(), "play"),
@@ -842,13 +929,19 @@ impl Bot {
             if new < artists.len() { format!(" ({} new)", crate::bot::num(new)) } else { String::new() },
             crate::bot::bold_count(albums.len(), "album"),
             crate::bot::bold_count(tracks.len(), "track"),
-            day_label(i64::from(busiest.0)),
-            crate::bot::count(busiest.1, "play"),
+            day_label(day),
+            crate::bot::count(peak, "play"),
         );
+        desc.push_str(&format!("\n{} · **{:.1}** plays per active day · {} played once",
+            crate::bot::count(days.len(), "active day"), slice.len() as f64 / days.len() as f64,
+            crate::bot::count(tracks.iter().filter(|r| r.1 == 1).count(), "track")));
+        if let Some(line) = h.credit_summary(slice) {
+            desc.push_str(&format!("\n{line}"));
+        }
         for (kind, all) in [(Kind::Artist, &artists), (Kind::Album, &albums), (Kind::Track, &tracks)] {
             let top = &all[..all.len().min(5)];
             let names = self.names_of(kind, top.iter().map(|t| t.0)).await?;
-            desc.push_str(&format!("\n\n**Top {}**\n{}", kind_word(kind), numbered(top.iter().map(|(k, n)| format!("{} · {}", names[k], crate::bot::count(*n, "play"))))));
+            desc.push_str(&format!("\n\n**Top {}**\n{}", kind_word(kind), numbered(top.iter().map(|(k, n)| format!("{} · {} · {:.1}%", crate::draw::clip(&names[k], 135), crate::bot::count(*n, "play"), crate::fun::percent(f64::from(*n), slice.len() as f64))))));
         }
         Ok(embed(title, desc))
     }
@@ -871,46 +964,118 @@ impl Bot {
         let rec_ids: Vec<i32> = only_theirs.iter().take(3).map(|r| r.0).collect();
         let shared_ids: Vec<i32> = shared.iter().take(15).map(|s| s.0).collect();
         let names = self.names_of(kind, shared_ids.iter().chain(&rec_ids).copied()).await?;
-        let lines = shared.iter().take(15).map(|(k, pa, pb)| format!("**{}**: {pa} · {pb}", names[k]));
+        let lines = shared.iter().take(15).map(|(k, pa, pb)| format!("**{}** · {} / {}", crate::draw::clip(&names[k], 140), crate::bot::num(*pa), crate::bot::num(*pb)));
         let noun = &kind_word(kind)[..kind_word(kind).len() - 1];
         let mut desc = format!(
-            "**{score:.0}%** match ({})\nYour plays · their plays\n\n{}",
+            "**{score:.1}%** match · {}\n{} only in yours · {} only in theirs\n\n**Your plays / their plays**\n{}",
             crate::bot::count(shared.len(), &format!("shared {noun}")),
-            numbered(lines)
+            crate::bot::num(a.len() - shared.len()), crate::bot::num(only_theirs.len()),
+            if shared.is_empty() { format!("No shared {} in this period.", kind_word(kind)) } else { numbered(lines) }
         );
         if !rec_ids.is_empty() {
-            let recs: Vec<String> = only_theirs.iter().take(3).map(|(k, p)| format!("{} ({p})", names[k])).collect();
+            let recs: Vec<String> = only_theirs.iter().take(3).map(|(k, p)| format!("{} ({p})", crate::draw::clip(&names[k], 120))).collect();
             desc.push_str(&format!("\n\n**Try from {}'s top**\n{}", escape(&other.lb_name), recs.join(", ")));
         }
-        Ok(embed(format!("Taste: you vs {} ({label})", other.lb_name), desc).build())
+        Ok(embed(format!("Taste: you vs {} ({label})", other.lb_name), desc).url(crate::lb::profile_url(&other.lb_name)).build())
     }
 
-    /// Members ranked by how much of their listening overlaps with this user's top 500 artists.
-    async fn affinity(&self, user: &User, h: &Hist, guild: i64) -> Result<EmbedBuilder> {
+    pub(crate) async fn affinity_turn(&self, ctx: &Ctx, page: usize) -> Result<Out> {
+        let Some(guild) = ctx.guild else { return Ok(roster_pending().into()) };
+        let Some(user) = self.registered(ctx).await? else { return Ok(crate::bot::login_first()) };
+        let Some(h) = self.load_since(&user, i64::MIN).await? else { return Ok(account_changed().into()) };
+        self.affinity(ctx, &user, &h, guild, Some(page)).await
+    }
+
+    async fn affinity(&self, ctx: &Ctx, user: &User, h: &Hist, guild: i64, turn: Option<usize>) -> Result<Out> {
+        use futures_util::StreamExt;
+        const SIZE: usize = 10;
+        let Some(ticket) = self.roster_ticket(guild) else { return Ok(roster_pending().into()) };
         let all = stats::top(&h.entries, h.key(Kind::Artist));
         let my_total: i64 = all.iter().map(|r| i64::from(r.1)).sum();
+        if my_total == 0 {
+            return Ok(reply("You need artist plays to compare with this server.").into());
+        }
         let mine: HashMap<i32, i64> = all.into_iter().take(500).map(|(k, n)| (k, i64::from(n))).collect();
         let ids: Vec<i32> = mine.keys().copied().collect();
-        let mut others: HashMap<i32, (String, i64, HashMap<i32, i64>)> = HashMap::new();
-        let Some(rows) = self.roster_read(Some(guild), self.db().member_artist_plays(guild, &ids)).await? else {
-            return Ok(embed(String::new(), ROSTER_PENDING.into()));
+        let eligible = |(id, _, lb, plays): &(i32, String, String, i32)| {
+            *id != user.id && !lb.eq_ignore_ascii_case(&user.lb_name) && *plays > 0
         };
-        for (uid, name, total, artist, plays) in rows {
-            if uid != user.id {
-                others.entry(uid).or_insert_with(|| (name, total, HashMap::new())).2.insert(artist, plays);
+        let mut members = self.db().server_members(guild, i64::MAX).await?;
+        members.retain(eligible);
+        let lb = &self.ingest.lb;
+        // Bound cold lookups independently of guild size. Page turns only read cached data.
+        if turn.is_none() && !members.is_empty() {
+            let mut cold = vec![user.lb_name.clone()];
+            for (_, _, name, _) in &members {
+                if !lb.profiles.contains_key(name) {
+                    cold.push(name.clone());
+                    if cold.len() == 33 { break }
+                }
+            }
+            // Let a slow batch finish for later commands without holding the Discord reply open.
+            if (cold.len() > 1 || !lb.profiles.contains_key(&user.lb_name))
+                && let Ok(permit) = lb.profile_batches.clone().try_acquire_owned()
+            {
+                let ingest = self.ingest.clone();
+                let task = tokio::spawn(crate::lb::in_background(async move {
+                    let _permit = permit;
+                    let fetch = futures_util::stream::iter(cold).for_each_concurrent(3, |name| {
+                        let lb = &ingest.lb;
+                        async move { lb.taste_profile(&name).await; }
+                    });
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), fetch).await;
+                }));
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+                // A block or unlink during the wait must also remove zero-overlap neighbors.
+                members = self.db().server_members(guild, i64::MAX).await?;
+                members.retain(eligible);
             }
         }
-        let mut ranked: Vec<(f64, String)> = others
-            .into_values()
-            .map(|(name, total, plays)| (stats::affinity(&mine, my_total, &plays, total), name))
-            .collect();
-        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let mut desc = numbered(ranked.iter().take(15).map(|(s, name)| format!("**{}**: {:.0}%", escape(name), s * 100.0)));
-        if ranked.len() >= 3 && let Some((low, nemesis)) = ranked.last() {
-            desc.push_str(&format!("\n\n**Musical opposite**: {} ({:.0}%)", escape(nemesis), low * 100.0));
+        if members.is_empty() {
+            return Ok(reply("No other ranked listeners here yet. Members can link their ListenBrainz accounts with `/login`.").into());
         }
-        Ok(embed("Who listens like you here".into(), desc)
-            .footer(EmbedFooterBuilder::new("Artist share overlap across your top 500 artists · same metric as ,taste")))
+        let own = lb.profiles.get(&user.lb_name).await.unwrap_or_default();
+        let mut others: HashMap<i32, (i64, HashMap<i32, i64>)> = HashMap::new();
+        for (uid, _, total, artist, plays) in self.db().member_artist_plays(guild, &ids).await? {
+            others.entry(uid).or_insert_with(|| (total, HashMap::new())).1.insert(artist, plays);
+        }
+        let mut ranked = Vec::new();
+        let mut complete = 0;
+        for (uid, name, account, _) in members {
+            let (total, plays) = others.remove(&uid).unwrap_or_default();
+            let artists = stats::affinity(&plays, total, &mine, my_total);
+            let other = lb.profiles.get(&account).await.unwrap_or_default();
+            let genres = overlap(&own.genres, &other.genres);
+            let countries = overlap(&own.countries, &other.countries);
+            complete += usize::from(genres.is_some() && countries.is_some());
+            let (score, detail) = neighbor_score(artists, genres, countries);
+            let strongest = plays.iter().max_by_key(|&(&id, &n)| ((n * my_total).min(mine[&id] * total), std::cmp::Reverse(id))).map(|(&id, _)| id);
+            ranked.push((score, uid, name, account, detail, plays.len(), strongest));
+        }
+        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(b.5.cmp(&a.5)).then(a.1.cmp(&b.1)));
+        let pages = ranked.len().div_ceil(SIZE);
+        let page = turn.unwrap_or(0).min(pages - 1);
+        let start = page * SIZE;
+        let shown = &ranked[start..(start + SIZE).min(ranked.len())];
+        let names = self.names_of(Kind::Artist, shown.iter().filter_map(|r| r.6)).await?;
+        if self.roster_ticket(guild) != Some(ticket) { return Ok(roster_pending().into()) }
+        let lines = shown.iter().enumerate().map(|(i, (score, _, name, account, detail, shared, best))| {
+            let artist = best.map(|id| format!(" · {}", crate::draw::clip(&names[&id], 40))).unwrap_or_default();
+            format!("{}\\. **{:.0}%** · [{}]({}) · {shared} shared artist{plural}{artist}\n-# {detail}", start + i + 1,
+                score * 100.0, crate::bot::link_text(name), crate::lb::profile_url(account), plural = if *shared == 1 { "" } else { "s" })
+        }).collect::<Vec<_>>();
+        let mut footer = format!("Page {}/{pages} · {} compared · Your top {}\nArtists 60% · Genres 30% · Artist countries 10%",
+            page + 1, crate::bot::count(ranked.len(), "listener"), crate::bot::count(mine.len(), "artist"));
+        if complete < ranked.len() {
+            footer.push_str(&format!("\n{} with partial data · Only available scores count", crate::bot::count(ranked.len() - complete, "listener")));
+        }
+        let card = embed(format!("Server neighbors for {}", ctx.name), lines.join("\n"))
+            .footer(EmbedFooterBuilder::new(footer)).build();
+        let mut out = Out::from(with_note(card, user.indexing_note()));
+        if pages > 1 {
+            out.components.push(crate::social::pager_row(&format!("aff:{}", ctx.discord_id), page, pages));
+        }
+        Ok(out.with_reexport(ctx.discord_id, true, user))
     }
 
     async fn iceberg(&self, ctx: &Ctx, h: &Hist, from: i64, label: &str, note: Option<&str>) -> Result<Out> {
@@ -1058,6 +1223,19 @@ fn pace_text(total: i64, goal: i64, per_day: f64, label: &str, current: i64) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn neighbor_components_handle_missing_and_disjoint_profiles() {
+        let a = HashMap::from([("rock".into(), 5)]);
+        let b = HashMap::from([("jazz".into(), 2)]);
+        assert_eq!(overlap(&a, &HashMap::new()), None);
+        assert_eq!(overlap(&a, &b), Some(0.0));
+        assert_eq!(neighbor_score(0.5, None, None).0, 0.5);
+        assert_eq!(neighbor_score(0.0, Some(1.0), Some(1.0)).0, 0.4);
+        assert_eq!(neighbor_score(0.5, Some(1.0), None).0, 6.0 / 9.0);
+        assert_eq!(affinity_button("aff:42:9:3"), Some((42, 9)));
+        assert_eq!(affinity_button("aff:42:9:4"), None);
+    }
+
     #[test]
     fn day_reports_respect_local_midnight_empty_periods_and_ties() {
         let tz = Tz::new(Some("Europe/Istanbul"));

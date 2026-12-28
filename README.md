@@ -22,7 +22,7 @@ Personal and global commands also work in direct messages with the bot.
 | `/topdays` · `,topdays year` | Your ten busiest listening days, in your time zone |
 | `,np` | Your current or last played track |
 | `,np name` `,r name` `,ta week name` `,profile name` | The same for any ListenBrainz user, also people not on the bot (slash: `lb-user`). Straight from ListenBrainz: now playing, recent listens, its daily top stats and listen count |
-| `/profile` · `,profile @user month` | Totals, pinned track, and the top five artists and tracks (default: all time). A menu on the card switches the period |
+| `/profile` · `,profile @user month` | Totals, pinned track, and the top five artists, albums and tracks (default: all time). A menu on the card switches the period |
 | `,w` `,wa` `,wt` | Who in this server listens to an artist, album or track |
 | `,gw` `,gwa` `,gwt` | The same across everyone on the bot |
 | `,o` | Your last four weeks day by day: plays, genres and top artist, album and track, with page buttons |
@@ -37,7 +37,8 @@ Personal and global commands also work in direct messages with the bot.
 | `,iceberg` | Your top artists drawn on an iceberg, deeper for those fewer ListenBrainz users listen to |
 | `,c` `,ac` `,tc` | An image chart of your top albums, artists or tracks, with fmbot's options (`,c 4x4 month nt pc s`, `,aoty 2023`), with an Edit button that reopens the settings |
 | `,taste @user` | Compare your taste with someone |
-| `,aff` | Who in this server listens most like you |
+| `,aff` | Server neighbors by shared artists, genres and artist countries |
+| `,collabs month` | Your most played artist lineups and their top recordings |
 | `,od` | Overdue: what you used to play often and, at your usual pace, should have played again |
 | `,comebacks` `,movers` | What you came back to after a break, and what climbed your all-time top, in a period |
 | `,otd` | This date in earlier years, and songs released on it |
@@ -49,7 +50,7 @@ Personal and global commands also work in direct messages with the bot.
 | `,lt` | Listening time, from track lengths |
 | `,unlinked` | Your top tracks without a verified MusicBrainz recording ID |
 | `,loved` `,hated` `,pins` | ListenBrainz loved/hated recording feedback and pinned tracks with blurbs (slash: `/feedback`, `/pins`) |
-| `,fresh` `,map` `,recs` `,jams` `,radio` `,color` `,yim` | ListenBrainz discovery: fresh releases, artist country map, CF recommendations, Weekly Jams, LB Radio, cover color search & Year in Music (slash: `/explore`) |
+| `,fresh` `,map` `,recs` `,jams` `,radio` `,color` `,yim` | ListenBrainz discovery: fresh releases, artist country map, CF recommendations (unplayed first, dislikes removed), Weekly Jams, LB Radio (with matching plays and loves), cover color search & Year in Music (slash: `/explore`) |
 | `/featured` · `/featuredlog` (`,fl`, `,rf`) | Show the currently featured album (the bot's hourly avatar) and User / Members / Global featured history |
 | `/timezone` | The time zone your days and hours are counted in; suggests the one for your Discord language |
 | `,update` | Fetch new listens and check the newest page for edits and deletions |

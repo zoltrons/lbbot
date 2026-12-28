@@ -155,6 +155,7 @@ enum Cmd {
 pub(crate) enum Hc {
     Total,
     TopDays,
+    Collabs,
     Overview,
     Streak,
     Streaks,
@@ -329,6 +330,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "artistchart" | "ac" | "top" | "ca" | "chartartist" | "chartartists" | "artistcharts" => chart(Kind::Artist, rest),
         "trackchart" | "tc" | "charttrack" | "charttracks" | "trackcharts" => chart(Kind::Track, rest),
         "total" | "totalplays" => hist(Hc::Total, Kind::Artist),
+        "collabs" | "collaborations" | "topcollaborations" => hist(Hc::Collabs, Kind::Artist),
         "topdays" | "bestdays" => hist(Hc::TopDays, Kind::Artist),
         "overview" | "o" | "ov" => hist(Hc::Overview, Kind::Artist),
         "streak" | "str" | "combo" | "cb" => hist(Hc::Streak, Kind::Artist),
@@ -429,8 +431,8 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "whoknowsalbum" | "wa" | "wka" | "wkab" | "wab" | "wkal" | "wkalbum" => wk(Kind::Album, false),
         "whoknowstrack" | "wt" | "wkt" | "wktr" | "wtr" | "wktrack" => wk(Kind::Track, false),
         "globalwhoknows" | "gw" | "gwk" | "globalwk" => wk(Kind::Artist, true),
-        "globalwhoknowsalbum" | "gwa" | "gwka" | "gwab" | "gwkab" | "globalwka" | "globalwkalbum" => wk(Kind::Album, true),
-        "globalwhoknowstrack" | "gwt" | "gwkt" | "gwtr" | "gwktr" | "globalwkt" | "globalwktrack" => wk(Kind::Track, true),
+        "globalwhoknowsalbum" | "gwkalbum" | "gwa" | "gwka" | "gwab" | "gwkab" | "globalwka" | "globalwkalbum" => wk(Kind::Album, true),
+        "globalwhoknowstrack" | "gwktrack" | "gwt" | "gwkt" | "gwtr" | "gwktr" | "globalwkt" | "globalwktrack" => wk(Kind::Track, true),
         "prefix" => Some(Cmd::Prefix(None)),
         "privacy" if rest.eq_ignore_ascii_case("deletetoken") || rest.eq_ignore_ascii_case("forgettoken") || rest.eq_ignore_ascii_case("removetoken") => {
             Some(Cmd::Privacy { set: None, delete_token: true, interactive: false })
@@ -476,7 +478,8 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("search", "Search your library by name")
             .option(StringBuilder::new("query", "Artist, album or track name").min_length(1).max_length(100).required(true)).build(),
         cmd("recent", "Most recent tracks").option(target_user()).option(lb_user()).build(),
-        cmd("top", "Your top artists, albums or tracks")
+        cmd("top", "Your top artists, albums, tracks or collaborations")
+            .option(SubCommandBuilder::new("collaborations", "Most played combinations of credited artists").option(period()).option(target_user()))
             .option(SubCommandBuilder::new("artists", "Top artists").option(period()).option(target_user()).option(lb_user()))
             .option(SubCommandBuilder::new("albums", "Top albums").option(period()).option(target_user()).option(lb_user()))
             .option(SubCommandBuilder::new("tracks", "Top tracks").option(period()).option(target_user()).option(lb_user()))
@@ -493,7 +496,7 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             .option(SubCommandBuilder::new("artist", "Your plays for an artist").option(query("Artist")).option(period()))
             .option(SubCommandBuilder::new("album", "Your plays for an album").option(query("Artist - Album")).option(period()))
             .build(),
-        cmd("profile", "Listening profile with top artists and tracks").option(period()).option(target_user()).option(lb_user()).build(),
+        cmd("profile", "Listening profile with top artists, albums and tracks").option(period()).option(target_user()).option(lb_user()).build(),
         cmd("feedback", "Loved or hated tracks")
             .option(StringBuilder::new("kind", "Loved or hated").required(false).choices([("Loved ❤️", "loved"), ("Hated 💔", "hated")]))
             .option(target_user())
@@ -712,7 +715,7 @@ const HIST_SLASH: [(&str, &str); 29] = [
     ("year", "Your year in music"),
     ("recap", "Summary of a period"),
     ("taste", "Compare your taste with someone"),
-    ("affinity", "Who in this server listens most like you"),
+    ("affinity", "Compare server neighbors by artists, genres and artist countries"),
     ("iceberg", "Your artists from mainstream to niche"),
     ("receipt", "Your top tracks as a receipt"),
     ("overdue", "Favorites you haven't played in a while"),
@@ -794,6 +797,9 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
         "recent" => Some(Cmd::Recent { arg: user_and_lb(&data.options) }),
         "top" => {
             let (sub, opts) = subcmd()?;
+            if sub == "collaborations" {
+                return Some(Cmd::Hist { cmd: Hc::Collabs, kind: Kind::Artist, arg: period_and_user_in(opts) });
+            }
             let kind = match sub {
                 "artists" => Kind::Artist,
                 "albums" => Kind::Album,
@@ -1384,6 +1390,9 @@ impl Bot {
         if let Some((owner, view, target_uid, page)) = crate::featured::parse_log_button(&data.custom_id) {
             return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.featuredlog_turn(ctx, view, target_uid, page))).await;
         }
+        if let Some((owner, page)) = crate::hist::affinity_button(&data.custom_id) {
+            return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.affinity_turn(ctx, page))).await;
+        }
         if let Some((owner, today, page, target_uid)) = crate::hist::overview_button(&data.custom_id) {
             return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.overview_turn(ctx, today, page, target_uid))).await;
         }
@@ -1954,13 +1963,22 @@ impl Bot {
             (art, accent)
         };
         let (plays, artist_id, (art, accent)) = tokio::join!(plays, artist_id_fut, art);
-        let badge = match (&user, crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone())) {
-            (Some(u), Some(rec)) => match self.db().stored_feedback(u.id, &rec).await.ok().flatten() {
+        let recording = crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone());
+        let badge = match (&user, recording.as_deref()) {
+            (Some(u), Some(rec)) => match self.db().stored_feedback(u.id, rec).await.ok().flatten() {
                 Some(1) => " ❤️",
                 Some(-1) => " 💔",
                 _ => "",
             },
             _ => "",
+        };
+        // A relink reuses the user ID. Validate after reading counts and feedback.
+        let current = match &user {
+            Some(u) => match self.db().current_account(u).await? {
+                Some(current) => Some(current),
+                None => return Ok(crate::hist::account_changed().into()),
+            },
+            None => None,
         };
         let mut desc = np_text(&t.track_name, &t.artist_name, album, np_track_url(art.url.as_deref(), t.origin_url.as_deref()), played_at);
         if !badge.is_empty() {
@@ -1970,15 +1988,22 @@ impl Bot {
                 desc.push_str(badge);
             }
         }
+        desc.push_str(&np_details(&t, recording.as_deref(), played_at.is_some()));
         let author = format!("{} · {name}", if played_at.is_none() { "Now playing" } else { "Last played" });
         let embed = EmbedBuilder::new()
             .color(accent)
             .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(lb_name)))
             .description(desc)
-            .footer(EmbedFooterBuilder::new(match (&user, total) {
+            .footer(EmbedFooterBuilder::new(match (current, total) {
                 (None, total) => format!("{} on ListenBrainz · not on the bot", count(total.unwrap_or(0), "listen")),
                 (Some(user), _) if !user.indexed && user.stored_rows() == 0 => "Play counts appear once the history import finishes.".to_owned(),
-                (Some(_), _) => np_footer(plays?),
+                (Some(u), _) => {
+                    let mut footer = np_footer(plays?);
+                    if u.indexed {
+                        footer.push_str(&format!(" · {} in library", count(u.listens, "listen")));
+                    }
+                    footer
+                }
             }));
         let components = artist_id.ok().flatten().map(|id| vec![crate::social::np_wk_button(id)]).unwrap_or_default();
         Ok(Out { embed: with_art(embed, art), components, files: Vec::new(), reexport_owner: None })
@@ -2042,6 +2067,7 @@ impl Bot {
                     return Ok(reply("Your data can't be deleted while your account is being linked or updated. Try again shortly."));
                 };
                 self.db().delete_user(user.id).await?;
+                self.ingest.lb.profiles.invalidate(&user.lb_name).await;
                 self.forget_suggestions(user.id);
                 self.forget_member_cache(ctx.discord_id).await;
                 Ok(reply("Your account and all your data were deleted."))
@@ -2187,7 +2213,7 @@ impl Bot {
                 "The total could not be verified. Run the update again to check.".to_owned()
             }
         };
-        let embed = reply(format!("Updated: {n} new listens, **{}** in total. {status}{}", stored.listens, stored.uncounted_note()));
+        let embed = reply(format!("{} · **{}** in total. {status}{}", count(n, "new listen"), num(stored.listens), stored.uncounted_note()));
         let components = if show_reexport_btn { vec![reexport_update_row(ctx.discord_id, no_token)] } else { Vec::new() };
         Ok(Out { embed, components, files: Vec::new(), reexport_owner: None })
     }
@@ -2403,8 +2429,11 @@ pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> 
     ) -> EmbedBuilder {
         let row = |rank: String, name: &str, lb_name: &str, plays: i32, me: bool| {
             let link = format!("[{}]({})", link_text(name), crate::lb::profile_url(lb_name));
-            let plays = bold_count(plays, "play");
-            if me { format!("**{rank} {link}** · {plays}") } else { format!("{rank} {link} · {plays}") }
+            let mut label = bold_count(plays, "play");
+            if let Some(first) = rows.first().filter(|r| r.listeners > 1 && r.total > 0) {
+                label.push_str(&format!(" · `{:.1}%`", crate::fun::percent(f64::from(plays), first.total as f64)));
+            }
+            if me { format!("**{rank} {link}** · {label}") } else { format!("{rank} {link} · {label}") }
         };
         let start = page * crate::social::PAGE_SIZE;
         let mut lines: Vec<String> = rows
@@ -2619,6 +2648,27 @@ fn np_track_url<'a>(art_url: Option<&'a str>, origin_url: Option<&'a str>) -> Op
         Some(u) if !u.starts_with("https://listenbrainz.org/search/") => Some(u),
         fallback => origin_url.or(fallback),
     }
+}
+
+fn np_details(t: &crate::lb::TrackMetadata, recording: Option<&str>, past: bool) -> String {
+    let mut out = String::new();
+    if !t.credits.is_empty() {
+        let names = t.credits.iter().take(3).map(|(n, _)| escape(&crate::draw::clip(n, 45))).collect::<Vec<_>>();
+        out.push_str(&format!("\nWith **{}**", names.join("**, **")));
+        if t.credits.len() > 3 { out.push_str(&format!(" +{}", t.credits.len() - 3)); }
+    }
+    let mut parts = Vec::new();
+    if let Some(service) = t.service { parts.push(service.to_owned()); }
+    let time = |ms: i32| format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
+    if let Some(length) = t.length_ms {
+        parts.push(match t.played_ms.filter(|&ms| past && ms >= 0 && ms < length) {
+            Some(ms) => format!("Played {} of {}", time(ms), time(length)),
+            None => time(length),
+        });
+    }
+    if let Some(id) = recording { parts.push(format!("[MusicBrainz](https://musicbrainz.org/recording/{id})")); }
+    if !parts.is_empty() { out.push_str(&format!("\n-# {}", parts.join(" · "))); }
+    out
 }
 
 fn np_text(track: &str, artist: &str, album: Option<&str>, url: Option<&str>, played_at: Option<i64>) -> String {
@@ -2850,13 +2900,13 @@ impl Bot {
             "stats" => format!(
                 "**Now Playing & Stats** (most accept `@user` in servers)\n\
                  {} · {} · {}: now playing, recent tracks & profile\n\
-                 {} · {} · {}: top lists · {}: search your library\n\
+                 {} · {} · {} · {}: top lists · {}: search your library\n\
                  {} · {} · {}: artist / album / track info · {}: album art\n\
                  {} · {} · {}: tracks and albums by artist or album\n\
                  {} · {} · {} · {}: play counts\n\
                  -# Tip: Right-click any member → Apps → **Now Playing**, **Listening Profile**, or **Compare Taste**.",
                 m("np"), m("recent"), m("profile"),
-                m("top artists"), m("top albums"), m("top tracks"), m("search"),
+                m("top artists"), m("top albums"), m("top tracks"), m("top collaborations"), m("search"),
                 m("artist"), m("album"), m("track"), m("cover"),
                 m("artisttracks"), m("artistalbums"), m("albumtracks"),
                 m("plays total"), m("plays track"), m("plays artist"), m("plays album"),
@@ -2868,7 +2918,7 @@ impl Bot {
                  {} · {}: server artist crowns & leaderboard\n\
                  {} · {} · {} · {}: server leaderboards\n\
                  {} · {}: server iceberg & awards\n\
-                 {} · {}: compare taste & find your closest server neighbors\n\
+                 {} · {}: compare libraries & find neighbors by artists, genres and countries\n\
                  {} · {}: hourly featured album & history",
                 m("wk"), m("wkalbum"), m("wktrack"),
                 m("gwk"), m("gwkalbum"), m("gwktrack"),
@@ -3723,6 +3773,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn np_details_only_shows_reported_playback_for_past_listens() {
+        let track = |service| serde_json::from_value(serde_json::json!({
+            "artist_name": "Artist", "track_name": "Song", "additional_info": {
+                "music_service": service, "duration_ms": 251000, "duration_played_ms": 134000
+            }
+        })).unwrap();
+        let t = track("spotify.com");
+        assert_eq!(np_details(&t, None, false), "\n-# Spotify · 4:11");
+        assert_eq!(np_details(&t, None, true), "\n-# Spotify · Played 2:14 of 4:11");
+        assert_eq!(np_details(&track("private.local"), None, false), "\n-# 4:11");
+    }
+
+    #[test]
     fn np_text_and_footer() {
         assert_eq!(
             np_text("Song_1", "A*B", Some("LP"), Some("https://x.org/t"), Some(1764288000)),
@@ -3757,6 +3820,8 @@ pub(crate) mod tests {
 
     #[test]
     fn text_aliases() {
+        assert_eq!(parse_text("gwkalbum", "a - b"), parse_text("gwa", "a - b"));
+        assert_eq!(parse_text("gwktrack", "a - b"), parse_text("gwt", "a - b"));
         assert!(matches!(parse_text("wa", ""), Some(Cmd::Wk { kind: Kind::Album, global: false, query: None })));
         assert!(matches!(parse_text("gwt", "a - b"), Some(Cmd::Wk { kind: Kind::Track, global: true, query: Some(q) }) if q == "a - b"));
         assert_eq!(parse_text("remove", "confirm"), Some(Cmd::Remove { confirm: true, interactive: false }));
@@ -3868,6 +3933,10 @@ pub(crate) mod tests {
         assert_eq!(
             parse_slash(&data("top", vec![("tracks", CommandOptionValue::SubCommand(vec![CommandDataOption { name: "time-period".into(), value: s("week") }]))])),
             Some(Cmd::Top { kind: Kind::Track, arg: "week".into() })
+        );
+        assert_eq!(
+            parse_slash(&data("top", vec![("collaborations", CommandOptionValue::SubCommand(vec![CommandDataOption { name: "time-period".into(), value: s("week") }]))])),
+            parse_text("collabs", "week")
         );
         let lb_and_week = vec![
             CommandDataOption { name: "time-period".into(), value: s("week") },

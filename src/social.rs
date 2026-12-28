@@ -389,45 +389,49 @@ impl Bot {
         if let Err(e) = refreshed {
             tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "update during recent failed");
         }
-        let h = match target_guild {
-            Some(g) => match self.load_member(g, &user, now() - 90 * DAY).await? {
+        let mut from = now() - 90 * DAY;
+        let h = loop {
+            let history = match target_guild {
+                Some(g) => self.load_member(g, &user, from).await?,
+                None => self.load_window(&user, from, false).await?.ok_or_else(account_changed),
+            };
+            let h = match history {
                 Ok(h) => h,
                 Err(e) => return Ok(e.into()),
-            },
-            None => match self.load_window(&user, now() - 90 * DAY, false).await? {
-                Some(h) => h,
-                None => return Ok(account_changed().into()),
-            },
-        };
-        // If nothing in last 90d, fall back to full history for the tail.
-        let entries = if h.entries.len() < 10 && user.listens > h.entries.len() as i32 {
-            match target_guild {
-                Some(g) => match self.load_member(g, &user, i64::MIN).await? {
-                    Ok(full) => full.entries,
-                    Err(e) => return Ok(e.into()),
-                },
-                None => self.load_window(&user, i64::MIN, false).await?.map_or(h.entries, |f| f.entries),
+            };
+            if from == i64::MIN || h.entries.len() >= 10 || h.listens <= h.entries.len() as i32 {
+                break h;
             }
-        } else {
-            h.entries
+            from = i64::MIN;
         };
         let mut lines = Vec::new();
         if let Ok(Some((t, None, _))) = now_playing {
             lines.push(now_playing_line(&t));
         }
-        let recent_entries: Vec<_> = entries.iter().rev().take(10).copied().collect();
+        let recent_entries: Vec<_> = h.entries.iter().rev().take(10).collect();
         let parts = self
             .db()
             .name_parts(Kind::Track, &recent_entries.iter().map(|e| e.track).collect::<Vec<_>>())
             .await?;
-        for e in &recent_entries {
+        for run in recent_entries.chunk_by(|a, b| a.recording_key() == b.recording_key()) {
+            let e = run[0];
             let (artist, title) = parts.get(&e.track).map_or(("?", "?"), |(a, t)| (a.as_str(), t.as_str()));
-            lines.push(listen_line(title, artist, e.ts));
+            let mut line = listen_line(title, artist, e.ts);
+            if run.len() > 1 {
+                line.push_str(&format!(" · **{}×** in a row", run.len()));
+            }
+            lines.push(line);
         }
         if lines.is_empty() {
             lines.push("No listens yet.".into());
         }
-        let footer = format!("{} in total", count(user.listens, "play"));
+        let footer = if recent_entries.is_empty() {
+            format!("{} in total", count(h.listens, "play"))
+        } else {
+            let distinct = recent_entries.iter().map(|e| e.recording_key()).collect::<foldhash::HashSet<_>>().len();
+            format!("{} in total · {} in the last {}", count(h.listens, "play"),
+                count(distinct, "different track"), count(recent_entries.len(), "play"))
+        };
         let e = EmbedBuilder::new()
             .color(COLOR)
             .author(EmbedAuthorBuilder::new(format!("Recent tracks for {name}")).url(crate::lb::profile_url(&user.lb_name)))
@@ -565,7 +569,7 @@ impl Bot {
         let lines: Vec<String> = shown
             .iter()
             .enumerate()
-            .map(|(i, (id, plays))| format!("{}\\. **{}** · {}", start + i + 1, names[id], count(*plays, "play")))
+            .map(|(i, (id, plays))| format!("{}\\. **{}** · {} · `{:.1}%`", start + i + 1, list_name(&names[id]), count(*plays, "play"), crate::fun::percent(f64::from(*plays), slice.len() as f64)))
             .collect();
         let desc = if lines.is_empty() { "No listens in this period.".to_owned() } else { lines.join("\n") };
         let footer = format!(
@@ -638,12 +642,14 @@ impl Bot {
         let rank = ranked.0.iter().position(|(k, _)| *k == ranked.1).map(|i| i + 1);
 
         let mut lines = Vec::new();
-        let mut summary_parts = vec![bold_count(total_plays, "play")];
+        let mut summary_parts = vec![bold_count(total_plays, "play"),
+            format!("{:.2}% of your listens", crate::fun::percent(total_plays as f64, h.entries.len() as f64))];
         if let Some(r) = rank {
             summary_parts.push(format!("#{} in your library", num(r)));
         }
-        if month_plays > 0 {
-            summary_parts.push(format!("{} in the last 30 days", count(month_plays, "play")));
+        let previous = matching.iter().filter(|e| (month_cut - 30 * DAY..month_cut).contains(&e.ts)).count();
+        if month_plays + previous > 0 {
+            summary_parts.push(format!("**{}** in 30 days ({:+} vs previous 30)", num(month_plays), month_plays as i64 - previous as i64));
         }
         lines.push(summary_parts.join(" · "));
         if let (Some(first), Some(last)) = (matching.first(), matching.last()) {
@@ -796,13 +802,22 @@ impl Bot {
         };
         if list.is_none() && from == i64::MIN {
             let n = self.db().plays(kind, id, user.id, false).await?;
-            let text = format!("**{}** has {} for **{}**.", escape(&ctx.name), bold_count(n, "play"), escape(&title));
+            let mut text = format!("**{}** has {} for **{}**.", escape(&ctx.name), bold_count(n, "play"), escape(&title));
+            let Some(current) = self.db().current_account(user).await? else { return Ok(account_changed().into()) };
+            if current.indexed && current.listens > 0 {
+                text.push_str(&format!("\n**{:.2}%** of {} all time", crate::fun::percent(f64::from(n), f64::from(current.listens)), count(current.listens, "listen")));
+            }
             return Ok(Out::from(with_note(reply(text), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
         }
         let Some(h) = self.load_window(user, from, kind == Kind::Artist).await? else { return Ok(account_changed().into()) };
         let matching = self.matching_entries(&h, kind, id).await?;
         let Some(list) = list else {
-            let body = format!("{} · {label}", bold_count(matching.count(), "play"));
+            let plays = matching.count();
+            let mut body = format!("{} · {label}", bold_count(plays, "play"));
+            let total = stats::range(&h.entries, from, i64::MAX).len();
+            if total > 0 {
+                body.push_str(&format!("\n**{:.2}%** of {} in this period", crate::fun::percent(plays as f64, total as f64), count(total, "listen")));
+            }
             return Ok(Out::from(with_note(embed(title, body).build(), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
         };
         let (mut total, mut missing) = (0usize, 0usize);
@@ -821,7 +836,12 @@ impl Bot {
             let lines = rows.iter().take(PAGE_SIZE).map(|(key, n)| {
                 format!("{} · {} ({:.1}%)", list_name(&names[key]), count(*n, "play"), 100.0 * f64::from(*n) / total as f64)
             });
-            body.push_str(&format!("\nTop {} of {} {}\n{}", names.len(), rows.len(), kind_word(list), numbered(lines)));
+            let heading = if rows.len() > PAGE_SIZE {
+                format!("Top {PAGE_SIZE} of {} {}", rows.len(), kind_word(list))
+            } else {
+                crate::hist::capitalized(kind_word(list))
+            };
+            body.push_str(&format!("\n{heading}\n{}", numbered(lines)));
             if list == Kind::Album && missing > 0 {
                 body.push_str(&format!("\n{} without album metadata.", count(missing, "play")));
             }
@@ -867,7 +887,7 @@ impl Bot {
 
         let mut lines = vec![
             format!(
-                "{} · {} · {} · {}",
+                "All time · {} · {} · {} · {}",
                 bold_count(total, "play"),
                 bold_count(artists.len(), "artist"),
                 bold_count(albums.len(), "album"),
@@ -878,6 +898,7 @@ impl Bot {
         if let Some(first) = h.entries.first() {
             lines.push(format!("Scrobbling since {} ({})", date(first.ts), ago(first.ts)));
         }
+        lines.extend(h.credit_summary(&h.entries));
         let mut extras = Vec::new();
         if let Some(obs) = self.db().user_obscurity(user.id).await? {
             extras.push(format!("Obscurity: **{obs}**/100"));
@@ -899,11 +920,11 @@ impl Bot {
             lines.push(self.format_resolved_pin(&pin).await);
         }
         let (days, label) = period.unwrap_or((None, "all time".to_owned()));
-        let (artists, tracks) = match days {
-            None => (artists, tracks),
+        let (artists, albums, tracks) = match days {
+            None => (artists, albums, tracks),
             Some(d) => {
                 let slice = stats::range(&h.entries, now() - d * DAY, i64::MAX);
-                (stats::top(slice, h.key(Kind::Artist)), stats::top(slice, h.key(Kind::Track)))
+                (stats::top(slice, h.key(Kind::Artist)), stats::top(slice, h.key(Kind::Album)), stats::top(slice, h.key(Kind::Track)))
             }
         };
         let mut e = EmbedBuilder::new()
@@ -912,10 +933,10 @@ impl Bot {
             .url(crate::lb::profile_url(&user.lb_name))
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(format!("ListenBrainz: {} · {}", user.lb_name, h.tz_note())));
-        for (kind, ranked) in [(Kind::Artist, artists), (Kind::Track, tracks)] {
+        for (kind, ranked) in [(Kind::Artist, artists), (Kind::Album, albums), (Kind::Track, tracks)] {
             let shown = &ranked[..ranked.len().min(PROFILE_TOP)];
             let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
-            let lines = shown.iter().map(|(id, n)| format!("**{}** · {}", list_name(&names[id]), count(*n, "play"))).collect();
+            let lines = shown.iter().map(|(id, n)| format!("**{}** · {}", crate::draw::clip(&names[id], 130), count(*n, "play"))).collect();
             e = e.field(top_field(kind, &label, lines, "No listens in this period."));
         }
         if let Some(url) = avatar.and_then(|url| ImageSource::url(url).ok()) {
@@ -1018,7 +1039,7 @@ impl Bot {
             .color(ARCHIVE_COLOR)
             .author(EmbedAuthorBuilder::new(format!("{icon} {word} · {display}")).url(crate::lb::profile_url(&lb_name)))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new("Straight from ListenBrainz recording feedback"))
+            .footer(EmbedFooterBuilder::new(format!("{} shown · ListenBrainz recording feedback", count(items.len(), "track"))))
             .build();
         Ok(e.into())
     }
@@ -1045,11 +1066,19 @@ impl Bot {
         })).await;
         let lines = pins.iter().map(|p| {
             let (track, artist) = resolved_labels(p.track_name.as_deref(), p.artist_name.as_deref(), p.recording_mbid.as_deref(), &titles);
-            let active = if p.pinned_until > current_ts { " *(pinned now)*" } else { "" };
+            let timing = if p.pinned_until > current_ts {
+                format!("Pinned now · expires {}", ago(p.pinned_until))
+            } else {
+                format!("Pinned {}", ago(p.created))
+            };
+            let track = match p.recording_mbid.as_deref() {
+                Some(id) => format!("[{}]({})", link_text(&track), crate::lb::page_url("track", id)),
+                None => escape(&track),
+            };
             let blurb = p.blurb.as_deref()
                 .map(|b| format!("\n> {}", escape(&crate::draw::clip(&b.replace(['\n', '\r'], " "), 140))))
                 .unwrap_or_default();
-            format!("**{}** — {}{active} · {}{blurb}", escape(&track), escape(&artist), ago(p.created))
+            format!("**{track}** — {} · {timing}{blurb}", escape(&artist))
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
@@ -1149,8 +1178,13 @@ impl Bot {
             format!("[{}]({}) · 👑 **{}**", link_text(name), crate::lb::profile_url(lb_name), num(*crowns))
         });
         let server = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "this server".into());
+        let footer = if rows.is_empty() {
+            "Claim a lead with /wk".to_owned()
+        } else {
+            format!("{} among the top {} · Claim a lead with /wk", count(rows.iter().map(|r| r.3).sum::<i64>(), "crown"), rows.len())
+        };
         let e = embed(format!("👑 Crown leaderboard in {server}"), numbered(lines))
-            .footer(EmbedFooterBuilder::new("Crowns are claimed via /wk when leading an artist"))
+            .footer(EmbedFooterBuilder::new(footer))
             .build();
         Ok(e.into())
     }
@@ -1172,9 +1206,10 @@ impl Bot {
                 return Ok(roster_pending().into());
             };
             let lines = rows.iter().map(|(_, name, plays, listeners)| {
-                format!("**{}** · {} ({})", escape(name), count(*plays, "play"), count(*listeners, "listener"))
+                format!("**{}** · {} · {} · `{:.1} avg`", escape(name), count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
             });
-            let e = embed(format!("Top {} in {server} (all time)", kind_word(kind)), numbered(lines)).build();
+            let e = embed(format!("Top {} in {server} (all time)", kind_word(kind)), numbered(lines))
+                .footer(EmbedFooterBuilder::new("Avg = plays per listener")).build();
             return Ok(e.into());
         }
 
@@ -1287,10 +1322,10 @@ impl Bot {
         let shown = &ranked[..ranked.len().min(15)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(id, plays, listeners)| {
-            format!("**{}** · {} ({})", names[id], count(*plays, "play"), count(*listeners, "listener"))
+            format!("**{}** · {} · {} · `{:.1} avg`", names[id], count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
         });
         let e = embed(format!("Top {} in {server} ({label})", kind_word(kind)), numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("Aggregated from {} active members", members.len())))
+            .footer(EmbedFooterBuilder::new(format!("{} active members · Avg = plays per listener", members.len())))
             .build();
         Ok(e.into())
     }
@@ -1314,7 +1349,9 @@ impl Bot {
             let lines = rows.iter().map(|(_, name, lb_name, listens)| {
                 format!("[{}]({}) · {}", link_text(name), crate::lb::profile_url(lb_name), bold_count(*listens, "play"))
             });
-            let e = embed(format!("Top listeners in {server} (all time)"), numbered(lines)).build();
+            let total: i64 = rows.iter().map(|r| i64::from(r.3)).sum();
+            let e = embed(format!("Top listeners in {server} (all time)"), numbered(lines))
+                .footer(EmbedFooterBuilder::new(format!("{} among the {} shown", count(total, "play"), count(rows.len(), "listener")))).build();
             return Ok(e.into());
         }
 
@@ -1345,7 +1382,9 @@ impl Bot {
         let lines = scored.iter().take(15).map(|(plays, name, lb_name)| {
             format!("[{}]({}) · {}", link_text(name), crate::lb::profile_url(lb_name), bold_count(*plays, "play"))
         });
-        let e = embed(format!("Top listeners in {server} ({label})"), numbered(lines)).build();
+        let total: usize = scored.iter().map(|r| r.0).sum();
+        let e = embed(format!("Top listeners in {server} ({label})"), numbered(lines))
+            .footer(EmbedFooterBuilder::new(format!("{} across {}", count(total, "play"), count(scored.len(), "active listener")))).build();
         Ok(e.into())
     }
 
@@ -1619,6 +1658,28 @@ mod tests {
         let days = bot.hist(&ctx, &u1, crate::bot::Hc::TopDays, Kind::Artist, "week").await?.embed;
         assert!(days.description.unwrap().contains("plays"));
         assert!(days.footer.unwrap().text.contains("UTC"));
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"A","track_name":"Now"}}]}}"#)]).await;
+        let recent_bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        recent_bot.ingest.mark_recent(u1_id);
+        let recent = recent_bot.recent(&ctx, &u1, "").await?.embed.description.unwrap();
+        assert_eq!(recent.matches("Hit Song").count(), 1);
+        assert!(recent.contains("10×") && recent.contains("now playing"), "{recent}");
+        server.await?;
+        let profile_for_neighbors = std::sync::Arc::new(crate::lb::TasteProfile {
+            genres: [("jazz".into(), 8)].into(), countries: [("TUR".into(), 2)].into(),
+        });
+        for id in [u1_id, u2_id] {
+            bot.ingest.lb.profiles.insert(db.user(id).await?.lb_name, profile_for_neighbors.clone()).await;
+        }
+        let neighbors = bot.hist(&ctx, &u1, crate::bot::Hc::Affinity, Kind::Artist, "").await?;
+        twilight_validate::message::components(&neighbors.card(), true)?;
+        let text = neighbors.embed.description.unwrap();
+        for part in ["[Bob]", "100%` artists", "100%` genres", "100%` countries", "1 shared", &a_name] {
+            assert!(text.contains(part), "{text}");
+        }
+        db.block_member(guild, u2_id, false).await?;
+        assert!(bot.affinity_turn(&ctx, 1).await?.embed.description.unwrap().contains("No other ranked"));
+        db.unblock_member(guild, u2_id, false).await?;
         // Enabled crowns: Alice claims the crown and sees 👑.
         let wk_on = bot.wk_by_id(&ctx, &u1, Kind::Artist, false, artist_id, 0).await?;
         assert!(wk_on.embed.description.as_deref().unwrap_or_default().contains("👑"));
@@ -1648,12 +1709,13 @@ mod tests {
         assert!(bot.server_top(&ctx, Kind::Artist, "week").await?.embed.description.unwrap().contains(&a_name));
         let profile = bot.profile(&ctx, &u1, "").await?.embed;
         assert!(profile.description.unwrap().contains("35"));
-        assert_eq!(profile.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Top artists (all time)", "Top tracks (all time)"]);
-        assert!(profile.fields[1].value.contains("Hit Song") && profile.fields[1].value.contains("35"));
+        assert_eq!(profile.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Top artists (all time)", "Top albums (all time)", "Top tracks (all time)"]);
+        assert!(profile.fields[1].value.contains("LP"));
+        assert!(profile.fields[2].value.contains("Hit Song") && profile.fields[2].value.contains("35"));
         // A period narrows the lists, not the summary; the menu carries the target for its rerun.
         let day = bot.profile(&ctx, &u1, &format!("<@{d2}> 1d")).await?;
-        assert!(day.embed.description.as_ref().unwrap().contains("31"));
-        let tracks = &day.embed.fields[1].value;
+        assert!(day.embed.description.as_ref().unwrap().starts_with("All time · **31**"));
+        let tracks = &day.embed.fields[2].value;
         assert!(tracks.contains("Other Song") && !tracks.contains("31 plays"), "{tracks}");
         twilight_validate::message::components(&day.card(), true)?;
         let [Component::ActionRow(row)] = day.components.as_slice() else { panic!() };
@@ -1666,6 +1728,25 @@ mod tests {
         assert!(bot.roulette_cmd(&ctx, &u1, "server").await?.embed.description.unwrap().contains("Other Song"));
         assert!(bot.server_awards(&ctx).await?.embed.description.unwrap().contains("Biggest Addict"));
 
+        // Even with no matching artist counters, genre/country neighbors must reach page two.
+        let mut extra = Vec::new();
+        for i in 1..=10 {
+            let discord = d2 + i;
+            let account = format!("neighbor-{tag}-{i}");
+            let id = db.upsert_user(discord, &account, "tok").await?;
+            extra.push(id);
+            db.add_members(guild, &[(discord, format!("Peer {i}"))]).await?;
+            db.store(id, db.intern(&[make(now_ts - i, "Unrelated", "Elsewhere")]).await?, true).await?;
+            db.finish_index(id).await?;
+            bot.ingest.lb.profiles.insert(account, profile_for_neighbors.clone()).await;
+        }
+        let page = bot.affinity_turn(&ctx, 99).await?;
+        twilight_validate::message::components(&page.card(), true)?;
+        assert_eq!(page.components.len(), 1);
+        assert!(page.embed.footer.unwrap().text.contains("Page 2/2"));
+        let text = page.embed.description.unwrap();
+        assert!(text.contains("40%") && text.contains("0 shared artists") && text.contains("Peer 10"), "{text}");
+        for id in extra { db.delete_user(id).await?; }
         db.forget_guild(guild).await?;
         db.delete_user(u1_id).await?;
         db.delete_user(u2_id).await?;

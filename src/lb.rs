@@ -51,7 +51,15 @@ impl From<reqwest::Error> for ImageFetchError {
 #[error("temporary export download failure")]
 pub(crate) struct RetryableDownload;
 
+#[derive(Default)]
+pub(crate) struct TasteProfile {
+    pub genres: HashMap<String, i64>,
+    pub countries: HashMap<String, i64>,
+}
+
 pub struct Lb {
+    pub(crate) profile_batches: std::sync::Arc<tokio::sync::Semaphore>,
+    pub(crate) profiles: moka::future::Cache<String, std::sync::Arc<TasteProfile>>,
     http: reqwest::Client,
     base: Url,
     /// Requests left in the current window, and when the window ends.
@@ -194,6 +202,8 @@ pub struct TrackMetadata {
     pub spotify_artist: Option<String>,
     /// Public streaming/origin URL from the listen payload (`additional_info.origin_url`), used as a fallback link.
     pub origin_url: Option<String>,
+    #[serde(skip)]
+    pub service: Option<&'static str>,
     /// Track length the player sent.
     pub length_ms: Option<i32>,
     /// How long it actually played, when the player says.
@@ -549,7 +559,8 @@ impl Lb {
             .build()
             .expect("reqwest client");
         let base = Url::parse(base).expect("valid base url");
-        Self { http, base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
+        let profiles = moka::future::Cache::builder().max_capacity(4096).time_to_live(Duration::from_secs(6 * 3600)).build();
+        Self { profile_batches: std::sync::Arc::new(tokio::sync::Semaphore::new(2)), profiles, http, base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
     }
 
     /// Path segments are encoded one by one: MusicBrainz usernames can contain `/`, `?` and `#`.
@@ -1236,13 +1247,32 @@ impl Lb {
         }).collect())
     }
 
+    /// Reuse public aggregates across servers. Missing dimensions never count as zero similarity.
+    pub(crate) async fn taste_profile(&self, user: &str) -> Option<std::sync::Arc<TasteProfile>> {
+        self.profiles.optionally_get_with(user.to_owned(), async {
+            let (genres, countries) = tokio::join!(self.genre_activity(user, "all_time"), self.artist_map(user, "all_time"));
+            if genres.as_ref().is_err_and(|e| !not_found(e)) || countries.as_ref().is_err_and(|e| !not_found(e)) {
+                tracing::debug!("ListenBrainz taste statistics unavailable");
+                return None;
+            }
+            Some(std::sync::Arc::new(TasteProfile {
+                genres: genres.unwrap_or_default().into_iter().take(500).collect(),
+                countries: countries.unwrap_or_default().into_iter()
+                    .map(|r| (r.country, r.artist_count)).collect(),
+            }))
+        }).await
+    }
+
     /// Countries of artists listened to by a user (`/1/stats/user/{u}/artist-map`).
     pub async fn artist_map(&self, user: &str, range: &str) -> Result<Vec<CountryStat>> {
         let mut url = self.url(&["1", "stats", "user", user, "artist-map"], &[]);
         url.query_pairs_mut().append_pair("range", range);
         let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
         let mut rows: Vec<CountryStat> = body["payload"]["artist_map"].as_array().into_iter().flatten().filter_map(|r| {
-            let country = r["country"].as_str()?.trim().to_uppercase();
+            let country = r["country"].as_str()?.trim().to_ascii_uppercase();
+            if country == "ZZZ" || country.len() != 3 || !country.bytes().all(|c| c.is_ascii_uppercase()) {
+                return None;
+            }
             let artist_count = r["artist_count"].as_i64().unwrap_or(0);
             let listen_count = r["listen_count"].as_i64().unwrap_or(0);
             (artist_count > 0).then_some(CountryStat { country, artist_count, listen_count })

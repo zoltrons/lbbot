@@ -187,6 +187,9 @@ impl Bot {
             num(sess.count),
             sess.avg_plays
         )];
+        if ds.active_days > 0 {
+            lines.push(format!("**{:.1}** sessions per active day · {}", sess.count as f64 / ds.active_days as f64, count(ds.active_days, "active day")));
+        }
         if let Some(m) = sess.longest_by_plays {
             let slice = &h.entries[m.start_idx..=m.end_idx];
             let top_artist = stats::top(slice, h.key(Kind::Artist)).first().copied();
@@ -215,12 +218,11 @@ impl Bot {
             ));
         }
         lines.push(format!(
-            "\n**🔥 Daily listening streaks**\nLongest: **{}** ({} → {})\nCurrent: **{}** · Active days: **{}**",
+            "\n**🔥 Daily listening streaks**\nLongest: **{}** ({} → {})\nCurrent: **{}**",
             count(ds.longest_len, "day"),
             day_label(ds.longest_start),
             day_label(ds.longest_end),
             count(ds.current_len, "day"),
-            num(ds.active_days),
         ));
         if ds.longest_drought > 0 {
             lines.push(format!(

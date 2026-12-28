@@ -96,6 +96,20 @@ impl From<RawMetadata> for TrackMetadata {
             // LB's Spotify importer lists the credited artists' links, the main one first.
             spotify_artist: info["spotify_artist_ids"][0].as_str().and_then(|u| spotify_id(u, "artist")),
             origin_url,
+            // Never echo arbitrary client names or private server hostnames into Discord.
+            service: ["music_service", "music_service_name"].iter().find_map(|key| {
+                Some(match info[*key].as_str()?.trim().to_ascii_lowercase().as_str() {
+                    "spotify.com" | "spotify" => "Spotify",
+                    "music.youtube.com" | "youtube music" => "YouTube Music",
+                    "youtube.com" | "youtube" => "YouTube",
+                    "music.apple.com" | "apple music" => "Apple Music",
+                    "bandcamp.com" | "bandcamp" => "Bandcamp",
+                    "soundcloud.com" | "soundcloud" => "SoundCloud",
+                    "tidal.com" | "tidal" => "TIDAL",
+                    "deezer.com" | "deezer" => "Deezer",
+                    _ => return None,
+                })
+            }),
             length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
             played_ms: ms("duration_played_ms", "duration_played").or_else(|| ms("ms_played", "duration_played")),
             listened_at_is_end: ends,
