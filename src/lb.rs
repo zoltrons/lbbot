@@ -1507,31 +1507,43 @@ impl Lb {
         self.json(req, Prio::Command).await
     }
 
-    async fn exports(&self, token: &str) -> Result<Vec<Export>> {
-        let list = self.json(self.req(Method::GET, &["1", "export", "list"], Some(token)), Prio::Background).await?;
+    async fn exports(&self, token: &str, prio: Prio) -> Result<Vec<Export>> {
+        let list = self.json(self.req(Method::GET, &["1", "export", "list"], Some(token)), prio).await?;
         Ok(serde_json::from_value(list)?)
+    }
+
+    fn pick_reusable_export(list: &[Export], reuse_since: Option<i64>) -> Option<(i64, ExportKind)> {
+        let full = |e: &Export| e.start_time.is_none() && e.end_time.is_none();
+        let pending = |e: &Export| matches!(e.status.as_str(), "waiting" | "in_progress");
+        if let Some(e) = list.iter().find(|e| full(e) && pending(e)) {
+            return Some((e.export_id, ExportKind::Existing));
+        }
+        let since = reuse_since?;
+        list.iter()
+            .filter(|e| full(e) && e.status == "completed"
+                && e.available_until.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t > jiff::Timestamp::now()))
+            .filter_map(|e| {
+                let created = e.created.as_deref()?.parse::<jiff::Timestamp>().ok()?.as_second();
+                (created >= since).then_some((created, e))
+            })
+            .max_by_key(|(created, e)| (*created, e.export_id))
+            .map(|(_, e)| (e.export_id, ExportKind::Reused))
+    }
+
+    /// Whether ListenBrainz already has a pending or unexpired completed full export that can be reused without
+    /// requesting a new one.
+    pub async fn has_reusable_export(&self, token: &str, prio: Prio) -> Result<bool> {
+        let list = self.exports(token, prio).await?;
+        Ok(Self::pick_reusable_export(&list, Some(0)).is_some())
     }
 
     /// Reuse a pending or unexpired completed full export created at or after `reuse_since`, or create a new one.
     pub async fn export(&self, token: &str, reuse_since: Option<i64>) -> Result<(i64, ExportKind)> {
         let full = |e: &Export| e.start_time.is_none() && e.end_time.is_none();
         let pending = |e: &Export| matches!(e.status.as_str(), "waiting" | "in_progress");
-        let list = self.exports(token).await?;
-        if let Some(e) = list.iter().find(|e| full(e) && pending(e)) {
-            return Ok((e.export_id, ExportKind::Existing));
-        }
-        if let Some(since) = reuse_since
-            && let Some(e) = list.iter()
-                .filter(|e| full(e) && e.status == "completed"
-                    && e.available_until.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t > jiff::Timestamp::now()))
-                .filter_map(|e| {
-                    let created = e.created.as_deref()?.parse::<jiff::Timestamp>().ok()?.as_second();
-                    (created >= since).then_some((created, e))
-                })
-                .max_by_key(|(created, e)| (*created, e.export_id))
-                .map(|(_, e)| e)
-        {
-            return Ok((e.export_id, ExportKind::Reused));
+        let list = self.exports(token, Prio::Background).await?;
+        if let Some(found) = Self::pick_reusable_export(&list, reuse_since) {
+            return Ok(found);
         }
         anyhow::ensure!(!list.iter().any(pending), "a date-ranged ListenBrainz export is already pending");
         let req = self.req(Method::POST, &["1", "export", ""], Some(token))
@@ -1558,7 +1570,7 @@ impl Lb {
                     if attempt < 2 && retry {
                         tokio::time::sleep(retry_backoff(attempt)).await;
                     }
-                    if let Some(e) = self.exports(token).await?.into_iter().find(|e| {
+                    if let Some(e) = self.exports(token, Prio::Background).await?.into_iter().find(|e| {
                         full(e) && (pending(e) || (e.status == "completed" && !list.iter().any(|old| old.export_id == e.export_id)))
                     }) {
                         return Ok((e.export_id, if pending(&e) { ExportKind::Created } else { ExportKind::Existing }));

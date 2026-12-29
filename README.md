@@ -53,8 +53,9 @@ Personal and global commands also work in direct messages with the bot.
 | `,fresh` `,map` `,recs` `,jams` `,radio` `,color` `,yim` | ListenBrainz discovery: fresh releases, artist country map, CF recommendations (unplayed first, dislikes removed), Weekly Jams, LB Radio (with matching plays and loves), cover color search & Year in Music (slash: `/explore`) |
 | `/featured` · `/featuredlog` (`,fl`, `,rf`) | Show the currently featured album (the bot's hourly avatar) and User / Members / Global featured history |
 | `/timezone` | The time zone your days and hours are counted in; suggests the one for your Discord language |
-| `,update` | Fetch new listens and check the newest page for edits and deletions |
-| `,update full` | Rebuild via ListenBrainz's official Export API (requires keeping your encrypted token during `/login`; otherwise run `/login` for a fresh export) |
+| `,update` | Fetch new listens, check the newest page for edits/deletions, and auto-backfill missing metadata if an unexpired export is already available |
+| `,update full` | Rebuild full history, reusing your latest unexpired ListenBrainz export + `/listens` catch-up (falls back to a new export if stale) |
+| `,update fresh` | Force a brand-new ListenBrainz export (for older edits or deletions not reflected in an existing export) |
 | `,privacy` `,deletetoken` | Show or hide yourself in global lists, or delete your stored token while keeping your history |
 | `,remove` | Delete your account and data |
 | `/admin prefix` | Change the server's prefix (needs Manage Server) |

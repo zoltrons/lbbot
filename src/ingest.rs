@@ -25,7 +25,7 @@ const COMMAND_FETCH_LIMIT: Duration = Duration::from_secs(5);
 const SCHEDULED_FETCH_LIMIT: Duration = Duration::from_secs(15);
 const MAX_INCREMENTAL_PAGES: usize = 10;
 /// ListenBrainz recommends direct `/listens` paging up to ~10 pages (10,000 listens) instead of queuing an export.
-const DIRECT_IMPORT_LIMIT: i64 = 10_000;
+pub(crate) const DIRECT_IMPORT_LIMIT: i64 = 10_000;
 /// Two extra pages cover boundary-second overlap when paging up to `DIRECT_IMPORT_LIMIT`.
 const DIRECT_IMPORT_MAX_PAGES: usize = MAX_INCREMENTAL_PAGES + 2;
 const EXPORT_POLL_BUDGET: Duration = Duration::from_secs(2 * 3600);
@@ -172,6 +172,17 @@ pub struct Ingest {
     fetch_limits: (Duration, Duration),
 }
 
+/// How a full history index run handles already-indexed accounts and existing ListenBrainz exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexMode {
+    /// Initial `/login` import (skips if already indexed); reuses any unexpired completed export.
+    Initial,
+    /// Full rebuild (`,update full`, auto-backfill from `,update`, or re-export buttons); reuses any unexpired
+    /// completed export + `/listens` catch-up, falling back immediately to a fresh export if stale or drifted.
+    FullReuse,
+    /// Forced fresh rebuild (`,update fresh`); skips completed exports and requests a brand-new export.
+    FullFresh,
+}
 /// Removes the user from the busy set when the work ends.
 pub(crate) struct BusyGuard(Arc<Ingest>, i64);
 impl Drop for BusyGuard {
@@ -242,15 +253,17 @@ impl Ingest {
     /// Hold the same claim from account changes through the import. Failures that a later attempt can fix
     /// (ListenBrainz down, an expired export) are retried before they are reported.
     pub(crate) async fn index_now(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, guard: BusyGuard) -> Result<Option<i32>> {
-        self.run_index(user_id, discord_id, guard, false).await
+        self.run_index(user_id, discord_id, guard, IndexMode::Initial).await
     }
 
     /// Re-import an already-indexed account through ListenBrainz's official Export API (requires a stored token).
-    pub(crate) async fn index_full(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, guard: BusyGuard) -> Result<Option<i32>> {
-        self.run_index(user_id, discord_id, guard, true).await
+    /// When `fresh` is false, reuses any unexpired completed full export + `/listens` catch-up before creating a new one.
+    pub(crate) async fn index_full(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, guard: BusyGuard, fresh: bool) -> Result<Option<i32>> {
+        self.run_index(user_id, discord_id, guard, if fresh { IndexMode::FullFresh } else { IndexMode::FullReuse }).await
     }
 
-    async fn run_index(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, mut guard: BusyGuard, force: bool) -> Result<Option<i32>> {
+    async fn run_index(self: &Arc<Self>, user_id: i32, discord_id: Option<i64>, mut guard: BusyGuard, mode: IndexMode) -> Result<Option<i32>> {
+        let force = !matches!(mode, IndexMode::Initial);
         let discord_hash = guard.1;
         // Read before `progress` marks the import as running: a token kept now and not at the end was deleted by its
         // owner meanwhile (`Bot::delete_stored_token`), which holds whether the import works or not.
@@ -258,7 +271,7 @@ impl Ingest {
         self.progress.lock().unwrap().insert(user_id, (Phase::Requesting, crate::hist::now()));
         let mut retries = 0;
         let result = loop {
-            let result = self.index(user_id, discord_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, force, retries == 0).await;
+            let result = self.index(user_id, discord_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET, mode, retries == 0).await;
             match result {
                 Err(e) if retries < self.retry.0 && !token_refused(&e) && !account_gone(&e) && !export_failed(&e) => {
                     retries += 1;
@@ -338,14 +351,21 @@ impl Ingest {
 
     async fn index(
         &self, user_id: i32, discord_id: Option<i64>, export_budget: Duration, verification_budget: Duration,
-        force: bool, first_attempt: bool,
+        mode: IndexMode, first_attempt: bool,
     ) -> Result<Option<i32>> {
+        let force = !matches!(mode, IndexMode::Initial);
         self.recent.invalidate(&user_id);
-        let user = self.db.user(user_id).await?;
+        let mut user = self.db.user(user_id).await?;
         if (!force && user.indexed) || user.lb_token.is_none() {
             return Ok(None);
         }
         let token = self.db.token_for_user(&user, discord_id)?.context("no token stored; run /login again")?;
+        // `,update fresh` explicitly asks for a brand-new export, so discard any stale export pointer left by a prior failed run.
+        if matches!(mode, IndexMode::FullFresh) && first_attempt && (user.export_id.is_some() || user.export_requested_at.is_some()) {
+            self.db.set_export_id(user_id, None).await?;
+            user.export_id = None;
+            user.export_requested_at = None;
+        }
         if first_attempt && user.export_id.is_none() && user.export_requested_at.is_none()
             && let Some(total) = self.try_direct_import(&user, verification_budget).await?
         {
@@ -353,9 +373,12 @@ impl Ingest {
         }
         let export_deadline = tokio::time::Instant::now() + export_budget;
         let mut pending_id = user.export_id;
-        // On initial `/login`, reuse any completed unexpired full export (LB keeps them ~30 days) and catch up via
-        // `/listens` (up to `MAX_INCREMENTAL_PAGES` = 10,000 listens); fall back immediately to a fresh export if stale.
-        let mut reuse_existing = !force && first_attempt && user.export_id.is_none() && user.export_requested_at.is_none();
+        // Reuse any completed unexpired full export (LB keeps them ~30 days) and catch up via `/listens` (up to
+        // `MAX_INCREMENTAL_PAGES` = 10,000 listens) unless `FullFresh` explicitly requests a brand-new export.
+        let mut reuse_existing = !matches!(mode, IndexMode::FullFresh)
+            && first_attempt
+            && user.export_id.is_none()
+            && user.export_requested_at.is_none();
         let (entries, feedback, verified_boundary) = loop {
             let (export_id, kind) = match pending_id.take() {
                 Some(id) => (id, ExportKind::Existing),
@@ -371,8 +394,13 @@ impl Ingest {
             };
             let reused_completed = reuse_existing && kind == ExportKind::Reused;
             reuse_existing = false;
+            let fetch_kind = match (reused_completed, kind) {
+                (true, _) => ExportKind::Reused,
+                (false, ExportKind::Created) => ExportKind::Created,
+                (false, ExportKind::Existing | ExportKind::Reused) => ExportKind::Existing,
+            };
             match self.fetch_and_verify_export(
-                &user, &token, export_id, kind == ExportKind::Created, export_deadline, verification_budget,
+                &user, &token, export_id, fetch_kind, export_deadline, verification_budget,
             ).await {
                 Ok(data) => break data,
                 Err(error) if reused_completed && !export_failed(&error)
@@ -388,17 +416,17 @@ impl Ingest {
         let mut tx = self.db.begin_import(user_id).await?;
         let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
         Db::write_feedback(&mut tx, user_id, &feedback).await?;
-        Db::complete_import(&mut tx, user_id, verified_boundary).await?;
+        Db::complete_import(&mut tx, user_id, verified_boundary, crate::db::HISTORY_VERSION).await?;
         tx.commit().await?;
         Ok(Some(total))
     }
 
     async fn fetch_and_verify_export(
-        &self, user: &User, token: &str, export_id: i64, new_job: bool,
+        &self, user: &User, token: &str, export_id: i64, kind: ExportKind,
         export_deadline: tokio::time::Instant, verification_budget: Duration,
     ) -> Result<(Vec<Entry>, Vec<ExportFeedback>, bool)> {
         self.set_phase(user.id, Phase::Preparing);
-        self.wait_export(token, export_id, user.id, new_job, export_deadline).await?;
+        self.wait_export(token, export_id, user.id, kind == ExportKind::Created, export_deadline).await?;
         self.set_phase(user.id, Phase::Queued);
         let _permit = self.heavy.acquire().await?;
         self.set_phase(user.id, Phase::Downloading);
@@ -415,7 +443,7 @@ impl Ingest {
         };
         self.set_phase(user.id, Phase::Verifying);
         let verification = tokio::time::timeout(
-            verification_budget, self.verify_import(user, &mut entries),
+            verification_budget, self.verify_import(user, &mut entries, kind == ExportKind::Reused),
         ).await.context("export verification exceeded its time budget")?;
         let verified_boundary = match verification {
             Ok(Some(verified_boundary)) => verified_boundary,
@@ -467,7 +495,7 @@ impl Ingest {
         let verified_boundary = if after == count && entries.len() >= usize::try_from(after)? {
             false
         } else {
-            match tokio::time::timeout_at(deadline, self.verify_import(user, &mut entries)).await {
+            match tokio::time::timeout_at(deadline, self.verify_import(user, &mut entries, false)).await {
                 Ok(Ok(Some(verified))) => verified,
                 Ok(Ok(None)) => return Ok(None),
                 Ok(Err(e)) if e.is::<PagingLimit>() => return Ok(None),
@@ -478,12 +506,12 @@ impl Ingest {
         let mut tx = self.db.begin_import(user.id).await?;
         let total = i32::try_from(Db::write_listens(&mut tx, user.id, entries, false).await?)?;
         Db::write_feedback(&mut tx, user.id, &feedback).await?;
-        Db::complete_import(&mut tx, user.id, verified_boundary).await?;
+        Db::complete_import(&mut tx, user.id, verified_boundary, crate::db::HISTORY_VERSION).await?;
         tx.commit().await?;
         Ok(Some(total))
     }
 
-    async fn verify_import(&self, user: &User, entries: &mut Vec<Entry>) -> Result<Option<bool>> {
+    async fn verify_import(&self, user: &User, entries: &mut Vec<Entry>, reused: bool) -> Result<Option<bool>> {
         for _ in 0..2 {
             let last_ts = entries.last().map_or(0, |e| e.ts);
             let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
@@ -514,6 +542,10 @@ impl Ingest {
                     return Ok(None);
                 }
                 if total > upstream_count {
+                    if reused && drastic_drift(total as i64, after).is_some() {
+                        tracing::warn!(user_id = user.id, total, upstream_count = after, "reused export has drastic excess over ListenBrainz count");
+                        return Ok(None);
+                    }
                     // A lower LB count can reflect pending deletions; it does not prove the export is incomplete.
                     tracing::warn!(user_id = user.id, total, upstream_count = after, "export count mismatch");
                 }
@@ -608,7 +640,9 @@ impl Ingest {
                 e.half_length, e.heard, e.uncounted == Some(crate::history::Uncounted::Skip));
             stored.sort_by_key(key);
             recent.sort_by_key(key);
-            if stored.iter().map(key).eq(recent.iter().map(key)) {
+            if stored.iter().map(key).eq(recent.iter().map(key))
+                && !(from == 0 && !recent.is_empty() && user.needs_history_backfill())
+            {
                 return Ok(None);
             }
             prefix_len = user.stored_rows() - stored.len() as i64;
@@ -627,14 +661,15 @@ impl Ingest {
         if entries.len() as i64 != count {
             return Ok(Some(SyncStatus::Unverified));
         }
-        self.replace_checked(user, entries).await?;
+        self.replace_checked(user, entries, from == 0).await?;
         Ok(Some(SyncStatus::Reconciled))
     }
 
-    async fn replace_checked(&self, user: &User, entries: Vec<Entry>) -> Result<usize> {
+    async fn replace_checked(&self, user: &User, entries: Vec<Entry>, full_history: bool) -> Result<usize> {
         let mut tx = self.db.begin_import(user.id).await?;
         let counted = Db::write_listens(&mut tx, user.id, entries, false).await?;
-        Db::complete_import(&mut tx, user.id, false).await?;
+        let version = if full_history { crate::db::HISTORY_VERSION } else { user.history_version };
+        Db::complete_import(&mut tx, user.id, false, version).await?;
         tx.commit().await?;
         self.mark_recent(user.id);
         Ok(counted)
@@ -1652,7 +1687,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let guard = ingest.claim(user.discord_hash).expect("claim");
-        assert_eq!(ingest.index_full(id, Some(91371), guard).await?, Some(1));
+        assert_eq!(ingest.index_full(id, Some(91371), guard, false).await?, Some(1));
         let rebuilt = db.user(id).await?;
         assert_eq!(rebuilt.last_ts, 100);
         assert!(rebuilt.lb_token.is_some(), "kept token survives full export rebuild");
@@ -1680,7 +1715,10 @@ mod tests {
             let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
             let task = tokio::spawn({
                 let ingest = ingest.clone();
-                async move { ingest.run_index(id, Some(91374), guard, indexed).await }
+                async move {
+                    let mode = if indexed { super::IndexMode::FullReuse } else { super::IndexMode::Initial };
+                    ingest.run_index(id, Some(91374), guard, mode).await
+                }
             });
             // The export's status arrives only after the owner's request.
             let owner = async {
@@ -1708,12 +1746,15 @@ mod tests {
         all.extend((1..PAGE).map(|i| listen(100 + i as i64 * 60, 3)));
         db.store(id, db.intern(&all).await?, true).await?;
         db.finish_index(id).await?;
+        // Partial suffix reconciliation (`from > 0`) must preserve an older `history_version` because older chunks stay untouched.
+        sqlx::query("UPDATE users SET history_version = 0 WHERE id = $1").bind(id).execute(&db.0).await?;
         let user = db.user(id).await?;
         let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
         let mut page = all[1..].to_vec();
         page[1] = listen(161, 4);
         page.reverse();
         assert_eq!(ingest.check_recent(&user, all.len() as i64, page).await?, Some(super::SyncStatus::Reconciled));
+        assert_eq!(db.user(id).await?.history_version, 0, "suffix reconciliation must not claim full backfill");
         let saved = db.raw_since(id, 0).await?;
         assert_eq!(saved.len(), all.len());
         assert_eq!([saved[0].ts, saved[1].ts, saved[2].ts], [100, 100, 161]);
@@ -1728,6 +1769,7 @@ mod tests {
         let id = db.upsert_user(91370, "edited-recent", "tok").await?;
         db.store(id, db.intern(&[listen(100, 1), listen(200, 2)]).await?, true).await?;
         db.finish_index(id).await?;
+        sqlx::query("UPDATE users SET history_version = 0 WHERE id = $1").bind(id).execute(&db.0).await?;
         let user = db.user(id).await?;
         assert!(db.scheduled_users(true).await?.iter().any(|u| u.id == id));
         assert!(!db.scheduled_users(false).await?.iter().any(|u| u.id == id));
@@ -1737,6 +1779,7 @@ mod tests {
         let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
         let edit = vec![listen(200, 2), listen(120, 3)];
         assert_eq!(ingest.check_recent(&user, 2, edit).await?, Some(super::SyncStatus::Reconciled));
+        assert_eq!(db.user(id).await?.history_version, crate::db::HISTORY_VERSION, "full-history reconciliation updates history_version");
         let rows = db.raw_since(id, 0).await?;
         assert_eq!(rows[0].ts, 120);
         assert_eq!(ingest.check_recent(&user, 2, vec![listen(120, 3)]).await?, Some(super::SyncStatus::Unverified));
@@ -2121,6 +2164,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_update_reuses_unexpired_export_while_fresh_requests_new_export() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user_opt(114, "full-vs-fresh", "token", true).await?;
+        db.finish_index(id).await?;
+        sqlx::query("UPDATE users SET history_version = 0 WHERE id = $1").bind(id).execute(&db.0).await?;
+        let created = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(10)).to_string();
+        let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 29)).to_string();
+        let list = serde_json::json!([{
+            "export_id": 55, "status": "completed", "created": created, "available_until": until
+        }]).to_string().into_bytes();
+        let status = serde_json::json!({
+            "export_id": 55, "status": "completed", "available_until": until
+        }).to_string().into_bytes();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("listens/2026/1.jsonl", zip::write::SimpleFileOptions::default())?;
+        for i in 1..=10_001 {
+            let ts = i * 60;
+            writeln!(zip, r#"{{"listened_at":{ts},"recording_msid":"m{i}","track_metadata":{{"artist_name":"A","track_name":"T","additional_info":{{"music_service_name":"navidrome"}}}}}}"#)?;
+        }
+        let archive = zip.finish()?.into_inner();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let replies = [
+                // 1) index_full(..., fresh = false): reuses export #55, no POST /1/export/.
+                ("GET /1/user/full-vs-fresh/listen-count ", 200u16, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                ("GET /1/export/list ", 200, "application/json", list.clone()),
+                ("GET /1/export/55 ", 200, "application/json", status),
+                ("GET /1/export/55/download ", 200, "application/zip", archive),
+                ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                ("GET /1/user/full-vs-fresh/listens?count=1000&min_ts=600059 ", 200, "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
+                ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                // 2) index_full(..., fresh = true): skips completed export #55 and calls POST /1/export/.
+                ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                ("GET /1/export/list ", 200, "application/json", list),
+                ("POST /1/export/ ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
+                ("GET /1/export/list ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
+            ];
+            for (expected, code, mime, body) in replies {
+                let (mut socket, _) = listener.accept().await?;
+                let mut req = [0; 2048];
+                let n = socket.read(&mut req).await?;
+                let head = String::from_utf8_lossy(&req[..n]);
+                assert!(head.starts_with(expected), "expected {expected:?}, got {head:?}");
+                let header = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await?;
+                socket.write_all(&body).await?;
+            }
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        assert_eq!(ingest.index_full(id, Some(114), guard, false).await?, Some(10_001));
+        let rebuilt = db.user(id).await?;
+        assert_eq!(rebuilt.history_version, crate::db::HISTORY_VERSION);
+        assert!(rebuilt.lb_token.is_some());
+
+        // Simulate a stale export_id left behind by a prior failed run; `,update fresh` must clear it and request a new export.
+        db.set_export_id(id, Some(999)).await?;
+        let guard = ingest.claim(rebuilt.discord_hash).unwrap();
+        let err = ingest.index_full(id, Some(114), guard, true).await.unwrap_err();
+        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reused_export_with_drastic_excess_falls_back_to_fresh_export() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user_opt(115, "excess-reuse", "token", true).await?;
+        db.finish_index(id).await?;
+        let created = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(48)).to_string();
+        let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 20)).to_string();
+        let list = serde_json::json!([{
+            "export_id": 66, "status": "completed", "created": created, "available_until": until
+        }]).to_string().into_bytes();
+        let status = serde_json::json!({
+            "export_id": 66, "status": "completed", "available_until": until
+        }).to_string().into_bytes();
+        // Old export has 10,500 listens, while ListenBrainz now has 10,001 (~5% deleted -> drastic drift).
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("listens/2026/1.jsonl", zip::write::SimpleFileOptions::default())?;
+        for i in 1..=10_500 {
+            let ts = i * 60;
+            writeln!(zip, r#"{{"listened_at":{ts},"recording_msid":"m{i}","track_metadata":{{"artist_name":"A","track_name":"T"}}}}"#)?;
+        }
+        let archive = zip.finish()?.into_inner();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let replies = [
+                ("GET /1/user/excess-reuse/listen-count ", 200u16, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                ("GET /1/export/list ", 200, "application/json", list.clone()),
+                ("GET /1/export/66 ", 200, "application/json", status),
+                ("GET /1/export/66/download ", 200, "application/zip", archive),
+                ("GET /1/user/excess-reuse/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                ("GET /1/user/excess-reuse/listens?count=1000&min_ts=629999 ", 200, "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
+                ("GET /1/user/excess-reuse/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                // Drastic excess on reused export immediately falls back to POST /1/export/.
+                ("GET /1/export/list ", 200, "application/json", list),
+                ("POST /1/export/ ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
+                ("GET /1/export/list ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
+            ];
+            for (expected, code, mime, body) in replies {
+                let (mut socket, _) = listener.accept().await?;
+                let mut req = [0; 2048];
+                let n = socket.read(&mut req).await?;
+                let head = String::from_utf8_lossy(&req[..n]);
+                assert!(head.starts_with(expected), "expected {expected:?}, got {head:?}");
+                let header = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await?;
+                socket.write_all(&body).await?;
+            }
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        let err = ingest.index_full(id, Some(115), guard, false).await.unwrap_err();
+        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn direct_import_falls_back_to_export_on_paging_limit() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let saturated: &'static str = Box::leak(serde_json::json!({
@@ -2177,7 +2358,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), ingest.index(
-            id, Some(412), std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET, false, true,
+            id, Some(412), std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET, super::IndexMode::Initial, true,
         )).await?;
         assert!(result.unwrap_err().to_string().contains("lookup or creation exceeded its deadline"));
         let user = db.user(id).await?;
@@ -2243,7 +2424,7 @@ mod tests {
         });
         let ingest = super::Ingest::new(db.clone(), lb);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5),
-            ingest.index(id, Some(414), super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET, false, true)).await?;
+            ingest.index(id, Some(414), super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET, super::IndexMode::Initial, true)).await?;
         assert!(result.is_err());
         let user = db.user(id).await?;
         assert_eq!(user.export_id, None);
@@ -2309,7 +2490,7 @@ mod tests {
             let ingest = super::Ingest::new(database.clone(), lb);
             let guard = ingest.claim(database.user(id).await?.discord_hash).unwrap();
             if stalled {
-                let result = ingest.index(id, Some(401), super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500), false, true).await;
+                let result = ingest.index(id, Some(401), super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500), super::IndexMode::Initial, true).await;
                 assert!(result.unwrap_err().to_string().contains("verification exceeded"));
                 let user = database.user(id).await?;
                 assert!(!user.indexed && user.lb_token.is_some() && user.export_id == Some(42));
@@ -2344,7 +2525,7 @@ mod tests {
         let entries = db.intern(&saved).await?;
         let mut tx = db.begin_import(id).await?;
         crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
-        crate::db::Db::complete_import(&mut tx, id, true).await?;
+        crate::db::Db::complete_import(&mut tx, id, true, crate::db::HISTORY_VERSION).await?;
         tx.commit().await?;
 
         // Fractional listens from the verified second can still fill min_ts=100.

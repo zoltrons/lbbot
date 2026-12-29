@@ -38,6 +38,8 @@ pub struct User {
     pub duplicates: i32,
     /// `COUNTING_VERSION` once the history follows the current counting rules.
     pub counting_version: i16,
+    /// `HISTORY_VERSION` once stored history chunks include the latest metadata fields (e.g. listen services).
+    pub history_version: i16,
     /// The default at `/login`: keep the encrypted token after import for future Export API rebuilds.
     pub keep_token: bool,
     /// Set when sync detects drastic history divergence and a fresh ListenBrainz export is recommended.
@@ -46,6 +48,8 @@ pub struct User {
 
 /// Bumped when the rules that decide which rows count change; older histories are rebuilt.
 pub const COUNTING_VERSION: i16 = 2;
+/// Bumped when stored history chunks gain new metadata fields (v1 = format 4 listen services).
+pub const HISTORY_VERSION: i16 = 1;
 
 #[derive(Debug, thiserror::Error)]
 #[error("This ListenBrainz account is already linked to another Discord account.")]
@@ -63,6 +67,13 @@ impl User {
     /// Rows ListenBrainz holds for this account, counted or not; what its listen count compares with.
     pub fn stored_rows(&self) -> i64 {
         i64::from(self.listens) + i64::from(self.skipped) + i64::from(self.duplicates)
+    }
+
+    /// True when stored history lacks metadata added in a newer version (e.g. listen sources) or uses older counting rules.
+    pub fn needs_history_backfill(&self) -> bool {
+        self.indexed
+            && self.stored_rows() > 0
+            && (self.history_version < HISTORY_VERSION || self.counting_version < COUNTING_VERSION)
     }
 
     /// What ListenBrainz has that the counts leave out, as a sentence; empty when nothing is left out.
@@ -1444,12 +1455,12 @@ impl Db {
         Ok(counted as usize)
     }
 
-    pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool) -> Result<()> {
+    pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool, history_version: i16) -> Result<()> {
         sqlx::query("UPDATE users SET indexed = true,
                             lb_token = CASE WHEN keep_token THEN lb_token ELSE NULL END,
                             export_id = NULL, export_requested_at = NULL, reexport_needed = false,
-                            export_boundary_verified = $2, counting_version = $3 WHERE id = $1")
-            .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).execute(&mut **tx).await?;
+                            export_boundary_verified = $2, counting_version = $3, history_version = $4 WHERE id = $1")
+            .bind(user_id).bind(verified_boundary).bind(COUNTING_VERSION).bind(history_version).execute(&mut **tx).await?;
         // Lock guilds in the same order for concurrent imports.
         let held: Vec<(i64, i32)> = sqlx::query_as(
             "SELECT guild_hash, artist_id FROM guild_crowns WHERE user_id = $1 ORDER BY guild_hash, artist_id",
@@ -1540,7 +1551,7 @@ impl Db {
     #[cfg(test)]
     pub async fn finish_index(&self, user_id: i32) -> Result<()> {
         let mut tx = self.0.begin().await?;
-        Self::complete_import(&mut tx, user_id, false).await?;
+        Self::complete_import(&mut tx, user_id, false, HISTORY_VERSION).await?;
         Ok(tx.commit().await?)
     }
 
