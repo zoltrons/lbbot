@@ -79,7 +79,7 @@ impl Hist {
             let mut artists = self.key(Kind::Artist)(e);
             artists.next().is_some_and(|main| artists.any(|id| id != main))
         }).count();
-        let mut line = format!("**{:.1}%** of plays linked to MusicBrainz recordings", 100.0 * linked as f64 / entries.len() as f64);
+        let mut line = format!("**{:.1}%** matched tracks", 100.0 * linked as f64 / entries.len() as f64);
         if multi > 0 { line.push_str(&format!(" · {} with multiple artists", crate::bot::count(multi, "play"))); }
         Some(line)
     }
@@ -129,7 +129,7 @@ impl Hist {
 }
 
 fn tz_note(tz: &Tz) -> String {
-    if tz.is_set() { format!("Days are {}", tz.name()) } else { "Days are UTC · set your time zone with /timezone".to_owned() }
+    if tz.is_set() { format!("Times shown in {}", tz.name()) } else { "Times shown in UTC · Change with /timezone".to_owned() }
 }
 
 fn day_report(entries: &[Entry], tz: &Tz, ranked: bool) -> String {
@@ -541,23 +541,33 @@ impl Bot {
                         new.iter().filter(|r| r.1 > 1).count(), new.iter().filter(|r| r.1 == 1).count())))
             }
             Hc::DiscoveryDate | Hc::LastListened => match self.find_in(user, kind, arg).await? {
-                Ok((name, id)) => {
-                    let name = escape(&name);
+                Ok((raw_name, id)) => {
+                    let name = escape(&raw_name);
                     let of_id = h.counts_for(kind, id);
                     let ts: Vec<i64> = h.entries.iter().filter(|e| of_id(e)).map(|e| e.ts).collect();
                     let (count, first, last) = (ts.len(), ts.first().copied(), ts.last().copied());
+                    let title = if cmd == Hc::DiscoveryDate {
+                        format!("First listen · {raw_name}")
+                    } else {
+                        format!("Last listen · {raw_name}")
+                    };
                     let text = match (cmd, first, last) {
-                        (Hc::DiscoveryDate, Some(t), _) => format!("You first listened to **{name}** on {} ({}).", date(t), ago(t)),
-                        (_, _, Some(t)) => format!("You last listened to **{name}** on {} ({}).", date(t), ago(t)),
+                        (Hc::DiscoveryDate, Some(t), _) => format!("First played **{name}** on **{}** ({}).", date(t), ago(t)),
+                        (_, _, Some(t)) => format!("Last played **{name}** on **{}** ({}).", date(t), ago(t)),
                         _ => format!("You haven't listened to **{name}**."),
                     };
-                    let mut body = format!("{text}\n{} in total.", crate::bot::count(count, "play"));
+                    let body = format!("{text}\n{} in total.", crate::bot::bold_count(count, "play"));
+                    let mut e = embed(title, body);
                     if count > 1 {
                         let distinct = ts.iter().map(|&t| h.tz.day(t)).collect::<foldhash::HashSet<_>>().len();
-                        let other = if cmd == Hc::DiscoveryDate { format!("Latest {}", date(ts[count - 1])) } else { format!("First {}", date(ts[0])) };
-                        body.push_str(&format!("\n{other} · {}", crate::bot::count(distinct, "active day")));
+                        let other = if cmd == Hc::DiscoveryDate {
+                            format!("Latest {}", day_label(h.tz.day(ts[count - 1])))
+                        } else {
+                            format!("First {}", day_label(h.tz.day(ts[0])))
+                        };
+                        e = e.footer(EmbedFooterBuilder::new(format!("{other} · {}", crate::bot::count(distinct, "active day"))));
                     }
-                    embed(String::new(), body)
+                    e
                 }
                 Err(e) => return Ok(e.into()),
             },
@@ -829,9 +839,10 @@ impl Bot {
             if let Some(tags) = artist.and_then(|name| tags.get(name)).and_then(Option::as_deref) {
                 lines.push(format!("-# {}", escape(tags)));
             }
+            const LABELS: [&str; 3] = ["Artist", "Album", "Track"];
             for (slot, (id, plays)) in top.into_iter().enumerate().filter_map(|(slot, row)| Some((slot, row?))) {
                 let name = names[slot].get(&id).map_or("?", String::as_str);
-                lines.push(format!("{} · {}", escape(name), crate::bot::count(plays, "play")));
+                lines.push(format!("{}: **{}** · {}", LABELS[slot], escape(name), crate::bot::count(plays, "play")));
             }
             sections.push(lines.join("\n"));
         }
@@ -1064,12 +1075,12 @@ impl Bot {
             format!("{}\\. **{:.0}%** · [{}]({}) · {shared} shared artist{plural}{artist}\n-# {detail}", start + i + 1,
                 score * 100.0, crate::bot::link_text(name), crate::lb::profile_url(account), plural = if *shared == 1 { "" } else { "s" })
         }).collect::<Vec<_>>();
-        let mut footer = format!("Page {}/{pages} · {} compared · Your top {}\nArtists 60% · Genres 30% · Artist countries 10%",
+        let mut footer = format!("Page {}/{pages} · {} compared · Your top {}\nWeighted match: 60% artists · 30% genres · 10% countries",
             page + 1, crate::bot::count(ranked.len(), "listener"), crate::bot::count(mine.len(), "artist"));
         if complete < ranked.len() {
             footer.push_str(&format!("\n{} with partial data · Only available scores count", crate::bot::count(ranked.len() - complete, "listener")));
         }
-        let card = embed(format!("Server neighbors for {}", ctx.name), lines.join("\n"))
+        let card = embed(format!("Closest taste matches for {}", ctx.name), lines.join("\n"))
             .footer(EmbedFooterBuilder::new(footer)).build();
         let mut out = Out::from(with_note(card, user.indexing_note()));
         if pages > 1 {
@@ -1130,7 +1141,7 @@ fn clean_receipt_cell(s: &str) -> String {
 }
 
 fn format_receipt(lb_name: &str, label: &str, items: &[(u32, &str)], tracks: usize, total: usize) -> String {
-    const WIDTH: usize = 34;
+    const WIDTH: usize = 44;
     let rule = "-".repeat(WIDTH);
     let header = format!("{} · {label}", clean_receipt_cell(lb_name));
     let mut text = format!("{:^WIDTH$}\n{:^WIDTH$}\n{rule}\nQTY  ITEM\n", "LISTENBRAINZ RECEIPT", header);

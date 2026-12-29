@@ -74,10 +74,10 @@ impl Bot {
         let shown = &rows[..rows.len().min(10)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(k, factor, last, gap)| {
-            format!("**{}**: last played {}, used to be {}, **{factor:.0}×** overdue", names[k], ago(*last), every(*gap))
+            format!("**{}** · {} ({}) · **{factor:.0}×**", names[k], ago(*last), every(*gap))
         });
         let e = embed(format!("Overdue {}", kind_word(kind)), numbered(lines));
-        Ok(footer(e, format!("At least {OVERDUE_MIN_PLAYS} plays · overdue = plays missed at your usual pace since the first one")))
+        Ok(footer(e, format!("Tracks with {OVERDUE_MIN_PLAYS}+ plays · 2× means it's been twice as long as usual since your last play")))
     }
 
     pub(crate) async fn comebacks(&self, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
@@ -311,7 +311,7 @@ impl Bot {
             format!("**{}**: {} of {} ({:.0}%)", names[t], crate::bot::num(*mine), crate::bot::count(*all, "listen"), percent(*mine as f64, *all as f64))
         });
         let e = embed(format!("Hidden gems ({label})"), numbered(lines));
-        let mut text = "Your plays out of everyone's ListenBrainz listens of the track · ranked by how high it is in your top tracks and how much of it is yours".to_owned();
+        let mut text = "Your share of all ListenBrainz plays · Ranked by your favorites that few others listen to".to_owned();
         if missing > 0 {
             text.push_str(&format!("\n{missing} of your top {} tracks have no usable ListenBrainz stats", top.len()));
         }
@@ -465,14 +465,14 @@ impl Bot {
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::Id).await?;
         let missing: Vec<(i32, u32)> = top.iter().copied().filter(|(t, _)| facts.get(t).is_some_and(|f| f.mbid.is_none())).collect();
         if missing.is_empty() {
-            return Ok(embed(String::new(), format!("All of your top {} tracks are linked on ListenBrainz.", top.len())));
+            return Ok(embed("Unlinked tracks".into(), format!("All {} of your top tracks are matched on ListenBrainz — your charts and stats have full track info.", top.len())));
         }
         let shown = &missing[..missing.len().min(15)];
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(t, n)| format!("**{}**: {}", names[t], crate::bot::count(*n, "play")));
         let e = embed(format!("Unlinked tracks: {} of your top {}", missing.len(), top.len()), numbered(lines));
         let plays: u64 = missing.iter().map(|r| u64::from(r.1)).sum();
-        Ok(footer(e, format!("{} across these unlinked tracks · Link them at https://listenbrainz.org/settings/link-listens", crate::bot::count(plays, "play"))))
+        Ok(footer(e, format!("{} across unmatched tracks · Match them at https://listenbrainz.org/settings/link-listens", crate::bot::count(plays, "play"))))
     }
 }
 

@@ -434,7 +434,8 @@ impl Bot {
         };
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Recent tracks for {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .title(format!("Recent tracks · {name}"))
+            .url(crate::lb::profile_url(&user.lb_name))
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(footer))
             .build();
@@ -456,7 +457,8 @@ impl Bot {
         }
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Recent tracks for {name}")).url(crate::lb::profile_url(lb_name)))
+            .title(format!("Recent tracks · {name}"))
+            .url(crate::lb::profile_url(lb_name))
             .description(lines.join("\n"))
             .build();
         Ok(with_note(e, Some(note)).into())
@@ -580,7 +582,8 @@ impl Bot {
         );
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Top {} for {name} ({label})", kind_word(kind))).url(crate::lb::profile_url(&user.lb_name)))
+            .title(format!("Top {} · {name} ({label})", kind_word(kind)))
+            .url(crate::lb::profile_url(&user.lb_name))
             .description(desc)
             .footer(EmbedFooterBuilder::new(footer))
             .build();
@@ -800,16 +803,40 @@ impl Bot {
                 return Ok(Out::from(with_note(embed(title, format!("**0** plays · {label}")).build(), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
             }
         };
-        if list.is_none() && from == i64::MIN {
-            let n = self.db().plays(kind, id, user.id, false).await?;
-            let mut text = format!("**{}** has {} for **{}**.", escape(&ctx.name), bold_count(n, "play"), escape(&title));
-            let Some(current) = self.db().current_account(user).await? else { return Ok(account_changed().into()) };
-            if current.indexed && current.listens > 0 {
-                text.push_str(&format!("\n**{:.2}%** of {} all time", crate::fun::percent(f64::from(n), f64::from(current.listens)), count(current.listens, "listen")));
+        let (track_hint, album_hint) = match kind {
+            Kind::Artist => (now_meta.0.as_deref(), None),
+            Kind::Album => (now_meta.0.as_deref(), name.as_deref()),
+            Kind::Track => (name.as_deref(), None),
+        };
+        let build_card = |art: crate::art::Art, body: String, author: Option<String>| {
+            let mut eb = EmbedBuilder::new()
+                .color(self.accent_color(&art))
+                .title(title.chars().take(256).collect::<String>())
+                .description(body.chars().take(4096).collect::<String>());
+            if let Some(a) = author {
+                eb = eb.author(EmbedAuthorBuilder::new(a));
             }
-            return Ok(Out::from(with_note(reply(text), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
+            Out::from(with_note(with_art(eb, art), user.indexing_note())).with_reexport(ctx.discord_id, true, user)
+        };
+        if list.is_none() && from == i64::MIN {
+            let (art, n, current) = tokio::join!(
+                self.art(kind, &artist, track_hint, album_hint, now_meta.1.clone()),
+                self.db().plays(kind, id, user.id, false),
+                self.db().current_account(user),
+            );
+            let n = n?;
+            let Some(current) = current? else { return Ok(account_changed().into()) };
+            let mut body = format!("{} · all time", bold_count(n, "play"));
+            if current.indexed && current.listens > 0 {
+                body.push_str(&format!("\n**{:.2}%** of {} all time", crate::fun::percent(f64::from(n), f64::from(current.listens)), count(current.listens, "listen")));
+            }
+            return Ok(build_card(art, body, Some(format!("{}'s plays", ctx.name))));
         }
-        let Some(h) = self.load_window(user, from, kind == Kind::Artist).await? else { return Ok(account_changed().into()) };
+        let (art, h) = tokio::join!(
+            self.art(kind, &artist, track_hint, album_hint, now_meta.1.clone()),
+            self.load_window(user, from, kind == Kind::Artist),
+        );
+        let Some(h) = h? else { return Ok(account_changed().into()) };
         let matching = self.matching_entries(&h, kind, id).await?;
         let Some(list) = list else {
             let plays = matching.count();
@@ -818,7 +845,7 @@ impl Bot {
             if total > 0 {
                 body.push_str(&format!("\n**{:.2}%** of {} in this period", crate::fun::percent(plays as f64, total as f64), count(total, "listen")));
             }
-            return Ok(Out::from(with_note(embed(title, body).build(), user.indexing_note())).with_reexport(ctx.discord_id, true, user));
+            return Ok(build_card(art, body, Some(format!("{}'s plays", ctx.name))));
         };
         let (mut total, mut missing) = (0usize, 0usize);
         let counted = matching.inspect(|e| {
@@ -832,21 +859,23 @@ impl Bot {
         } else if rows.is_empty() {
             body.push_str("\nNone of these plays have album metadata.");
         } else {
-            let names = self.names_of(list, rows.iter().take(PAGE_SIZE).map(|r| r.0)).await?;
+            let shown_ids: Vec<i32> = rows.iter().take(PAGE_SIZE).map(|r| r.0).collect();
+            let parts = self.db().name_parts(list, &shown_ids).await?;
             let lines = rows.iter().take(PAGE_SIZE).map(|(key, n)| {
-                format!("{} · {} ({:.1}%)", list_name(&names[key]), count(*n, "play"), 100.0 * f64::from(*n) / total as f64)
+                let item = parts.get(key).map_or("?", |p| p.1.as_str());
+                format!("{} · {} ({:.1}%)", list_name(&escape(item)), count(*n, "play"), 100.0 * f64::from(*n) / total as f64)
             });
             let heading = if rows.len() > PAGE_SIZE {
                 format!("Top {PAGE_SIZE} of {} {}", rows.len(), kind_word(list))
             } else {
                 crate::hist::capitalized(kind_word(list))
             };
-            body.push_str(&format!("\n{heading}\n{}", numbered(lines)));
+            body.push_str(&format!("\n\n**{heading}**\n{}", numbered(lines)));
             if list == Kind::Album && missing > 0 {
                 body.push_str(&format!("\n{} without album metadata.", count(missing, "play")));
             }
         }
-        Ok(Out::from(with_note(embed(title, body).build(), user.indexing_note())).with_reexport(ctx.discord_id, true, user))
+        Ok(build_card(art, body, None))
     }
 
     /// `,profile` / `,user` / `,stats` — user summary card with `@user` support, and the top artists and tracks of a
@@ -896,7 +925,7 @@ impl Bot {
             format!("Average: **{avg_day:.1}** plays/day"),
         ];
         if let Some(first) = h.entries.first() {
-            lines.push(format!("Scrobbling since {} ({})", date(first.ts), ago(first.ts)));
+            lines.push(format!("Listening since {} ({})", date(first.ts), ago(first.ts)));
         }
         lines.extend(h.credit_summary(&h.entries));
         let mut extras = Vec::new();
@@ -1037,9 +1066,10 @@ impl Bot {
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("{icon} {word} · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("{icon} {word} · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} shown · ListenBrainz recording feedback", count(items.len(), "track"))))
+            .footer(EmbedFooterBuilder::new(format!("{} shown · ListenBrainz loves & hates", count(items.len(), "track"))))
             .build();
         Ok(e.into())
     }
@@ -1082,9 +1112,10 @@ impl Bot {
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("📌 Pinned recordings · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("📌 Pinned tracks · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new("ListenBrainz pinned recordings"))
+            .footer(EmbedFooterBuilder::new("ListenBrainz pinned tracks"))
             .build();
         Ok(e.into())
     }
@@ -1206,10 +1237,10 @@ impl Bot {
                 return Ok(roster_pending().into());
             };
             let lines = rows.iter().map(|(_, name, plays, listeners)| {
-                format!("**{}** · {} · {} · `{:.1} avg`", escape(name), count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
+                format!("**{}** · {} · {} · `{:.1}/listener`", escape(name), count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
             });
             let e = embed(format!("Top {} in {server} (all time)", kind_word(kind)), numbered(lines))
-                .footer(EmbedFooterBuilder::new("Avg = plays per listener")).build();
+                .footer(EmbedFooterBuilder::new("Average plays per listener shown at the end of each row")).build();
             return Ok(e.into());
         }
 
@@ -1322,10 +1353,10 @@ impl Bot {
         let shown = &ranked[..ranked.len().min(15)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(id, plays, listeners)| {
-            format!("**{}** · {} · {} · `{:.1} avg`", names[id], count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
+            format!("**{}** · {} · {} · `{:.1}/listener`", names[id], count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
         });
         let e = embed(format!("Top {} in {server} ({label})", kind_word(kind)), numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} active members · Avg = plays per listener", members.len())))
+            .footer(EmbedFooterBuilder::new(format!("{} active members · Average plays per listener shown per row", members.len())))
             .build();
         Ok(e.into())
     }
@@ -1449,7 +1480,7 @@ impl Bot {
                 .collect();
             text.push_str(&format!("\n\n**Blocked from server lists ({})**: {}", blocked.len(), names.join(", ")));
         }
-        Ok(reply(text).into())
+        Ok(embed("Server crown settings".into(), text).color(COLOR).build().into())
     }
 }
 

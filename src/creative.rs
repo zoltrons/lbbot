@@ -6,7 +6,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder};
+use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder};
 
 use crate::{
     bot::{ARCHIVE_COLOR, Bot, COLOR, Ctx, Out, bold_count, count, escape, num, reply},
@@ -163,9 +163,14 @@ impl Bot {
         }
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Listening persona · {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .title(format!("Listening persona · {name}"))
+            .url(crate::lb::profile_url(&user.lb_name))
             .description(desc.chars().take(4096).collect::<String>())
-            .footer(EmbedFooterBuilder::new(format!("{} analyzed · {}", count(h.entries.len(), "play"), h.tz_note())))
+            .footer(EmbedFooterBuilder::new(format!(
+                "Night Owl = late night · Explorer = variety · Loop = repeats · Dedication = top artist\n{} analyzed · {}",
+                count(h.entries.len(), "play"),
+                h.tz_note()
+            )))
             .build();
         Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, user.id == caller.id, &user))
     }
@@ -234,7 +239,8 @@ impl Bot {
         }
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Sessions & marathons · {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .title(format!("Sessions & marathons · {name}"))
+            .url(crate::lb::profile_url(&user.lb_name))
             .description(lines.join("\n"))
             .footer(EmbedFooterBuilder::new(format!("A 30+ minute gap starts a new session · {}", h.tz_note())))
             .build();
@@ -274,9 +280,10 @@ impl Bot {
         }
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Artist loyalty · {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .title(format!("Artist loyalty · {name}"))
+            .url(crate::lb::profile_url(&user.lb_name))
             .description(desc.chars().take(4096).collect::<String>())
-            .footer(EmbedFooterBuilder::new("Loyalty: 10+ plays ranked by distinct years & span · Ghosted: 20+ plays, unplayed for 180+ days"))
+            .footer(EmbedFooterBuilder::new("Loyal = 10+ plays ranked by years active · Ghosted = 20+ plays, unplayed for 6+ months"))
             .build();
         Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, user.id == caller.id, &user))
     }
@@ -362,7 +369,8 @@ impl Bot {
         }
         let e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("🔥 Roasting {name}")).url(crate::lb::profile_url(&user.lb_name)))
+            .title(format!("🔥 Roasting {name}"))
+            .url(crate::lb::profile_url(&user.lb_name))
             .description(burn_lines.join("\n"))
             .footer(EmbedFooterBuilder::new("100% real numbers from your ListenBrainz history · all in good fun"))
             .build();
@@ -382,6 +390,10 @@ impl Bot {
             let Some((member_name, track_title, their_plays)) = pick else {
                 return Ok(reply("Couldn't find an unheard favorite from another member in this server yet.").into());
             };
+            let art = match track_title.split_once(" - ") {
+                Some((artist, track)) => self.art(Kind::Track, artist, Some(track), None, serde_json::Value::Null).await,
+                None => Default::default(),
+            };
             let e = embed(
                 "🎰 Server Roulette".into(),
                 format!(
@@ -391,9 +403,9 @@ impl Bot {
                     count(their_plays, "play"),
                 ),
             )
-            .footer(EmbedFooterBuilder::new("A random member's favorite (5+ plays) that you haven't played yet"))
-            .build();
-            return Ok(e.into());
+            .color(self.accent_color(&art))
+            .footer(EmbedFooterBuilder::new("A random member's favorite (5+ plays) that you haven't played yet"));
+            return Ok(crate::art::with_art(e, art).into());
         }
 
         if let Err(e) = self.ingest.refresh_for_command(user).await {
@@ -413,22 +425,29 @@ impl Bot {
         }
         let idx = pseudo_rand(user.id as u64 ^ (h.entries.len() as u64), vault.len());
         let (tid, plays, last) = vault[idx];
-        let title = self.names_of(Kind::Track, [tid]).await?.remove(&tid).unwrap_or_else(|| "?".into());
+        let parts = self.db().name_parts(Kind::Track, &[tid]).await?.remove(&tid);
+        let (escaped_title, art) = match parts {
+            Some((artist, track)) => {
+                let art = self.art(Kind::Track, &artist, Some(&track), None, serde_json::Value::Null).await;
+                (escape(&format!("{artist} - {track}")), art)
+            }
+            None => (self.names_of(Kind::Track, [tid]).await?.remove(&tid).unwrap_or_else(|| "?".into()), Default::default()),
+        };
         let e = embed(
             "🎰 Vault Roulette".into(),
             format!(
-                "**{title}**\n\nYou played this **{}**, last heard {} ({}).",
+                "**{escaped_title}**\n\nYou played this **{}**, last heard {} ({}).",
                 count(plays, "time"),
                 date(last),
                 ago(last),
             ),
         )
+        .color(self.accent_color(&art))
         .footer(EmbedFooterBuilder::new(format!(
             "Picked from {} forgotten tracks (unplayed for {window_note}) · try `,roulette server`",
             num(vault.len())
-        )))
-        .build();
-        Ok(Out::from(with_note(e, user.indexing_note())).with_reexport(ctx.discord_id, true, user))
+        )));
+        Ok(Out::from(with_note(crate::art::with_art(e, art), user.indexing_note())).with_reexport(ctx.discord_id, true, user))
     }
 
     /// `,awards` / `,superlatives` — Fun server-wide awards card.

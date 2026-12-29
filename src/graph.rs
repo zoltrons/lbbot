@@ -87,9 +87,11 @@ pub fn bars(head: &Heading, bars: &[(String, u64)]) -> Result<Vec<u8>> {
     let width = (slot * 0.72).min((slot - 2.0).max(slot * 0.5)).max(1.0);
     let every = bars.len().div_ceil(14).max(1);
     let tallest = bars.iter().enumerate().max_by_key(|(i, b)| (b.1, std::cmp::Reverse(*i))).map(|(i, _)| i);
+    let label_all = slot >= 44.0;
     for (i, (label, v)) in bars.iter().enumerate() {
         let x = left + slot * i as f32 + (slot - width) / 2.0;
-        let (top_y, height) = (y(*v), base - y(*v));
+        let height = if *v > 0 { (base - y(*v)).max(2.0) } else { 0.0 };
+        let top_y = base - height;
         if *v > 0 {
             // Rounded at the data end only; the base stays square on the axis.
             let r = 4f32.min(width / 2.0).min(height).max(0.0);
@@ -106,7 +108,13 @@ pub fn bars(head: &Heading, bars: &[(String, u64)]) -> Result<Vec<u8>> {
         let cx = x + width / 2.0;
         if Some(i) == tallest {
             s.push_str(&format!(
-                r##"<text x="{cx}" y="{}" text-anchor="middle" font-family="{MONO}, {FALLBACK}" font-size="12" fill="{INK}">{}</text>"##,
+                r##"<text x="{cx}" y="{}" text-anchor="middle" font-family="{MONO}, {FALLBACK}" font-size="12" font-weight="600" fill="{INK}">{}</text>"##,
+                top_y - 8.0,
+                short(*v)
+            ));
+        } else if label_all && *v > 0 {
+            s.push_str(&format!(
+                r##"<text x="{cx}" y="{}" text-anchor="middle" font-family="{MONO}, {FALLBACK}" font-size="11" fill="{MUTED}">{}</text>"##,
                 top_y - 8.0,
                 short(*v)
             ));

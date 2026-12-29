@@ -253,7 +253,11 @@ impl Dev {
             (None, Some(components)) => serde_json::from_value(components).map_err(|e| format!("components: {e}"))?,
             _ => return Err("give exactly one of `embed` or `components`".into()),
         };
-        let message = self.bot.http.create_message(channel).flags(crate::card::V2).components(&components).await
+        let message = crate::card::send::<twilight_model::channel::Message>(
+            &self.bot.http,
+            self.bot.http.create_message(channel).flags(crate::card::V2).components(&components),
+        )
+        .await
             .map_err(|e| format!("Discord: {e}"))?.model().await.map_err(|e| e.to_string())?;
         Ok(format!("posted message {}", message.id))
     }

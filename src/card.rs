@@ -17,6 +17,67 @@ pub(crate) const V2: MessageFlags = MessageFlags::IS_COMPONENTS_V2;
 const MESSAGE_TEXT: usize = 4000;
 /// twilight's limit for one text display.
 const TEXT: usize = 2000;
+/// Discord Thumbnail `size` value: `1` = Large (stays full-size instead of shrinking on narrow layouts).
+/// Added in Discord's Dec 17, 2026 Components V2 update (`twilight-model 0.18` predates this field).
+pub(crate) const THUMBNAIL_SIZE_LARGE: u8 = 1;
+
+/// Sends a `twilight_http` message/interaction request after setting `"size": 1` (Large) on every
+/// Components V2 Thumbnail (`"type": 11`) in its JSON body so album covers stay full-size on all viewports.
+pub(crate) async fn send<T: Unpin>(
+    http: &twilight_http::Client,
+    req: impl twilight_http::request::TryIntoRequest,
+) -> Result<twilight_http::Response<T>, twilight_http::Error> {
+    let mut built = req.try_into_request()?;
+    if let Some(body) = built.body()
+        && let Some(patched) = patch_thumbnail_sizes(body)
+    {
+        let mut rb = twilight_http::request::RequestBuilder::raw(built.method(), built.path().to_owned())
+            .use_authorization_token(built.use_authorization_token())
+            .body(patched);
+        if let Some(headers) = built.headers() {
+            rb = rb.headers(headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        built = rb.build()?;
+    }
+    http.request(built).await
+}
+
+/// Injects `"size": THUMBNAIL_SIZE_LARGE` on every JSON object representing a Components V2 Thumbnail
+/// (`"type": 11`) that does not already specify `"size"`. Returns `None` when no thumbnail is present.
+fn patch_thumbnail_sizes(body: &[u8]) -> Option<Vec<u8>> {
+    if !body.windows(10).any(|w| w == br#""type":11,"# || w == br#""type":11}"#) {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    fn walk(v: &mut serde_json::Value) -> bool {
+        let mut changed = false;
+        match v {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    changed |= walk(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if map.get("type").and_then(serde_json::Value::as_u64) == Some(11)
+                    && map.contains_key("media")
+                    && !map.contains_key("size")
+                {
+                    map.insert("size".into(), THUMBNAIL_SIZE_LARGE.into());
+                    changed = true;
+                }
+                for val in map.values_mut() {
+                    changed |= walk(val);
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+    if !walk(&mut value) {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
+}
 
 pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     card_with_reexport(e, rows, None)
@@ -49,7 +110,7 @@ pub(crate) fn card_with_reexport(e: &Embed, rows: &[Component], reexport_owner: 
         header.push(header_line("-# ", "", &a.name, a.url.as_ref()));
     }
     if let Some(t) = &e.title {
-        header.push(header_line("**", "**", t, e.url.as_ref()));
+        header.push(header_line("### ", "", t, e.url.as_ref()));
     }
     // Embed footers show no Markdown, so their text is escaped; keep footer within both per-display and total budgets.
     let header_used: usize = header.iter().map(|h| h.chars().count() + 1).sum();
@@ -73,7 +134,7 @@ pub(crate) fn card_with_reexport(e: &Embed, rows: &[Component], reexport_owner: 
         }
         (!cut.is_empty()).then_some(cut)
     });
-    let fields: Vec<String> = e.fields.iter().map(|f| format!("**{}**\n{}", escape(&f.name), f.value)).collect();
+    let fields: Vec<String> = e.fields.iter().map(|f| format!("### {}\n{}", escape(&f.name), f.value)).collect();
     let used = header_used + drift_used + footer.as_ref().map_or(0, |f| f.chars().count()) + fields.iter().map(|f| f.chars().count()).sum::<usize>();
     let titled = e.title.is_some();
     let header_text = header.join("\n");
@@ -449,8 +510,8 @@ pub(crate) mod tests {
             },
             _ => panic!(),
         };
-        assert_eq!(first(&e), "**[Vignette (Live) (Remix)](https://x.org/)**");
-        assert_eq!(first(&plain), "**a\\_b \\(c\\)**");
+        assert_eq!(first(&e), "### [Vignette (Live) (Remix)](https://x.org/)");
+        assert_eq!(first(&plain), "### a\\_b \\(c\\)");
     }
 
     #[test]
@@ -521,6 +582,26 @@ pub(crate) mod tests {
         let own_big = card_with_reexport(&big, &[], Some(42));
         twilight_validate::message::components(&own_big, true).unwrap();
         assert!(all_text(&own_big[0]) <= MESSAGE_TEXT);
+    }
+
+    #[test]
+    fn thumbnail_size_is_patched_to_large() {
+        let s = samples();
+        let np_card = card(&s[0].1, &s[0].2);
+        let np_json = serde_json::to_vec(&serde_json::json!({ "components": &np_card })).unwrap();
+        let patched = patch_thumbnail_sizes(&np_json).expect("np has a thumbnail");
+        let parsed: serde_json::Value = serde_json::from_slice(&patched).unwrap();
+        assert_eq!(parsed["components"][0]["components"][0]["accessory"]["type"], 11);
+        assert_eq!(parsed["components"][0]["components"][0]["accessory"]["size"], THUMBNAIL_SIZE_LARGE);
+
+        // Nested InteractionResponse shape (`data.components`) is patched identically.
+        let resp_json = serde_json::to_vec(&serde_json::json!({ "type": 4, "data": { "components": &np_card } })).unwrap();
+        let patched_resp: serde_json::Value = serde_json::from_slice(&patch_thumbnail_sizes(&resp_json).unwrap()).unwrap();
+        assert_eq!(patched_resp["data"]["components"][0]["components"][0]["accessory"]["size"], THUMBNAIL_SIZE_LARGE);
+
+        // Cards without thumbnails pass through without reparsing.
+        let reply_json = serde_json::to_vec(&serde_json::json!({ "components": card(&s[7].1, &s[7].2) })).unwrap();
+        assert!(patch_thumbnail_sizes(&reply_json).is_none());
     }
 
     #[test]

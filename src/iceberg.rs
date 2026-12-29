@@ -129,7 +129,6 @@ fn svg(title: &str, label: &str, tiers: &[Vec<String>]) -> String {
     ));
     for (i, ((top, bottom), names)) in bands(tiers.len()).into_iter().zip(tiers).enumerate() {
         let omitted = names.len().saturating_sub(PER_TIER);
-        let caption = if omitted > 0 { format!("{} · +{omitted} more", threshold(i)) } else { threshold(i) };
         if i > 1 {
             s.push_str(&format!(r##"<line x1="16" y1="{top}" x2="{}" y2="{top}" stroke="#ffffff" stroke-opacity="0.18" stroke-dasharray="4 6"/>"##, W - 16.0));
         }
@@ -137,15 +136,24 @@ fn svg(title: &str, label: &str, tiers: &[Vec<String>]) -> String {
             r##"<text x="18" y="{}" font-family="{MONO}, {FALLBACK}" font-size="10.5" letter-spacing="2.5"><tspan fill="#ffffff" fill-opacity="0.85">{}</tspan><tspan fill="#ffffff" fill-opacity="0.45"> · {}</tspan></text>"##,
             top + 20.0,
             ZONES.get(i).unwrap_or(&""),
-            caption
+            threshold(i)
         ));
+        if omitted > 0 {
+            s.push_str(&format!(
+                r##"<text x="{}" y="{}" text-anchor="end" font-family="{MONO}, {FALLBACK}" font-size="10.5" letter-spacing="2" fill="#ffffff" fill-opacity="0.65">+{omitted} more</text>"##,
+                W - 18.0,
+                top + 20.0,
+            ));
+        }
         let h = bottom - top;
         let rows = [top + h * 0.45, top + h * 0.75];
         let slots: [(f32, f32); PER_TIER] = [(115.0, rows[0]), (525.0, rows[0]), (320.0, rows[0]), (115.0, rows[1]), (525.0, rows[1]), (320.0, rows[1])];
         for (name, (x, y)) in names.iter().zip(slots) {
+            let label = clip(name, 21);
+            let font_size = if label.chars().count() > 17 { "15" } else { "16.5" };
             s.push_str(&format!(
-                r##"<text x="{x}" y="{y}" text-anchor="middle" font-size="16.5" letter-spacing="-0.2" fill="#ffffff" stroke="#0a1630" stroke-opacity="0.85" stroke-width="4" stroke-linejoin="round" paint-order="stroke">{}</text>"##,
-                xml(&clip(name, 18))
+                r##"<text x="{x}" y="{y}" text-anchor="middle" font-size="{font_size}" letter-spacing="-0.2" fill="#ffffff" stroke="#0a1630" stroke-opacity="0.85" stroke-width="4" stroke-linejoin="round" paint-order="stroke">{}</text>"##,
+                xml(&label)
             ));
         }
     }

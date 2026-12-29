@@ -1172,7 +1172,10 @@ impl Bot {
         use tracing::Instrument as _;
         async {
             let out = self.run_text(&ctx, &prefix, cmd).await;
-            let sent = self.http.create_message(channel).flags(V2).components(&out.card()).attachments(&out.files).await;
+            let sent = crate::card::send::<twilight_model::channel::Message>(
+                &self.http,
+                self.http.create_message(channel).flags(V2).components(&out.card()).attachments(&out.files),
+            ).await;
             // Logged inside the span, so telemetry counts the failure against the command.
             sent.inspect_err(|e| tracing::error!(error = %redacted(e), "command reply failed"))?;
             anyhow::Ok(())
@@ -1195,13 +1198,16 @@ impl Bot {
             _ = typing => response.await,
         };
         let sending = Instant::now();
-        self.http
-            .create_message(msg.channel_id)
-            .flags(V2)
-            .components(&out.card())
-            .attachments(&out.files)
-            .reply(msg.id)
-            .await?;
+        crate::card::send::<twilight_model::channel::Message>(
+            &self.http,
+            self.http
+                .create_message(msg.channel_id)
+                .flags(V2)
+                .components(&out.card())
+                .attachments(&out.files)
+                .reply(msg.id),
+        )
+        .await?;
         tracing::debug!(cmd = name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "text reply delivered");
         Ok(())
     }
@@ -1356,7 +1362,10 @@ impl Bot {
             }
             self.defer(i.id, &i.token, false).await?;
             let out = Box::pin(self.wk_press(ctx, Kind::Artist, false, artist_id, 0)).await.unwrap_or_else(failed);
-            client.update_response(&i.token).flags(V2).components(Some(&out.card())).await?;
+            crate::card::send::<twilight_model::channel::Message>(
+                &self.http,
+                client.update_response(&i.token).flags(V2).components(Some(&out.card())),
+            ).await?;
             return Ok(());
         }
         if let Some((owner, kind, global, entity_id, page)) = crate::social::parse_wk_button(&data.custom_id) {
@@ -1493,7 +1502,10 @@ impl Bot {
         client.create_response(i.id, &i.token, &resp).await?;
         let out = run.await.unwrap_or_else(failed);
         // `embeds: []` clears the embed of a page sent before the cards.
-        client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())).await?;
+        crate::card::send::<twilight_model::channel::Message>(
+            &self.http,
+            client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())),
+        ).await?;
         Ok(())
     }
 
@@ -1515,7 +1527,10 @@ impl Bot {
     /// An ephemeral card reply with its interactive components (e.g. `login_first()`).
     async fn ephemeral_out(&self, i: &Interaction, out: &Out) -> Result<()> {
         let resp = ChannelMessageBuilder::new().components(out.card()).flags(MessageFlags::EPHEMERAL | V2).build();
-        self.http.interaction(self.app_id).create_response(i.id, &i.token, &resp).await?;
+        crate::card::send::<twilight_http::response::marker::EmptyBody>(
+            &self.http,
+            self.http.interaction(self.app_id).create_response(i.id, &i.token, &resp),
+        ).await?;
         Ok(())
     }
 
@@ -1544,7 +1559,10 @@ impl Bot {
                 // the card (a track called "<@id>") must not ping anyone.
                 let none = twilight_model::channel::message::AllowedMentions::default();
                 let resp = ChannelMessageBuilder::new().components(out.card()).flags(flags).allowed_mentions(none).build();
-                client.create_response(id, token, &resp).await?;
+                crate::card::send::<twilight_http::response::marker::EmptyBody>(
+                    &self.http,
+                    client.create_response(id, token, &resp),
+                ).await?;
             }
             ready => {
                 self.defer(id, token, ephemeral).await?;
@@ -1553,7 +1571,10 @@ impl Bot {
                     None => run.await,
                 };
                 let out = out.unwrap_or_else(failed);
-                client.update_response(token).flags(V2).components(Some(&out.card())).attachments(&out.files).await?;
+                crate::card::send::<twilight_model::channel::Message>(
+                    &self.http,
+                    client.update_response(token).flags(V2).components(Some(&out.card())).attachments(&out.files),
+                ).await?;
             }
         }
         Ok(())
@@ -2040,12 +2061,18 @@ impl Bot {
         match cmd {
             Cmd::Timezone(None) => {
                 let current = crate::tz::Tz::new(user.tz.as_deref());
-                let text = if current.is_set() {
-                    format!("Your days and hours are counted in **{}**. Change it with `/timezone`.", crate::tz::label(current.name()))
+                let (title, text) = if current.is_set() {
+                    (
+                        format!("Time zone · {}", crate::tz::label(current.name())),
+                        "Your daily stats and charts use this time zone. Change it anytime with `/timezone`.".to_owned(),
+                    )
                 } else {
-                    "Your days and hours are counted in **UTC**. Set your time zone with `/timezone` (it suggests zones for your Discord language) or `,timezone Istanbul`.".to_owned()
+                    (
+                        "Time zone · UTC".to_owned(),
+                        "Your daily stats and charts currently use **UTC**. Set your local time zone with `/timezone` (e.g. `,timezone Istanbul`).".to_owned(),
+                    )
                 };
-                Ok(reply(text))
+                Ok(EmbedBuilder::new().color(COLOR).title(title).description(text).build())
             }
             Cmd::Timezone(Some(query)) => match crate::tz::find(&query) {
                 Some(zone) => {
@@ -2840,28 +2867,29 @@ impl Bot {
         let has_token = user.lb_token.is_some();
         let importing = self.ingest.is_importing(user.id);
         let (status, button_label, style) = if hidden {
-            ("Global WhoKnows: **hidden**.", "Show me in global WhoKnows", ButtonStyle::Primary)
+            ("Global leaderboards: **Hidden**", "Show me in global leaderboards", ButtonStyle::Primary)
         } else {
-            ("Global WhoKnows: **visible**.", "Hide me from global WhoKnows", ButtonStyle::Secondary)
+            ("Global leaderboards: **Visible**", "Hide me from global leaderboards", ButtonStyle::Secondary)
         };
         let token_status = if has_token && user.keep_token {
-            "Saved token: **encrypted** (for `,update full` & faster limits)."
+            "Saved ListenBrainz token: **Encrypted** (enables `,update full` & faster syncing)"
         } else if has_token && importing {
-            "Saved token: **deleting after current import**."
+            "Saved ListenBrainz token: **Deleting after current import**"
         } else if has_token {
-            "Saved token: **kept for import retry**."
+            "Saved ListenBrainz token: **Kept temporarily for import retry**"
         } else {
-            "Saved token: **none**."
+            "Saved ListenBrainz token: **None**"
         };
         let mut desc = format!("{status}\n{token_status}");
         if let Some(note) = notice {
             desc.push_str(&format!("\n\n{note}"));
         }
-        desc.push_str(&format!(
-            "\n-# Server visibility: {} / {}.",
-            self.cmd_mention("selfblock"), self.cmd_mention("selfunblock"),
-        ));
-        let embed = reply(desc);
+        let embed = EmbedBuilder::new()
+            .color(COLOR)
+            .title("Privacy settings")
+            .description(desc)
+            .footer(EmbedFooterBuilder::new("Use /selfblock or /selfunblock to control your visibility in this server"))
+            .build();
         let mut buttons = vec![Component::Button(Button {
             custom_id: Some(format!("priv:{owner}")),
             disabled: false,
@@ -2896,87 +2924,100 @@ impl Bot {
     fn help_card(&self, owner: i64, category: Option<&str>) -> Out {
         let cat = category.unwrap_or("overview");
         let m = |name: &str| self.cmd_mention(name);
-        let desc = match cat {
-            "stats" => format!(
-                "**Now Playing & Stats** (most accept `@user` in servers)\n\
-                 {} · {} · {}: now playing, recent tracks & profile\n\
-                 {} · {} · {} · {}: top lists · {}: search your library\n\
-                 {} · {} · {}: artist / album / track info · {}: album art\n\
-                 {} · {} · {}: tracks and albums by artist or album\n\
-                 {} · {} · {} · {}: play counts\n\
-                 -# Tip: Right-click any member → Apps → **Now Playing**, **Listening Profile**, or **Compare Taste**.",
-                m("np"), m("recent"), m("profile"),
-                m("top artists"), m("top albums"), m("top tracks"), m("top collaborations"), m("search"),
-                m("artist"), m("album"), m("track"), m("cover"),
-                m("artisttracks"), m("artistalbums"), m("albumtracks"),
-                m("plays total"), m("plays track"), m("plays artist"), m("plays album"),
+        let (title, desc, footer_text) = match cat {
+            "stats" => (
+                "Now Playing & Stats",
+                format!(
+                    "{} · {} · {}: now playing, recent tracks & profile\n\
+                     {} · {} · {} · {}: top lists · {}: search your library\n\
+                     {} · {} · {}: artist / album / track info · {}: album art\n\
+                     {} · {} · {}: tracks and albums by artist or album\n\
+                     {} · {} · {} · {}: play counts",
+                    m("np"), m("recent"), m("profile"),
+                    m("top artists"), m("top albums"), m("top tracks"), m("top collaborations"), m("search"),
+                    m("artist"), m("album"), m("track"), m("cover"),
+                    m("artisttracks"), m("artistalbums"), m("albumtracks"),
+                    m("plays total"), m("plays track"), m("plays artist"), m("plays album"),
+                ),
+                "Most commands accept @user in servers · Right-click any member → Apps for quick actions",
             ),
-            "social" => format!(
-                "**WhoKnows, Crowns & Server**\n\
-                 {} · {} · {}: server WhoKnows (`Artist - Name`)\n\
-                 {} · {} · {}: global WhoKnows across the bot\n\
-                 {} · {}: server artist crowns & leaderboard\n\
-                 {} · {} · {} · {}: server leaderboards\n\
-                 {} · {}: server iceberg & awards\n\
-                 {} · {}: compare libraries & find neighbors by artists, genres and countries\n\
-                 {} · {}: hourly featured album & history",
-                m("wk"), m("wkalbum"), m("wktrack"),
-                m("gwk"), m("gwkalbum"), m("gwktrack"),
-                m("crowns"), m("crownleaderboard"),
-                m("server artists"), m("server albums"), m("server tracks"), m("server members"),
-                m("server iceberg"), m("server awards"),
-                m("taste"), m("affinity"),
-                m("featured"), m("featuredlog"),
+            "social" => (
+                "WhoKnows, Crowns & Server",
+                format!(
+                    "{} · {} · {}: server WhoKnows (`Artist - Name`)\n\
+                     {} · {} · {}: global WhoKnows across the bot\n\
+                     {} · {}: server artist crowns & leaderboard\n\
+                     {} · {} · {} · {}: server leaderboards\n\
+                     {} · {}: server iceberg & awards\n\
+                     {} · {}: compare libraries & find neighbors by artists, genres and countries\n\
+                     {} · {}: hourly featured album & history",
+                    m("wk"), m("wkalbum"), m("wktrack"),
+                    m("gwk"), m("gwkalbum"), m("gwktrack"),
+                    m("crowns"), m("crownleaderboard"),
+                    m("server artists"), m("server albums"), m("server tracks"), m("server members"),
+                    m("server iceberg"), m("server awards"),
+                    m("taste"), m("affinity"),
+                    m("featured"), m("featuredlog"),
+                ),
+                "Pick another category below for more commands",
             ),
-            "history" => format!(
-                "**History, Charts & Fun**\n\
-                 {} · {} · {} · {} · {}: overview, busiest days, streaks & longest breaks\n\
-                 {} · {} · {}: recent discoveries, first & last listen\n\
-                 {} · {} · {}: play count pace & nth listen milestone\n\
-                 {} · {} · {} · {}: year summary, recap, receipt & iceberg\n\
-                 {} · {} · {} · {} · {}: overdue, comebacks, movers, on this day & obsessions\n\
-                 {} · {} · {} · {} · {} · {} · {}: growth, decades, clock, listening time, hidden gems, obscurity & unlinked\n\
-                 {} · {} · {} · {} · {}: persona, sessions, loyalty, roast & roulette\n\
-                 {} · {} · {}: loved/hated tracks, pins & discovery (fresh, map, recs, playlists, radio, color, YIM, trending, listeners, genres, eras)\n\
-                 {} · {} · {}: image charts (with Edit button)",
-                m("overview"), m("topdays"), m("streak"), m("streaks"), m("gaps"),
-                m("discoveries"), m("discoverydate"), m("lastlistened"),
-                m("pace"), m("artistpace"), m("milestone"),
-                m("year"), m("recap"), m("receipt"), m("iceberg"),
-                m("overdue"), m("comebacks"), m("movers"), m("onthisday"), m("obsessions"),
-                m("growth"), m("decades"), m("clock"), m("listeningtime"), m("hidden"), m("obscurity"), m("unlinked"),
-                m("persona"), m("sessions"), m("loyalty"), m("roast"), m("roulette"),
-                m("feedback"), m("pins"), m("explore fresh"),
-                m("chart albums"), m("chart artists"), m("chart tracks"),
+            "history" => (
+                "History, Charts & Fun",
+                format!(
+                    "{} · {} · {} · {} · {}: overview, busiest days, streaks & longest breaks\n\
+                     {} · {} · {}: recent discoveries, first & last listen\n\
+                     {} · {} · {}: play count pace & nth listen milestone\n\
+                     {} · {} · {} · {}: year summary, recap, receipt & iceberg\n\
+                     {} · {} · {} · {} · {}: overdue, comebacks, movers, on this day & obsessions\n\
+                     {} · {} · {} · {} · {} · {} · {}: growth, decades, clock, listening time, hidden gems, obscurity & unlinked\n\
+                     {} · {} · {} · {} · {}: persona, sessions, loyalty, roast & roulette\n\
+                     {} · {} · {}: loved/hated tracks, pins & discovery (fresh, map, recs, playlists, radio, color, YIM, trending, listeners, genres, eras)\n\
+                     {} · {} · {}: image charts (with Edit button)",
+                    m("overview"), m("topdays"), m("streak"), m("streaks"), m("gaps"),
+                    m("discoveries"), m("discoverydate"), m("lastlistened"),
+                    m("pace"), m("artistpace"), m("milestone"),
+                    m("year"), m("recap"), m("receipt"), m("iceberg"),
+                    m("overdue"), m("comebacks"), m("movers"), m("onthisday"), m("obsessions"),
+                    m("growth"), m("decades"), m("clock"), m("listeningtime"), m("hidden"), m("obscurity"), m("unlinked"),
+                    m("persona"), m("sessions"), m("loyalty"), m("roast"), m("roulette"),
+                    m("feedback"), m("pins"), m("explore fresh"),
+                    m("chart albums"), m("chart artists"), m("chart tracks"),
+                ),
+                "Pick another category below for more commands",
             ),
-            "settings" => format!(
-                "**Account & Server Settings**\n\
-                 {}: connect your ListenBrainz account\n\
-                 {}: sync latest listens · {}: set your time zone\n\
-                 {}: global visibility & saved token · {} / {}: server visibility\n\
-                 {}: delete your account and data\n\
-                 {} · {} · {} · {} · {}: server settings (Manage Server)",
-                m("login"),
-                m("update"), m("timezone"),
-                m("privacy"), m("selfblock"), m("selfunblock"),
-                m("remove"),
-                m("admin block"), m("admin unblock"), m("admin crownsettings"), m("admin prefix"), m("admin refreshmembers"),
+            "settings" => (
+                "Account & Server Settings",
+                format!(
+                    "{}: connect your ListenBrainz account\n\
+                     {}: sync latest listens · {}: set your time zone\n\
+                     {}: global visibility & saved token · {} / {}: server visibility\n\
+                     {}: delete your account and data\n\
+                     {} · {} · {} · {} · {}: server settings (Manage Server)",
+                    m("login"),
+                    m("update"), m("timezone"),
+                    m("privacy"), m("selfblock"), m("selfunblock"),
+                    m("remove"),
+                    m("admin block"), m("admin unblock"), m("admin crownsettings"), m("admin prefix"), m("admin refreshmembers"),
+                ),
+                "Pick another category below for more commands",
             ),
-            _ => format!(
-                "**Commands** (slash commands + text prefix `,`; pick a category below for details)\n\
-                 {} — connect your ListenBrainz account\n\
-                 {} · {} · {} — now playing, recent tracks & profile\n\
-                 {} · {} · {} — top lists, WhoKnows & global WhoKnows\n\
-                 {} · {} · {} — image charts, yearly summary & persona\n\
-                 {} · {} — server leaderboards & awards\n\
-                 {} · {} · {} — sync, privacy & account deletion\n\
-                 -# Text aliases like `,np`, `,w`, `,ta`, `,c 4x4 month` also work.",
-                m("login"),
-                m("np"), m("recent"), m("profile"),
-                m("top artists"), m("wk"), m("gwk"),
-                m("chart albums"), m("year"), m("persona"),
-                m("server artists"), m("server awards"),
-                m("update"), m("privacy"), m("remove"),
+            _ => (
+                "Commands",
+                format!(
+                    "{} — connect your ListenBrainz account\n\
+                     {} · {} · {} — now playing, recent tracks & profile\n\
+                     {} · {} · {} — top lists, WhoKnows & global WhoKnows\n\
+                     {} · {} · {} — image charts, yearly summary & persona\n\
+                     {} · {} — server leaderboards & awards\n\
+                     {} · {} · {} — sync, privacy & account deletion",
+                    m("login"),
+                    m("np"), m("recent"), m("profile"),
+                    m("top artists"), m("wk"), m("gwk"),
+                    m("chart albums"), m("year"), m("persona"),
+                    m("server artists"), m("server awards"),
+                    m("update"), m("privacy"), m("remove"),
+                ),
+                "Slash commands + text prefix , (e.g. ,np, ,w, ,ta, ,c 4x4 month) · Pick a category below",
             ),
         };
         let options = [
@@ -3008,8 +3049,14 @@ impl Bot {
             placeholder: Some("Browse command categories…".into()),
             required: None,
         });
+        let embed = EmbedBuilder::new()
+            .color(COLOR)
+            .title(title)
+            .description(desc)
+            .footer(EmbedFooterBuilder::new(footer_text))
+            .build();
         Out {
-            embed: reply(desc),
+            embed,
             components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
             files: Vec::new(),
             reexport_owner: None,
@@ -4256,7 +4303,7 @@ pub(crate) mod tests {
         let dm = Ctx { received: Instant::now(), discord_id: 410, guild: None, name: "DM user".into() };
         let server = Ctx { received: Instant::now(), discord_id: 410, guild: Some(411), name: "Server user".into() };
         assert_eq!(bot.prefix(None), DEFAULT_PREFIX);
-        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Help { category: None }).await.embed.description.unwrap().contains("**Commands**"));
+        assert_eq!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Help { category: None }).await.embed.title.as_deref(), Some("Commands"));
         assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("only work in servers"));
         assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("/admin prefix"));
         assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("only works in servers"));

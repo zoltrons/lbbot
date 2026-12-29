@@ -3,7 +3,7 @@
 //! Troi/Weekly Jams playlists, LB Radio, and official Year in Music stats.
 
 use anyhow::Result;
-use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder, ImageSource};
+use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder, ImageSource};
 
 use crate::{
     bot::{ARCHIVE_COLOR, Bot, COLOR, Ctx, Out, bold_count, count, escape, link_text, num, reply},
@@ -132,7 +132,8 @@ impl Bot {
         });
         let mut e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Fresh releases (±{days}d) · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("New releases ({days}d window) · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("{} from your artists on ListenBrainz", count(releases.len(), "release"))));
         if let Some(url) = cover
@@ -164,11 +165,12 @@ impl Bot {
         let lines = rows.iter().take(15).map(|r| {
             let bar = bar(r.artist_count, max_artists);
             let plays = if r.listen_count > 0 { format!(" · {}", count(r.listen_count, "play")) } else { String::new() };
-            format!("{} **{}** `{bar}` {} ({:.1}%){plays}", country_flag(&r.country), country_label(&r.country), count(r.artist_count, "artist"), crate::fun::percent(r.artist_count as f64, total as f64))
+            format!("`{bar}` {} **{}** · {} ({:.1}%){plays}", country_flag(&r.country), country_label(&r.country), count(r.artist_count, "artist"), crate::fun::percent(r.artist_count as f64, total as f64))
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Artist map ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("Artist map ({label}) · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("{} mapped across {} {} · ListenBrainz", count(total, "artist"), rows.len(), if rows.len() == 1 { "country" } else { "countries" })))
             .build();
@@ -213,9 +215,10 @@ impl Bot {
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Recommendations · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("Recommendations · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("ListenBrainz · Unplayed recordings first · Plays and loves from {}’s index", caller.lb_name)))
+            .footer(EmbedFooterBuilder::new(format!("Recommended by ListenBrainz · Unplayed songs first · Uses {}'s plays & loves", caller.lb_name)))
             .build();
         Ok(e.into())
     }
@@ -246,7 +249,8 @@ impl Bot {
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Made for {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("Playlists for {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new("ListenBrainz Weekly Jams, Exploration & Daily Jams"))
             .build();
@@ -268,12 +272,12 @@ impl Bot {
             let note = radio.feedback.first().map(|s| format!("\n{}", escape(&crate::draw::clip(s, 300)))).unwrap_or_default();
             return Ok(reply(format!("LB Radio returned no tracks for `{}`.{note}", escape(&crate::draw::clip(prompt, 120)))).into());
         }
-        let mut footer = format!("LB Radio ({mode_label}) · {}", count(radio.tracks.len(), "track"));
+        let mut footer = format!("ListenBrainz Radio · {mode_label} mode · {}", count(radio.tracks.len(), "track"));
         let context = if let Some(user) = caller {
             let ids: Vec<_> = radio.tracks.iter().take(15).filter_map(|r| r.2.as_deref()).collect();
             let data = self.db().recording_context(user, &ids).await?;
             if data.values().any(|&(n, score)| n > 0 || score == 1) {
-                footer.push_str(&format!(" · Exact recording matches for {}", user.lb_name));
+                footer.push_str(&format!(" · Play counts & loves from {}'s library", user.lb_name));
             }
             data
         } else { Default::default() };
@@ -395,7 +399,8 @@ impl Bot {
         }
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Year in Music {y} · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("Year in Music {y} · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(if lines.is_empty() { "No Year in Music summary available.".into() } else { lines.join("\n") })
             .footer(EmbedFooterBuilder::new("Official ListenBrainz Year in Music stats"))
             .build();
@@ -428,7 +433,8 @@ impl Bot {
         });
         let mut e = EmbedBuilder::new()
             .color(COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Trending {plural} ({label}) · ListenBrainz")).url("https://listenbrainz.org/explore/"))
+            .title(format!("Trending {plural} ({label})"))
+            .url("https://listenbrainz.org/explore/")
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("{} across the top {} {plural} · ListenBrainz", count(rows.iter().map(|r| r.listens).sum::<i64>(), "play"), rows.len())));
         if let Some(url) = cover
@@ -522,7 +528,8 @@ impl Bot {
         };
         let mut e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Top listeners ({label}) · {heading}")).url(crate::lb::page_url(page_kind, &mbid)))
+            .title(format!("Top listeners ({label}) · {heading}"))
+            .url(crate::lb::page_url(page_kind, &mbid))
             .description(numbered(lines))
             .footer(EmbedFooterBuilder::new(footer));
         if let Some(url) = stats.cover.as_deref()
@@ -553,13 +560,14 @@ impl Bot {
         let total: i64 = rows.iter().map(|r| r.1).sum();
         let lines = rows.iter().take(15).map(|(genre, plays)| {
             let bar = bar(*plays, max_plays);
-            format!("**{}** `{bar}` {} · {:.1}%", escape(&crate::draw::clip(genre, 40)), count(*plays, "play"), crate::fun::percent(*plays as f64, total as f64))
+            format!("`{bar}` **{}** · {} · {:.1}%", escape(&crate::draw::clip(genre, 40)), count(*plays, "play"), crate::fun::percent(*plays as f64, total as f64))
         });
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Top genres ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("Top genres ({label}) · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} · Share of genre assignments · A play can have multiple genres", count(rows.len(), "genre"))))
+            .footer(EmbedFooterBuilder::new(format!("{} · Percentages can overlap because songs can have multiple genres", count(rows.len(), "genre"))))
             .build();
         Ok(e.into())
     }
@@ -597,7 +605,8 @@ impl Bot {
         let footer = format!("{} with release years · Peak year {} ({})", count(total, "play"), peak_year.0, count(peak_year.1, "play"));
         let e = EmbedBuilder::new()
             .color(ARCHIVE_COLOR)
-            .author(EmbedAuthorBuilder::new(format!("Eras ({label}) · {display}")).url(crate::lb::profile_url(&lb_name)))
+            .title(format!("Music by decade ({label}) · {display}"))
+            .url(crate::lb::profile_url(&lb_name))
             .description(lines.collect::<Vec<_>>().join("\n"))
             .footer(EmbedFooterBuilder::new(footer))
             .build();
