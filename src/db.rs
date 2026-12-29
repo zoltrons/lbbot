@@ -1475,6 +1475,30 @@ impl Db {
         ).bind(user_id).bind(recording_mbid).fetch_optional(&self.0).await?)
     }
 
+    /// Upserts (`1` = love, `-1` = hate) or removes (`0`) a single recording's feedback in the local cache.
+    pub async fn set_feedback(&self, user_id: i32, recording_mbid: &str, score: i16, created: i64) -> Result<()> {
+        if score == 0 {
+            sqlx::query("DELETE FROM user_feedback WHERE user_id = $1 AND recording = $2::uuid")
+                .bind(user_id)
+                .bind(recording_mbid)
+                .execute(&self.0)
+                .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO user_feedback (user_id, recording, score, created)
+                 VALUES ($1, $2::uuid, $3, $4)
+                 ON CONFLICT (user_id, recording) DO UPDATE SET score = EXCLUDED.score, created = EXCLUDED.created",
+            )
+            .bind(user_id)
+            .bind(recording_mbid)
+            .bind(score)
+            .bind(created)
+            .execute(&self.0)
+            .await?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub async fn finish_index(&self, user_id: i32) -> Result<()> {
         let mut tx = self.0.begin().await?;

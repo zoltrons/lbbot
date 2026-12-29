@@ -7,7 +7,7 @@ use anyhow::Result;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use twilight_model::{
     channel::message::{
-        Component, Embed,
+        Component, Embed, EmojiReactionType,
         component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
         embed::EmbedField,
     },
@@ -123,6 +123,48 @@ pub(crate) fn np_wk_button(artist_id: i32) -> Component {
 /// Parses `npwk:{artist_id}`.
 pub(crate) fn parse_np_wk(id: &str) -> Option<i32> {
     id.strip_prefix("npwk:")?.parse().ok()
+}
+
+/// Love / Hate button row placed below the `,np` card container (Components V2 top-level Action Row).
+/// Highlights the active button (`Success` for loved, `Danger` for hated) and uses `Secondary` when neutral.
+pub(crate) fn np_feedback_row(owner: i64, recording_mbid: &str, active: Option<i16>) -> Component {
+    let love = Component::Button(Button {
+        custom_id: Some(format!("npfb:l:{owner}:{recording_mbid}")),
+        disabled: false,
+        emoji: Some(EmojiReactionType::Unicode { name: "❤️".into() }),
+        id: None,
+        label: Some("Love".into()),
+        sku_id: None,
+        style: if active == Some(1) { ButtonStyle::Success } else { ButtonStyle::Secondary },
+        url: None,
+    });
+    let hate = Component::Button(Button {
+        custom_id: Some(format!("npfb:h:{owner}:{recording_mbid}")),
+        disabled: false,
+        emoji: Some(EmojiReactionType::Unicode { name: "💔".into() }),
+        id: None,
+        label: Some("Hate".into()),
+        sku_id: None,
+        style: if active == Some(-1) { ButtonStyle::Danger } else { ButtonStyle::Secondary },
+        url: None,
+    });
+    Component::ActionRow(ActionRow { components: vec![love, hate], id: None })
+}
+
+/// Parses `npfb:{l|h}:{owner}:{recording_mbid}` into `(score, owner_discord_id, recording_mbid)`.
+pub(crate) fn parse_np_feedback(id: &str) -> Option<(i8, i64, &str)> {
+    let mut parts = id.strip_prefix("npfb:")?.splitn(3, ':');
+    let score = match parts.next()? {
+        "l" => 1,
+        "h" => -1,
+        _ => return None,
+    };
+    let owner: i64 = parts.next()?.parse().ok()?;
+    let rec = parts.next()?;
+    if crate::names::uuid(&serde_json::Value::String(rec.to_owned())).is_none() {
+        return None;
+    }
+    Some((score, owner, rec))
 }
 
 pub(crate) fn parse_server_sort(arg: &str) -> (crate::db::ServerSort, String) {
@@ -308,6 +350,7 @@ impl Bot {
         Ok(Out {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
+            below: Vec::new(),
             files: Vec::new(),
             reexport_owner: None,
         })
@@ -408,7 +451,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_art(embed, art), components, files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_art(embed, art), components, below: Vec::new(), files: Vec::new(), reexport_owner: None }
             .with_reexport(ctx.discord_id, true, user))
     }
 
@@ -641,7 +684,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_note(e, user.indexing_note()), components, files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_note(e, user.indexing_note()), components, below: Vec::new(), files: Vec::new(), reexport_owner: None }
             .with_reexport(owner_discord, target_guild.is_none(), user))
     }
 
@@ -1020,7 +1063,7 @@ impl Bot {
             e = e.thumbnail(url);
         }
         let menu = profile_menu(ctx.discord_id, &target_id.map_or_else(String::new, |id| format!("<@{id}>")), days);
-        Ok(Out { embed: with_note(e.build(), user.indexing_note()), components: vec![menu], files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_note(e.build(), user.indexing_note()), components: vec![menu], below: Vec::new(), files: Vec::new(), reexport_owner: None }
             .with_reexport(ctx.discord_id, target_guild.is_none(), &user))
     }
 
@@ -1066,7 +1109,7 @@ impl Bot {
             e = e.field(top_field(kind, label, lines, "No ListenBrainz stats for this period right now."));
         }
         let menu = profile_menu(ctx.discord_id, lb_name, days);
-        Ok(Out { embed: with_note(e.build(), Some(OUTSIDER_STATS_NOTE)), components: vec![menu], files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: with_note(e.build(), Some(OUTSIDER_STATS_NOTE)), components: vec![menu], below: Vec::new(), files: Vec::new(), reexport_owner: None })
     }
 
     /// Resolves missing metadata on a single pinned recording (e.g. merged recording, LB-1461) before formatting.
@@ -1239,7 +1282,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: e, components, files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: e, components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
     }
 
     /// `,crownleaderboard` / `,clb` — server members ranked by crown count.
@@ -1303,7 +1346,7 @@ impl Bot {
             let e = embed(format!("Top {} in {server} (all time{sort_suffix})", kind_word(kind)), numbered(lines))
                 .footer(EmbedFooterBuilder::new("Average plays per listener shown when 2+ people listened")).build();
             let components = if rows.is_empty() { Vec::new() } else { buttons };
-            return Ok(Out { embed: e, components, files: Vec::new(), reexport_owner: None });
+            return Ok(Out { embed: e, components, below: Vec::new(), files: Vec::new(), reexport_owner: None });
         }
 
         // Windowed period: decode recent chunks per active member, then resolve metadata ONCE for the whole server.
@@ -1434,7 +1477,7 @@ impl Bot {
             .footer(EmbedFooterBuilder::new(format!("{} active members · Avg shown when 2+ people listened", members.len())))
             .build();
         let components = if shown.is_empty() { Vec::new() } else { buttons };
-        Ok(Out { embed: e, components, files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: e, components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
     }
 
     /// `,members` — server members ranked by total listens (or plays in a period).
@@ -1639,6 +1682,20 @@ mod tests {
     fn custom_ids_roundtrip() {
         assert_eq!(parse_np_wk("npwk:42"), Some(42));
         assert_eq!(parse_np_wk("other:42"), None);
+        let rec = "9f24c0f7-a644-4074-8fbd-a1dba03de129";
+        assert_eq!(parse_np_feedback(&format!("npfb:l:42:{rec}")), Some((1, 42, rec)));
+        assert_eq!(parse_np_feedback(&format!("npfb:h:0:{rec}")), Some((-1, 0, rec)));
+        assert_eq!(parse_np_feedback(&format!("npfb:x:42:{rec}")), None);
+        assert_eq!(parse_np_feedback("npfb:l:42:not-a-uuid"), None);
+        assert_eq!(parse_np_feedback("other:l:42:9f24c0f7-a644-4074-8fbd-a1dba03de129"), None);
+        let Component::ActionRow(row) = np_feedback_row(42, rec, Some(1)) else { panic!("expected row") };
+        assert_eq!(row.components.len(), 2);
+        let Component::Button(love) = &row.components[0] else { panic!("expected love button") };
+        let Component::Button(hate) = &row.components[1] else { panic!("expected hate button") };
+        assert_eq!(love.style, ButtonStyle::Success);
+        assert_eq!(hate.style, ButtonStyle::Secondary);
+        assert!(love.custom_id.as_deref().unwrap().len() <= 100);
+        assert!(hate.custom_id.as_deref().unwrap().len() <= 100);
         assert_eq!(parse_wk_button("wkp:99:a:0:123:2:1"), Some((99, Kind::Artist, false, 123, 2)));
         assert_eq!(parse_wk_button("wkp:99:t:1:55:0:0"), Some((99, Kind::Track, true, 55, 0)));
         assert_eq!(parse_top_button("top:99:7:l:30:3:2"), Some((99, 7, Kind::Album, 30, 3)));

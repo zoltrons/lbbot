@@ -721,6 +721,7 @@ impl Lb {
                 && let Ok(mut built) = cloned.build()
                 && !built.url().path().starts_with("/1/export")
                 && !built.url().path().starts_with("/1/validate-token")
+                && !built.url().path().starts_with("/1/feedback/recording-feedback")
                 && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Token {}", self.service_token))
             {
                 fell_back = true;
@@ -1179,6 +1180,19 @@ impl Lb {
         }
         let body = self.json(self.with_auth(self.http.get(url), None), Prio::Command).await?;
         Ok(body["feedback"].as_array().into_iter().flatten().map(parse_feedback_item).collect())
+    }
+
+    /// Submits ListenBrainz recording feedback (`1` = love, `-1` = hate, `0` = remove) using the user's token.
+    /// Returns `Ok(false)` if ListenBrainz rejected the token with `401 Unauthorized`.
+    pub async fn submit_feedback(&self, token: &str, recording_mbid: &str, score: i8) -> Result<bool> {
+        let req = self
+            .req(Method::POST, &["1", "feedback", "recording-feedback"], Some(token))
+            .json(&serde_json::json!({ "recording_mbid": recording_mbid, "score": score }));
+        match self.json(req, Prio::Command).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(|r| r.status() == Some(StatusCode::UNAUTHORIZED)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// All public love/hate feedback `(recording_mbid, score, created)` for a user, paginated without track metadata.
@@ -2817,6 +2831,45 @@ pub(crate) mod tests {
         let headers = server.await??;
         assert!(headers[1].contains("application/json"), "POST /1/export/ accept: {:?}", headers[1]);
         assert!(headers[2].contains("application/zip"), "download accept: {:?}", headers[2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_feedback_posts_with_user_token_and_never_falls_back_on_401() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), "svc-tok".into());
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in [(200u16, r#"{"status":"ok"}"#), (401u16, r#"{"error":"invalid token"}"#)] {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await?;
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                sock.write_all(format!(
+                    "HTTP/1.1 {status} X\r\nx-ratelimit-remaining: 20\r\nx-ratelimit-reset-in: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await?;
+            }
+            anyhow::Ok(seen)
+        });
+        let rec = "9f24c0f7-a644-4074-8fbd-a1dba03de129";
+        let user_tok = zeroize::Zeroizing::new("user-fb-tok".to_owned());
+        let (res, rejected) = super::with_user_token(user_tok, async {
+            let a = lb.submit_feedback("user-fb-tok", rec, 1).await?;
+            let b = lb.submit_feedback("user-fb-tok", rec, -1).await?;
+            anyhow::Ok((a, b))
+        }).await;
+        let (ok, unauth) = res?;
+        assert!(ok);
+        assert!(!unauth, "401 must return Ok(false) instead of falling back to service token");
+        assert!(!rejected, "explicit user-token feedback must not trigger service-token fallback");
+        let seen = server.await??;
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with("POST /1/feedback/recording-feedback "));
+        assert!(seen[0].contains("authorization: Token user-fb-tok") || seen[0].contains("Authorization: Token user-fb-tok"));
+        assert!(seen[0].contains(rec) && seen[0].contains("\"score\":1"));
+        assert!(seen[1].contains("\"score\":-1"));
         Ok(())
     }
 }

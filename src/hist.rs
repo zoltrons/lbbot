@@ -865,7 +865,7 @@ impl Bot {
             .footer(EmbedFooterBuilder::new(footer))
             .build();
         let components = if pages > 1 { vec![page_buttons(owner_discord, today, page, pages, target_uid)] } else { Vec::new() };
-        Ok(Out { embed: with_note(embed, note), components, files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: with_note(embed, note), components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
     }
 
     async fn streak(&self, h: &Hist) -> Result<EmbedBuilder> {
@@ -1169,7 +1169,7 @@ pub(crate) fn picture(file: &str, png: Vec<u8>, footer: String, note: Option<&st
     if let Ok(img) = ImageSource::attachment(file) {
         embed = embed.image(img);
     }
-    Out { embed: with_note(embed.build(), note), components: Vec::new(), files: vec![Attachment::from_bytes(file.into(), png, 0)], reexport_owner: None }
+    Out { embed: with_note(embed.build(), note), components: Vec::new(), below: Vec::new(), files: vec![Attachment::from_bytes(file.into(), png, 0)], reexport_owner: None }
 }
 
 pub(crate) fn embed(title: String, desc: String) -> EmbedBuilder {

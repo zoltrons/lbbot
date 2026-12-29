@@ -203,6 +203,8 @@ const DIRECT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) struct Out {
     pub embed: Embed,
     pub components: Vec<Component>,
+    /// Top-level Components V2 rows placed directly below the card `Container`.
+    pub below: Vec<Component>,
     pub files: Vec<twilight_model::http::attachment::Attachment>,
     /// Discord id of the caller when this card shows their own `REEXPORT_NOTE`, enabling a one-click Re-sync button.
     pub reexport_owner: Option<i64>,
@@ -210,13 +212,15 @@ pub(crate) struct Out {
 
 impl From<Embed> for Out {
     fn from(embed: Embed) -> Self {
-        Self { embed, components: Vec::new(), files: Vec::new(), reexport_owner: None }
+        Self { embed, components: Vec::new(), below: Vec::new(), files: Vec::new(), reexport_owner: None }
     }
 }
 
 impl Out {
     pub(crate) fn card(&self) -> Vec<Component> {
-        card_with_reexport(&self.embed, &self.components, self.reexport_owner)
+        let mut out = card_with_reexport(&self.embed, &self.components, self.reexport_owner);
+        out.extend(self.below.iter().cloned());
+        out
     }
 
     /// Marks this card as showing the caller's own drifted history so `card()` renders the drift note as an
@@ -262,7 +266,29 @@ pub(crate) fn login_first() -> Out {
         style: ButtonStyle::Primary,
         url: None,
     });
-    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], files: Vec::new(), reexport_owner: None }
+    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), files: Vec::new(), reexport_owner: None }
+}
+
+/// Ephemeral prompt when a user presses Love/Hate without a valid stored ListenBrainz token.
+fn token_needed_for_feedback(revoked: bool) -> Out {
+    let text = if revoked {
+        "Your saved ListenBrainz token was rejected or revoked. Save a new **User token** with `/login` to love or hate tracks."
+    } else {
+        "Save your ListenBrainz **User token** with `/login` (keeping it encrypted) to love or hate tracks from Discord."
+    };
+    let embed = reply(text);
+    let token = get_token_button();
+    let button = Component::Button(Button {
+        custom_id: Some(LOGIN_BUTTON.into()),
+        disabled: false,
+        emoji: None,
+        id: None,
+        label: Some("Save ListenBrainz token".into()),
+        sku_id: None,
+        style: ButtonStyle::Primary,
+        url: None,
+    });
+    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), files: Vec::new(), reexport_owner: None }
 }
 
 /// One-click Re-sync button placed as a Components V2 `Section` accessory on the owner's own drifted cards.
@@ -1377,6 +1403,9 @@ impl Bot {
             ).await?;
             return Ok(());
         }
+        if let Some((score, owner, recording)) = crate::social::parse_np_feedback(&data.custom_id) {
+            return Box::pin(self.np_feedback_press(i, ctx, score, owner, recording)).await;
+        }
         if let Some((owner, kind, global, entity_id, page)) = crate::social::parse_wk_button(&data.custom_id) {
             return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.wk_press(ctx, kind, global, entity_id, page))).await;
         }
@@ -1422,6 +1451,81 @@ impl Bot {
             return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.overview_turn(ctx, today, page, target_uid))).await;
         }
         self.ephemeral(i, "This button or menu is outdated. Please run the command again.").await
+    }
+
+    async fn np_feedback_press(&self, i: &Interaction, ctx: &Ctx, clicked_score: i8, owner: i64, recording: &str) -> Result<()> {
+        let Some(user) = self.db().user_by_discord(ctx.discord_id).await? else {
+            return self.ephemeral_out(i, &login_first()).await;
+        };
+        let token = match self.db().token_for_discord(&user, ctx.discord_id) {
+            Ok(Some(tok)) => tok,
+            Ok(None) => return self.ephemeral_out(i, &token_needed_for_feedback(false)).await,
+            Err(e) => {
+                tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't decrypt stored user token");
+                return self.ephemeral_out(i, &token_needed_for_feedback(false)).await;
+            }
+        };
+        let client = self.http.interaction(self.app_id);
+        let is_own_card = owner != 0 && owner == ctx.discord_id && i.message.is_some();
+        if is_own_card {
+            let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+            client.create_response(i.id, &i.token, &resp).await?;
+        } else {
+            self.defer(i.id, &i.token, true).await?;
+        }
+        let current = self.db().stored_feedback(user.id, recording).await.ok().flatten();
+        let new_score = if current == Some(i16::from(clicked_score)) { 0 } else { clicked_score };
+        let send_ephemeral = |out: &Out| {
+            let cards = out.card();
+            async move {
+                let client = self.http.interaction(self.app_id);
+                if is_own_card {
+                    crate::card::send::<twilight_model::channel::Message>(
+                        &self.http,
+                        client.create_followup(&i.token).flags(MessageFlags::EPHEMERAL | V2).components(&cards),
+                    ).await?;
+                } else {
+                    crate::card::send::<twilight_model::channel::Message>(
+                        &self.http,
+                        client.update_response(&i.token).flags(V2).components(Some(&cards)),
+                    ).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+        };
+        match self.ingest.lb.submit_feedback(&token, recording, new_score).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(user_id = user.id, "clearing revoked ListenBrainz user token after 401 on feedback");
+                let defer = self.ingest.is_importing(user.id);
+                if let Err(e) = self.db().clear_stored_token(user.id, defer).await {
+                    tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't clear revoked user token");
+                } else if defer && !self.ingest.is_importing(user.id) {
+                    let _ = self.db().clear_stored_token(user.id, false).await;
+                }
+                return send_ephemeral(&token_needed_for_feedback(true)).await;
+            }
+            Err(e) => return send_ephemeral(&failed(e)).await,
+        }
+        if let Err(e) = self.db().set_feedback(user.id, recording, i16::from(new_score), crate::hist::now()).await {
+            tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't cache submitted feedback");
+        }
+        if is_own_card {
+            let mut updated = i.message.as_ref().unwrap().components.clone();
+            update_np_card_feedback(&mut updated, owner, recording, new_score);
+            crate::card::send::<twilight_model::channel::Message>(
+                &self.http,
+                client.update_response(&i.token).flags(V2).components(Some(&updated)),
+            ).await?;
+        } else {
+            let msg = match new_score {
+                1 => "❤️ Loved this track on ListenBrainz.",
+                -1 => "💔 Hated this track on ListenBrainz.",
+                _ => "Removed your feedback for this track on ListenBrainz.",
+            };
+            send_ephemeral(&reply(msg).into()).await?;
+        }
+        Ok(())
     }
 
     async fn reexport_press(&self, i: &Interaction, ctx: &Ctx, source: &str, owner: i64) -> Result<()> {
@@ -2001,12 +2105,13 @@ impl Bot {
         };
         let (plays, artist_id, (art, accent)) = tokio::join!(plays, artist_id_fut, art);
         let recording = crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone());
-        let badge = match (&user, recording.as_deref()) {
-            (Some(u), Some(rec)) => match self.db().stored_feedback(u.id, rec).await.ok().flatten() {
-                Some(1) => " ❤️",
-                Some(-1) => " 💔",
-                _ => "",
-            },
+        let feedback = match (&user, recording.as_deref()) {
+            (Some(u), Some(rec)) => self.db().stored_feedback(u.id, rec).await.ok().flatten(),
+            _ => None,
+        };
+        let badge = match feedback {
+            Some(1) => " ❤️",
+            Some(-1) => " 💔",
             _ => "",
         };
         // A relink reuses the user ID. Validate after reading counts and feedback.
@@ -2043,7 +2148,12 @@ impl Bot {
                 }
             }));
         let components = artist_id.ok().flatten().map(|id| vec![crate::social::np_wk_button(id)]).unwrap_or_default();
-        Ok(Out { embed: with_art(embed, art), components, files: Vec::new(), reexport_owner: None })
+        let card_owner = if user.is_some() { target.unwrap_or(ctx.discord_id) } else { 0 };
+        let below = recording
+            .as_deref()
+            .map(|rec| vec![crate::social::np_feedback_row(card_owner, rec, feedback)])
+            .unwrap_or_default();
+        Ok(Out { embed: with_art(embed, art), components, below, files: Vec::new(), reexport_owner: None })
     }
 
     /// The card's accent: its cover's colour when a chart already holds that image, else `COLOR`. Never
@@ -2180,6 +2290,7 @@ impl Bot {
                     Out {
                         embed: reply(text),
                         components: vec![reexport_update_row(ctx.discord_id, true)],
+                        below: Vec::new(),
                         files: Vec::new(),
                         reexport_owner: None,
                     }
@@ -2258,7 +2369,7 @@ impl Bot {
         };
         let embed = reply(format!("{} · **{}** in total. {status}{}", count(n, "new listen"), num(stored.listens), stored.uncounted_note()));
         let components = if show_reexport_btn { vec![reexport_update_row(ctx.discord_id, no_token)] } else { Vec::new() };
-        Ok(Out { embed, components, files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed, components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
     }
 
     async fn wk_cmd(&self, ctx: &Ctx, user: &crate::db::User, kind: Kind, global: bool, query: Option<String>) -> Result<Out> {
@@ -2353,7 +2464,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_art(embed, art), components, files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_art(embed, art), components, below: Vec::new(), files: Vec::new(), reexport_owner: None }
             .with_reexport(ctx.discord_id, true, user))
     }
 
@@ -2792,6 +2903,7 @@ fn remove_confirm_card(owner: i64) -> Out {
     Out {
         embed,
         components: vec![Component::ActionRow(ActionRow { components: vec![confirm, cancel], id: None })],
+        below: Vec::new(),
         files: Vec::new(),
         reexport_owner: None,
     }
@@ -2931,6 +3043,7 @@ impl Bot {
         Out {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: buttons, id: None })],
+            below: Vec::new(),
             files: Vec::new(),
             reexport_owner: None,
         }
@@ -3074,9 +3187,61 @@ impl Bot {
         Out {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
+            below: Vec::new(),
             files: Vec::new(),
             reexport_owner: None,
         }
+    }
+}
+
+/// Updates an existing `,np` message's Components V2 payload in place after the card owner toggles Love/Hate:
+/// updates the `❤️`/`💔` badge on the track line inside the `Container` and the active button style below it.
+fn update_np_card_feedback(components: &mut [Component], owner: i64, recording: &str, new_score: i8) {
+    let badge = match new_score {
+        1 => " ❤️",
+        -1 => " 💔",
+        _ => "",
+    };
+    if let Some(Component::Container(container)) = components.first_mut() {
+        let mut updated_badge = false;
+        let patch_text = |td: &mut TextDisplay, done: &mut bool| {
+            if *done {
+                return;
+            }
+            let mut lines: Vec<String> = td.content.lines().map(str::to_owned).collect();
+            if let Some(line) = lines.iter_mut().find(|l| !l.starts_with("-# ") && !l.trim().is_empty()) {
+                let stripped = line.strip_suffix(" ❤️").or_else(|| line.strip_suffix(" 💔")).unwrap_or(line.as_str());
+                *line = format!("{stripped}{badge}");
+                td.content = lines.join("\n");
+                *done = true;
+            }
+        };
+        for child in &mut container.components {
+            match child {
+                Component::Section(sec) => {
+                    for td in &mut sec.components {
+                        if let Component::TextDisplay(t) = td {
+                            patch_text(t, &mut updated_badge);
+                        }
+                    }
+                }
+                Component::TextDisplay(t) => patch_text(t, &mut updated_badge),
+                _ => {}
+            }
+            if updated_badge {
+                break;
+            }
+        }
+    }
+    let active = (new_score != 0).then_some(i16::from(new_score));
+    let replacement = crate::social::np_feedback_row(owner, recording, active);
+    if let Some(row) = components.iter_mut().skip(1).find(|c| {
+        matches!(
+            c,
+            Component::ActionRow(r) if r.components.iter().any(|b| matches!(b, Component::Button(btn) if btn.custom_id.as_deref().is_some_and(|id| id.starts_with("npfb:"))))
+        )
+    }) {
+        *row = replacement;
     }
 }
 
@@ -4636,5 +4801,62 @@ pub(crate) mod tests {
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/target/cards-live.json"), serde_json::to_string(&cards)?)?;
         bot.db().delete_user(id).await?;
         Ok(())
+    }
+
+    #[test]
+    fn np_feedback_buttons_render_below_card_and_toggle_in_place() {
+        let rec = "9f24c0f7-a644-4074-8fbd-a1dba03de129";
+        let owner = 42_i64;
+        let embed = EmbedBuilder::new()
+            .color(COLOR)
+            .author(EmbedAuthorBuilder::new("Now playing · zoltrons").url("https://listenbrainz.org/user/zoltrons/"))
+            .description("**[Paranoid Android](https://listenbrainz.org/track/x/)**\n**Radiohead** · *OK Computer*\n-# Played <t:1764288000:R>")
+            .footer(EmbedFooterBuilder::new("100 artist plays · 20 album plays · 5 track plays"))
+            .thumbnail(twilight_util::builder::embed::ImageSource::url("https://coverartarchive.org/release/76df3287-6cda-33eb-8e9a-044b5e15ffdd/829521842-250.jpg").unwrap())
+            .build();
+        let out = Out {
+            embed,
+            components: vec![crate::social::np_wk_button(7)],
+            below: vec![crate::social::np_feedback_row(owner, rec, None)],
+            files: Vec::new(),
+            reexport_owner: None,
+        };
+        let mut components = out.card();
+        assert_eq!(components.len(), 2, "card Container followed by top-level ActionRow below it");
+        assert!(matches!(components[0], Component::Container(_)));
+        assert!(matches!(components[1], Component::ActionRow(_)));
+        twilight_validate::message::components(&components, true).unwrap();
+
+        let track_text = |comps: &[Component]| -> String {
+            let Component::Container(c) = &comps[0] else { panic!("expected container") };
+            let Component::Section(s) = &c.components[0] else { panic!("expected section") };
+            let Component::TextDisplay(t) = &s.components[0] else { panic!("expected text") };
+            t.content.clone()
+        };
+        let styles = |comps: &[Component]| -> (ButtonStyle, ButtonStyle) {
+            let Component::ActionRow(r) = &comps[1] else { panic!("expected action row below card") };
+            let Component::Button(love) = &r.components[0] else { panic!("expected love button") };
+            let Component::Button(hate) = &r.components[1] else { panic!("expected hate button") };
+            (love.style, hate.style)
+        };
+
+        assert_eq!(styles(&components), (ButtonStyle::Secondary, ButtonStyle::Secondary));
+
+        update_np_card_feedback(&mut components, owner, rec, 1);
+        assert!(track_text(&components).contains("**[Paranoid Android](https://listenbrainz.org/track/x/)** ❤️"));
+        assert_eq!(styles(&components), (ButtonStyle::Success, ButtonStyle::Secondary));
+        twilight_validate::message::components(&components, true).unwrap();
+
+        update_np_card_feedback(&mut components, owner, rec, -1);
+        let text = track_text(&components);
+        assert!(text.contains("**[Paranoid Android](https://listenbrainz.org/track/x/)** 💔") && !text.contains("❤️"));
+        assert_eq!(styles(&components), (ButtonStyle::Secondary, ButtonStyle::Danger));
+        twilight_validate::message::components(&components, true).unwrap();
+
+        update_np_card_feedback(&mut components, owner, rec, 0);
+        let text = track_text(&components);
+        assert!(!text.contains("❤️") && !text.contains("💔"));
+        assert_eq!(styles(&components), (ButtonStyle::Secondary, ButtonStyle::Secondary));
+        twilight_validate::message::components(&components, true).unwrap();
     }
 }

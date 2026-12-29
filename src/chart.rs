@@ -458,7 +458,7 @@ fn cell(images: u32) -> u32 {
 impl Bot {
     /// Draws a chart, or explains why it can't; both come with the Edit button.
     pub(crate) async fn chart(&self, ctx: &Ctx, c: &Chart) -> Result<Out> {
-        let with_edit = |embed: Embed| Out { embed, components: vec![edit_button(ctx.discord_id, c)], files: Vec::new(), reexport_owner: None };
+        let with_edit = |embed: Embed| Out { embed, components: vec![edit_button(ctx.discord_id, c)], below: Vec::new(), files: Vec::new(), reexport_owner: None };
         if let Some(why) = c.invalid() {
             return Ok(with_edit(reply(why)));
         }
