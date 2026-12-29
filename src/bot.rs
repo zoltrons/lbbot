@@ -2172,19 +2172,35 @@ impl Bot {
                 _ => None,
             })
         };
-        let recording = crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone());
+        let initial_recording = crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone());
         let art = async {
             let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()).await;
             let accent = self.accent_color(&art);
             (art, accent)
         };
         let links_fut = async {
-            match recording.as_deref() {
+            if mapping["url_rels"].is_array() {
+                let links = crate::platforms::extract_recording_links(&mapping);
+                if let Some(rec) = initial_recording.as_deref() {
+                    self.links_cache.insert(rec.to_owned(), links.clone());
+                }
+                return links;
+            }
+            match initial_recording.as_deref() {
                 Some(rec) => self.recording_links(rec).await,
                 None => Vec::new(),
             }
         };
-        let (plays, artist_id, (art, accent), rec_links) = tokio::join!(plays, artist_id_fut, art, links_fut);
+        let (plays, artist_id, (art, accent), mut rec_links) = tokio::join!(plays, artist_id_fut, art, links_fut);
+        // `playing-now` from Spotify/YouTube Music often omits `recording_mbid`, while `self.art` already
+        // resolves it via DB or `/1/metadata/lookup/` and puts it in `art.url`.
+        let recording = initial_recording.clone().or_else(|| track_url_mbid(art.url.as_deref()));
+        if !mapping["url_rels"].is_array()
+            && initial_recording.is_none()
+            && let Some(rec) = recording.as_deref()
+        {
+            rec_links = self.recording_links(rec).await;
+        }
         let feedback = match (&user, recording.as_deref()) {
             (Some(u), Some(rec)) => self.db().stored_feedback(u.id, rec).await.ok().flatten(),
             _ => None,
@@ -2914,6 +2930,12 @@ fn np_track_url<'a>(art_url: Option<&'a str>, origin_url: Option<&'a str>) -> Op
         Some(u) if !u.starts_with("https://listenbrainz.org/search/") => Some(u),
         fallback => origin_url.or(fallback),
     }
+}
+
+/// Extracts a canonical recording MBID from a ListenBrainz track URL (`https://listenbrainz.org/track/{mbid}/`).
+fn track_url_mbid(url: Option<&str>) -> Option<String> {
+    let id = url?.strip_prefix("https://listenbrainz.org/track/")?.trim_end_matches('/');
+    crate::names::uuid(&Value::String(id.to_owned()))
 }
 
 fn np_details(t: &crate::lb::TrackMetadata, recording: Option<&str>, played_at: Option<i64>) -> String {
@@ -4161,6 +4183,11 @@ pub(crate) mod tests {
             np_track_url(Some("https://listenbrainz.org/track/abc/"), Some("https://youtu.be/x")),
             Some("https://listenbrainz.org/track/abc/"),
         );
+        assert_eq!(
+            track_url_mbid(Some("https://listenbrainz.org/track/b895769a-59f5-49c1-b4a1-efedc2257146/")).as_deref(),
+            Some("b895769a-59f5-49c1-b4a1-efedc2257146"),
+        );
+        assert_eq!(track_url_mbid(Some("https://listenbrainz.org/search/?search_term=foo")), None);
         assert_eq!(
             np_track_url(Some("https://listenbrainz.org/search/?search_term=a"), Some("https://youtu.be/x")),
             Some("https://youtu.be/x"),
