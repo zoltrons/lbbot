@@ -265,38 +265,43 @@ impl Db {
         }
         let users: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT user_id FROM history ORDER BY user_id").fetch_all(&self.0).await?;
         for user in users {
-            let mut tx = self.0.begin().await?;
-            // An append from another process (an older release during a rollout) must not land between read and write.
-            sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user).execute(&mut *tx).await?;
-            let seqs: Vec<i32> = sqlx::query_scalar("SELECT seq FROM history WHERE user_id = $1 ORDER BY seq").bind(user).fetch_all(&mut *tx).await?;
-            let mut newest = None;
-            for &seq in seqs.iter().rev() {
-                // Saving space must not keep the bot from starting: a chunk that doesn't decode is left as it is.
-                let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
-                    .bind(user).bind(seq).fetch_one(&mut *tx).await?;
-                let mut entries = match history::decode(&data) {
-                    Ok(entries) => entries,
-                    Err(error) => {
-                        tracing::warn!(user, seq, error = %crate::bot::redacted(error.as_ref()), "history chunk not trimmed: it doesn't decode");
-                        continue;
-                    }
-                };
-                // Chunks go newest first, so the first one with listens holds the newest second.
-                let Some(last) = entries.last() else { continue };
-                let newest = *newest.get_or_insert(last.ts);
-                if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
-                    continue;
-                }
-                trim_sources(&mut entries, newest);
-                let trimmed = history::encode(&entries);
-                if trimmed.len() < data.len() {
-                    sqlx::query("UPDATE history SET data = $3 WHERE user_id = $1 AND seq = $2")
-                        .bind(user).bind(seq).bind(trimmed).execute(&mut *tx).await?;
-                }
-            }
-            tx.commit().await?;
+            self.trim_user_sources(user).await?;
         }
         sqlx::query("INSERT INTO app_state VALUES ('trimmed_sources') ON CONFLICT DO NOTHING").execute(&self.0).await?;
+        Ok(())
+    }
+
+    async fn trim_user_sources(&self, user: i32) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        // An append from another process (an older release during a rollout) must not land between read and write.
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user).execute(&mut *tx).await?;
+        let seqs: Vec<i32> = sqlx::query_scalar("SELECT seq FROM history WHERE user_id = $1 ORDER BY seq").bind(user).fetch_all(&mut *tx).await?;
+        let mut newest = None;
+        for &seq in seqs.iter().rev() {
+            // Saving space must not keep the bot from starting: a chunk that doesn't decode is left as it is.
+            let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
+                .bind(user).bind(seq).fetch_one(&mut *tx).await?;
+            let mut entries = match history::decode(&data) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    tracing::warn!(user, seq, error = %crate::bot::redacted(error.as_ref()), "history chunk not trimmed: it doesn't decode");
+                    continue;
+                }
+            };
+            // Chunks go newest first, so the first one with listens holds the newest second.
+            let Some(last) = entries.last() else { continue };
+            let newest = *newest.get_or_insert(last.ts);
+            if !entries.iter().any(|e| e.source != 0 && e.ts < newest) {
+                continue;
+            }
+            trim_sources(&mut entries, newest);
+            let trimmed = history::encode(&entries);
+            if trimmed.len() < data.len() {
+                sqlx::query("UPDATE history SET data = $3 WHERE user_id = $1 AND seq = $2")
+                    .bind(user).bind(seq).bind(trimmed).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3316,25 +3321,23 @@ mod tests {
         // The newest second still deduplicates by source.
         assert_eq!(db.append_listens(u, db.intern(&batch[1..]).await?).await?, 0);
 
-        // A history written before trimming is trimmed once at startup.
+        // A history written before trimming is trimmed once at startup. Test this user directly so parallel
+        // tests on the shared DB never lose the global `trimmed_sources` flag or have their users locked.
         let full = db.intern(&batch).await?;
         sqlx::query("UPDATE history SET data = $2 WHERE user_id = $1 AND seq = 0").bind(u).bind(history::encode(&full)).execute(&db.0).await?;
-        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
-        db.trim_stored_sources().await?;
+        db.trim_user_sources(u).await?;
         assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
 
         // An empty newest chunk doesn't stop the older ones from being trimmed.
         sqlx::query("UPDATE history SET data = $2 WHERE user_id = $1 AND seq = 0").bind(u).bind(history::encode(&full)).execute(&db.0).await?;
         sqlx::query("INSERT INTO history (user_id, seq, data) VALUES ($1, 1, $2)").bind(u).bind(history::encode(&[])).execute(&db.0).await?;
-        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
-        db.trim_stored_sources().await?;
+        db.trim_user_sources(u).await?;
         assert_eq!(stored(db.clone()).await?, [(100, false), (200, true)]);
         sqlx::query("DELETE FROM history WHERE user_id = $1 AND seq = 1").bind(u).execute(&db.0).await?;
 
         // A chunk that doesn't decode is left alone instead of stopping the bot from starting.
         sqlx::query("UPDATE history SET data = '\\x02ff' WHERE user_id = $1 AND seq = 0").bind(u).execute(&db.0).await?;
-        sqlx::query("DELETE FROM app_state WHERE name = 'trimmed_sources'").execute(&db.0).await?;
-        db.trim_stored_sources().await?;
+        db.trim_user_sources(u).await?;
         db.delete_user(u).await?;
         Ok(())
     }
