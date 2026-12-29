@@ -96,26 +96,91 @@ impl From<RawMetadata> for TrackMetadata {
             // LB's Spotify importer lists the credited artists' links, the main one first.
             spotify_artist: info["spotify_artist_ids"][0].as_str().and_then(|u| spotify_id(u, "artist")),
             origin_url,
-            // Never echo arbitrary client names or private server hostnames into Discord.
-            service: ["music_service", "music_service_name"].iter().find_map(|key| {
-                Some(match info[*key].as_str()?.trim().to_ascii_lowercase().as_str() {
-                    "spotify.com" | "spotify" => "Spotify",
-                    "music.youtube.com" | "youtube music" => "YouTube Music",
-                    "youtube.com" | "youtube" => "YouTube",
-                    "music.apple.com" | "apple music" => "Apple Music",
-                    "bandcamp.com" | "bandcamp" => "Bandcamp",
-                    "soundcloud.com" | "soundcloud" => "SoundCloud",
-                    "tidal.com" | "tidal" => "TIDAL",
-                    "deezer.com" | "deezer" => "Deezer",
-                    _ => return None,
-                })
-            }),
+            service: service_name(info),
             length_ms: ms("duration_ms", "duration").filter(|&ms| ms >= 1000),
             played_ms: ms("duration_played_ms", "duration_played").or_else(|| ms("ms_played", "duration_played")),
             listened_at_is_end: ends,
             heard,
         }
     }
+}
+
+/// Canonical display name for common music services and players (zero-allocation ASCII match).
+fn known_service(raw: &str) -> Option<&'static str> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 32 || !s.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..s.len()]).ok()?;
+    Some(match lower {
+        "spotify.com" | "spotify" => "Spotify",
+        "music.youtube.com" | "youtube music" => "YouTube Music",
+        "youtube.com" | "youtube" => "YouTube",
+        "music.apple.com" | "apple music" => "Apple Music",
+        "bandcamp.com" | "bandcamp" => "Bandcamp",
+        "soundcloud.com" | "soundcloud" => "SoundCloud",
+        "tidal.com" | "tidal" => "TIDAL",
+        "deezer.com" | "deezer" => "Deezer",
+        "qobuz.com" | "play.qobuz.com" | "qobuz" => "Qobuz",
+        "music.amazon.com" | "amazon music" => "Amazon Music",
+        "pandora.com" | "pandora" => "Pandora",
+        "last.fm" | "lastfm" => "Last.fm",
+        "navidrome" => "Navidrome",
+        "jellyfin" => "Jellyfin",
+        "plex" | "plex.tv" => "Plex",
+        "plexamp" => "Plexamp",
+        "subsonic" => "Subsonic",
+        "mpd" => "MPD",
+        "vlc" => "VLC",
+        "mpv" => "mpv",
+        "foobar2000" => "foobar2000",
+        _ => return None,
+    })
+}
+
+/// Service or player reported on the listen: `music_service_name`, `music_service`, `media_player`,
+/// or a direct-scrobbling player in `submission_client` (e.g. Navidrome's built-in scrobbler).
+fn service_name(info: &Value) -> Option<Cow<'static, str>> {
+    let from_field = ["music_service_name", "music_service", "media_player"].iter().find_map(|key| {
+        let raw = info[*key].as_str()?;
+        if let Some(canonical) = known_service(raw) {
+            return Some(Cow::Borrowed(canonical));
+        }
+        let cleaned = raw
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() || cleaned.contains("://") {
+            return None;
+        }
+        if let Some(canonical) = known_service(&cleaned) {
+            return Some(Cow::Borrowed(canonical));
+        }
+        let formatted = if !cleaned.contains('.') && !cleaned.chars().any(char::is_uppercase) {
+            cleaned
+                .split(' ')
+                .map(|word| {
+                    let mut chars = word.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            cleaned
+        };
+        Some(Cow::Owned(clamp(formatted)))
+    });
+    from_field.or_else(|| info["submission_client"].as_str().and_then(known_service).map(Cow::Borrowed))
 }
 
 /// The credited artists after the first, canonical names deduplicated: the mapping's (with their ids), then the
@@ -418,6 +483,7 @@ mod tests {
             "additional_info": {"artist_mbids": [artist], "artist_names": ["Kendrick Lamar"], "duration_ms": 279_860,
                 "recording_mbid": rec, "release_group_mbid": group, "submission_client": "navidrome"}}));
         assert_eq!((m.recording_mbid.as_deref(), m.artist_mbid.as_deref(), m.release_group_mbid.as_deref()), (Some(rec), Some(artist), Some(group)));
+        assert_eq!(m.service.as_deref(), Some("Navidrome"));
         assert!(!m.skipped() && m.start_offset() == 0, "no play time: it counts");
         // A player's artist id doesn't go with the mapping's (possibly different) credit.
         let m = meta(serde_json::json!({"artist_name": "X", "track_name": "Y",

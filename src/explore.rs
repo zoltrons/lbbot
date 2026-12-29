@@ -3,6 +3,10 @@
 //! Troi/Weekly Jams playlists, LB Radio, and official Year in Music stats.
 
 use anyhow::Result;
+use twilight_model::channel::message::{
+    Component, EmojiReactionType,
+    component::{ActionRow, Button, ButtonStyle},
+};
 use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder, ImageSource};
 
 use crate::{
@@ -10,6 +14,33 @@ use crate::{
     db::{Kind, User},
     hist::{extract_mention, lb_user, numbered, opts},
 };
+
+pub(crate) const COLOR_MODAL_ID: &str = "explore_color";
+
+/// Button that opens Discord's native Color Picker modal (`type: 28`), pre-filled with `hex`.
+pub(crate) fn color_picker_button(hex: &str, label: &str) -> Component {
+    Component::ActionRow(ActionRow {
+        components: vec![Component::Button(Button {
+            custom_id: Some(format!("ecolor:{hex}")),
+            disabled: false,
+            emoji: Some(EmojiReactionType::Unicode { name: "🎨".into() }),
+            id: None,
+            label: Some(label.to_owned()),
+            sku_id: None,
+            style: ButtonStyle::Secondary,
+            url: None,
+        })],
+        id: None,
+    })
+}
+
+/// Parses `ecolor:{hex}` into an RGB integer (`0x000000..=0xFFFFFF`).
+pub(crate) fn parse_color_button(id: &str) -> Option<u32> {
+    let hex = id.strip_prefix("ecolor:")?;
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExploreCmd {
@@ -312,12 +343,31 @@ impl Bot {
     async fn explore_color(&self, raw: &str) -> Result<Out> {
         let hex = raw.trim().trim_start_matches('#').to_ascii_lowercase();
         if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(reply("Give a 6-digit hex color, e.g. `,color #ec6544` or `/explore color hex:ec6544`.").into());
+            let msg = if hex.is_empty() {
+                "Pick a color below to find albums with matching cover art, or pass a hex code like `,color #ec6544`."
+            } else {
+                "Give a 6-digit hex color like `,color #ec6544`, or use the color picker below."
+            };
+            return Ok(Out {
+                embed: reply(msg),
+                components: vec![color_picker_button("ec6544", "Pick color")],
+                below: Vec::new(),
+                overflow: None,
+                files: Vec::new(),
+                reexport_owner: None,
+            });
         }
         let accent = u32::from_str_radix(&hex, 16).unwrap_or(COLOR);
         let releases = self.ingest.lb.explore_color(&hex).await?;
         if releases.is_empty() {
-            return Ok(reply(format!("ListenBrainz found no albums matching `#{hex}`.")).into());
+            return Ok(Out {
+                embed: reply(format!("ListenBrainz found no albums matching `#{hex}`.")),
+                components: vec![color_picker_button(&hex, "Pick another color")],
+                below: Vec::new(),
+                overflow: None,
+                files: Vec::new(),
+                reexport_owner: None,
+            });
         }
         let cover = releases.iter().find_map(|r| r.cover.as_deref());
         let lines = releases.iter().take(12).map(|r| {
@@ -339,7 +389,14 @@ impl Bot {
         {
             e = e.thumbnail(img);
         }
-        Ok(e.build().into())
+        Ok(Out {
+            embed: e.build(),
+            components: vec![color_picker_button(&hex, "Pick color")],
+            below: Vec::new(),
+            overflow: None,
+            files: Vec::new(),
+            reexport_owner: None,
+        })
     }
 
     async fn explore_yim(&self, ctx: &Ctx, caller: &User, year: Option<i32>, arg: &str) -> Result<Out> {
@@ -830,5 +887,16 @@ mod tests {
         let auth_paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
         assert_eq!(auth_paths.len(), 1, "401 must not fall back: {auth_paths:?}");
         Ok(())
+    }
+
+    #[test]
+    fn color_picker_button_parses_and_validates() {
+        assert_eq!(parse_color_button("ecolor:ec6544"), Some(0xEC6544));
+        assert_eq!(parse_color_button("ecolor:000000"), Some(0));
+        assert_eq!(parse_color_button("ecolor:zzzzzz"), None);
+        assert_eq!(parse_color_button("ecolor:fff"), None);
+        assert_eq!(parse_color_button("other:ec6544"), None);
+        let btn = color_picker_button("ec6544", "Pick color");
+        twilight_validate::message::components(&[btn], true).unwrap();
     }
 }

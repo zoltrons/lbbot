@@ -2,8 +2,9 @@
 //! one container in the accent colour, the picture on top, the header with the cover beside it, the text, then the
 //! small footer, with the buttons inside the card (a lone button sits beside the footer).
 
+use serde::Serialize;
 use twilight_model::channel::message::{
-    Component, Embed, MessageFlags,
+    Component, Embed, EmojiReactionType, MessageFlags,
     component::{
         Container, MediaGallery, MediaGalleryItem, Section, Separator, SeparatorSpacingSize, TextDisplay, Thumbnail,
         UnfurledMediaItem,
@@ -20,6 +21,170 @@ const TEXT: usize = 2000;
 /// Discord Thumbnail `size` value: `1` = Large (stays full-size instead of shrinking on narrow layouts).
 /// Added in Discord's Dec 17, 2026 Components V2 update (`twilight-model 0.18` predates this field).
 pub(crate) const THUMBNAIL_SIZE_LARGE: u8 = 1;
+/// Discord Overflow Menu component type (`25`, added Dec 17, 2026).
+pub(crate) const OVERFLOW_MENU_TYPE: u8 = 25;
+/// Discord Menu Action Item component type (`26`, added Dec 17, 2026).
+pub(crate) const MENU_ACTION_ITEM_TYPE: u8 = 26;
+/// Discord Menu Action Item style for Link (`3`).
+pub(crate) const MENU_ACTION_ITEM_STYLE_LINK: u8 = 3;
+/// Discord Color Picker modal component type (`28`, added Dec 17, 2026).
+pub(crate) const COLOR_PICKER_TYPE: u8 = 28;
+
+/// Builds a Discord Modal (`type: 9`) payload containing a Color Picker (`type: 28`) inside a Label (`type: 18`),
+/// per Discord's Dec 17, 2026 Components reference (`twilight-model 0.18` predates `type: 28`).
+pub(crate) fn color_picker_modal_json(custom_id: &str, title: &str, default_rgb: u32) -> serde_json::Value {
+    serde_json::json!({
+        "type": 9,
+        "data": {
+            "custom_id": custom_id,
+            "title": title,
+            "components": [
+                {
+                    "type": 18,
+                    "label": "Album cover color",
+                    "description": "Pick a color to find ListenBrainz releases with matching cover art.",
+                    "component": {
+                        "type": COLOR_PICKER_TYPE,
+                        "custom_id": "color",
+                        "required": true,
+                        "default": default_rgb & 0xFF_FFFF,
+                    }
+                }
+            ]
+        }
+    })
+}
+
+/// Sends a raw JSON interaction callback (such as a modal with a Color Picker `type: 28`) using `twilight_http`'s
+/// interaction callback route and headers.
+pub(crate) async fn send_raw_interaction_callback(
+    http: &twilight_http::Client,
+    app_id: twilight_model::id::Id<twilight_model::id::marker::ApplicationMarker>,
+    interaction_id: twilight_model::id::Id<twilight_model::id::marker::InteractionMarker>,
+    interaction_token: &str,
+    payload: &serde_json::Value,
+) -> anyhow::Result<()> {
+    use twilight_http::request::TryIntoRequest as _;
+    let dummy = twilight_model::http::interaction::InteractionResponse {
+        kind: twilight_model::http::interaction::InteractionResponseType::Pong,
+        data: None,
+    };
+    let built = http.interaction(app_id).create_response(interaction_id, interaction_token, &dummy).try_into_request()?;
+    let body = serde_json::to_vec(payload)?;
+    let mut rb = twilight_http::request::RequestBuilder::raw(built.method(), built.path().to_owned())
+        .use_authorization_token(built.use_authorization_token())
+        .body(body);
+    if let Some(headers) = built.headers() {
+        rb = rb.headers(headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    http.request::<twilight_http::response::marker::EmptyBody>(rb.build()?).await?;
+    Ok(())
+}
+
+/// Extracts submitted Color Picker (`type: 28`) RGB values from a raw Gateway `INTERACTION_CREATE` JSON message
+/// before `twilight-model 0.18` discards them into `ModalInteractionComponent::Unknown(28)`.
+pub(crate) fn extract_color_picker_values(raw_json: &str) -> std::collections::HashMap<String, Option<u32>> {
+    let mut out = std::collections::HashMap::new();
+    if (!raw_json.contains("\"type\":28") && !raw_json.contains("\"type\": 28"))
+        || (raw_json.contains("\"t\":") && !raw_json.contains("INTERACTION_CREATE"))
+    {
+        return out;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else { return out };
+    if let Some(t) = val.get("t").and_then(serde_json::Value::as_str)
+        && t != "INTERACTION_CREATE"
+    {
+        return out;
+    }
+    fn walk(v: &serde_json::Value, out: &mut std::collections::HashMap<String, Option<u32>>) {
+        match v {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if map.get("type").and_then(serde_json::Value::as_u64) == Some(u64::from(COLOR_PICKER_TYPE))
+                    && let Some(id) = map.get("custom_id").and_then(serde_json::Value::as_str)
+                {
+                    let rgb = map
+                        .get("value")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&n| n <= 0xFF_FFFF)
+                        .map(|n| n as u32);
+                    out.insert(id.to_owned(), rgb);
+                }
+                if let Some(child) = map.get("component") {
+                    walk(child, out);
+                }
+                if let Some(children) = map.get("components") {
+                    walk(children, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(components) = val.pointer("/d/data/components").or_else(|| val.pointer("/data/components")) {
+        walk(components, &mut out);
+    }
+    out
+}
+
+/// Discord Overflow Menu (`type: 25`), placed in an Action Row alongside buttons or in its own Action Row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct OverflowMenu {
+    #[serde(rename = "type")]
+    pub kind: u8,
+    pub groups: Vec<OverflowMenuGroup>,
+}
+
+/// Overflow Menu Group Structure (`label?` + `components`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct OverflowMenuGroup {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub components: Vec<MenuActionItem>,
+}
+
+/// Menu Action Item (`type: 26`), currently used for Link items (`style: 3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct MenuActionItem {
+    #[serde(rename = "type")]
+    pub kind: u8,
+    pub label: String,
+    pub style: u8,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<MenuEmoji>,
+}
+
+/// Partial emoji object accepted by Menu Action Items (`id`, `name`, `animated`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct MenuEmoji {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animated: Option<bool>,
+}
+
+impl From<&EmojiReactionType> for MenuEmoji {
+    fn from(emoji: &EmojiReactionType) -> Self {
+        match emoji {
+            EmojiReactionType::Custom { animated, id, name } => Self {
+                id: Some(id.to_string()),
+                name: name.clone(),
+                animated: Some(*animated),
+            },
+            EmojiReactionType::Unicode { name } => Self {
+                id: None,
+                name: Some(name.clone()),
+                animated: None,
+            },
+        }
+    }
+}
 
 /// Sends a `twilight_http` message/interaction request after setting `"size": 1` (Large) on every
 /// Components V2 Thumbnail (`"type": 11`) in its JSON body so album covers stay full-size on all viewports.
@@ -27,9 +192,19 @@ pub(crate) async fn send<T: Unpin>(
     http: &twilight_http::Client,
     req: impl twilight_http::request::TryIntoRequest,
 ) -> Result<twilight_http::Response<T>, twilight_http::Error> {
+    send_with_overflow(http, req, None).await
+}
+
+/// Like `send`, also injecting an Overflow Menu (`type: 25`) into the last top-level Action Row (or a new
+/// top-level Action Row when none has room) because `twilight-model 0.18` predates Dec 17, 2026 components.
+pub(crate) async fn send_with_overflow<T: Unpin>(
+    http: &twilight_http::Client,
+    req: impl twilight_http::request::TryIntoRequest,
+    overflow: Option<&OverflowMenu>,
+) -> Result<twilight_http::Response<T>, twilight_http::Error> {
     let mut built = req.try_into_request()?;
     if let Some(body) = built.body()
-        && let Some(patched) = patch_thumbnail_sizes(body)
+        && let Some(patched) = patch_payload(body, overflow)
     {
         let mut rb = twilight_http::request::RequestBuilder::raw(built.method(), built.path().to_owned())
             .use_authorization_token(built.use_authorization_token())
@@ -42,10 +217,18 @@ pub(crate) async fn send<T: Unpin>(
     http.request(built).await
 }
 
-/// Injects `"size": THUMBNAIL_SIZE_LARGE` on every JSON object representing a Components V2 Thumbnail
-/// (`"type": 11`) that does not already specify `"size"`. Returns `None` when no thumbnail is present.
-fn patch_thumbnail_sizes(body: &[u8]) -> Option<Vec<u8>> {
-    if !body.windows(10).any(|w| w == br#""type":11,"# || w == br#""type":11}"#) {
+fn top_level_components_mut(value: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+    if value.get("components").is_some_and(serde_json::Value::is_array) {
+        return value["components"].as_array_mut();
+    }
+    value.get_mut("data")?.get_mut("components")?.as_array_mut()
+}
+
+/// Patches outgoing Components V2 JSON payloads: sets `"size": THUMBNAIL_SIZE_LARGE` on every Thumbnail
+/// (`"type": 11`) and injects an optional Overflow Menu (`"type": 25`) into the top-level Action Row.
+fn patch_payload(body: &[u8], overflow: Option<&OverflowMenu>) -> Option<Vec<u8>> {
+    let has_thumb = body.windows(10).any(|w| w == br#""type":11,"# || w == br#""type":11}"#);
+    if !has_thumb && overflow.is_none() {
         return None;
     }
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -73,7 +256,29 @@ fn patch_thumbnail_sizes(body: &[u8]) -> Option<Vec<u8>> {
         }
         changed
     }
-    if !walk(&mut value) {
+    let mut changed = if has_thumb { walk(&mut value) } else { false };
+    if let Some(menu) = overflow
+        && let Ok(menu_val) = serde_json::to_value(menu)
+        && let Some(components) = top_level_components_mut(&mut value)
+    {
+        let appended = components.last_mut().is_some_and(|last| {
+            if last.get("type").and_then(serde_json::Value::as_u64) == Some(1)
+                && let Some(children) = last.get_mut("components").and_then(serde_json::Value::as_array_mut)
+                && children.len() < 5
+                && children.iter().all(|c| matches!(c.get("type").and_then(serde_json::Value::as_u64), Some(2 | 25)))
+            {
+                children.push(menu_val.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if !appended {
+            components.push(serde_json::json!({ "type": 1, "components": [menu_val] }));
+        }
+        changed = true;
+    }
+    if !changed {
         return None;
     }
     serde_json::to_vec(&value).ok()
@@ -113,7 +318,15 @@ pub(crate) fn card_with_reexport(e: &Embed, rows: &[Component], reexport_owner: 
         header.push(header_line("### ", "", t, e.url.as_ref()));
     }
     if let Some(a) = &e.author {
-        header.push(header_line("-# ", "", &a.name, a.url.as_ref()));
+        if a.url.is_none()
+            && let Some(server) = a.name.strip_prefix("Listeners in ")
+            && !server.is_empty()
+            && server != "this server"
+        {
+            header.push(header_line("-# Listeners in **", "**", server, None));
+        } else {
+            header.push(header_line("-# ", "", &a.name, a.url.as_ref()));
+        }
     }
     // Embed footers show no Markdown, so their text is escaped; keep footer within both per-display and total budgets.
     let header_used: usize = header.iter().map(|h| h.chars().count() + 1).sum();
@@ -477,6 +690,10 @@ pub(crate) mod tests {
         };
         // np: header and track beside the cover, the footer right under it.
         assert!(matches!(parts(0).as_slice(), [Component::Section(_), Component::TextDisplay(f)] if f.content.starts_with("-# 1,204 artist plays")));
+        // whoknows: server name in "Listeners in ..." is bolded.
+        let Component::Section(wk_top) = &parts(1)[0] else { panic!() };
+        let Component::TextDisplay(wk_head) = &wk_top.components[0] else { panic!() };
+        assert!(wk_head.content.contains("-# Listeners in **Brainz Lounge**"), "{}", wk_head.content);
         // chart: picture first, the Edit button beside the footer, as in fmbot.
         assert!(matches!(parts(3).as_slice(), [Component::MediaGallery(_), Component::TextDisplay(_), Component::TextDisplay(_), Component::Section(_)]));
         // login: the text, then its button.
@@ -599,23 +816,115 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn thumbnail_size_is_patched_to_large() {
+    fn thumbnail_size_and_overflow_menu_are_patched() {
         let s = samples();
         let np_card = card(&s[0].1, &s[0].2);
         let np_json = serde_json::to_vec(&serde_json::json!({ "components": &np_card })).unwrap();
-        let patched = patch_thumbnail_sizes(&np_json).expect("np has a thumbnail");
+        let patched = patch_payload(&np_json, None).expect("np has a thumbnail");
         let parsed: serde_json::Value = serde_json::from_slice(&patched).unwrap();
         assert_eq!(parsed["components"][0]["components"][0]["accessory"]["type"], 11);
         assert_eq!(parsed["components"][0]["components"][0]["accessory"]["size"], THUMBNAIL_SIZE_LARGE);
 
         // Nested InteractionResponse shape (`data.components`) is patched identically.
         let resp_json = serde_json::to_vec(&serde_json::json!({ "type": 4, "data": { "components": &np_card } })).unwrap();
-        let patched_resp: serde_json::Value = serde_json::from_slice(&patch_thumbnail_sizes(&resp_json).unwrap()).unwrap();
+        let patched_resp: serde_json::Value = serde_json::from_slice(&patch_payload(&resp_json, None).unwrap()).unwrap();
         assert_eq!(patched_resp["data"]["components"][0]["components"][0]["accessory"]["size"], THUMBNAIL_SIZE_LARGE);
 
         // Cards without thumbnails pass through without reparsing.
         let reply_json = serde_json::to_vec(&serde_json::json!({ "components": card(&s[7].1, &s[7].2) })).unwrap();
-        assert!(patch_thumbnail_sizes(&reply_json).is_none());
+        assert!(patch_payload(&reply_json, None).is_none());
+
+        // Overflow Menu is injected into the last top-level Action Row (and works in InteractionResponse too).
+        let menu = OverflowMenu {
+            kind: OVERFLOW_MENU_TYPE,
+            groups: vec![OverflowMenuGroup {
+                label: Some("Listen on".into()),
+                components: vec![
+                    MenuActionItem {
+                        kind: MENU_ACTION_ITEM_TYPE,
+                        label: "Spotify".into(),
+                        style: MENU_ACTION_ITEM_STYLE_LINK,
+                        url: "https://open.spotify.com/track/abc".into(),
+                        emoji: Some(MenuEmoji { id: Some("123".into()), name: Some("spotify".into()), animated: Some(false) }),
+                    },
+                    MenuActionItem {
+                        kind: MENU_ACTION_ITEM_TYPE,
+                        label: "Apple Music".into(),
+                        style: MENU_ACTION_ITEM_STYLE_LINK,
+                        url: "https://music.apple.com/us/song/1".into(),
+                        emoji: None,
+                    },
+                ],
+            }],
+        };
+        let mut with_row = np_card.clone();
+        with_row.push(crate::social::np_feedback_row(42, "9f24c0f7-a644-4074-8fbd-a1dba03de129", None));
+        let msg_json = serde_json::to_vec(&serde_json::json!({ "components": &with_row })).unwrap();
+        let patched_msg: serde_json::Value = serde_json::from_slice(&patch_payload(&msg_json, Some(&menu)).unwrap()).unwrap();
+        assert_eq!(patched_msg["components"][1]["type"], 1);
+        assert_eq!(patched_msg["components"][1]["components"].as_array().unwrap().len(), 3);
+        assert_eq!(patched_msg["components"][1]["components"][2]["type"], OVERFLOW_MENU_TYPE);
+        assert_eq!(patched_msg["components"][1]["components"][2]["groups"][0]["label"], "Listen on");
+        assert_eq!(patched_msg["components"][1]["components"][2]["groups"][0]["components"][0]["style"], MENU_ACTION_ITEM_STYLE_LINK);
+
+        let cb_json = serde_json::to_vec(&serde_json::json!({ "type": 4, "data": { "components": &np_card } })).unwrap();
+        let patched_cb: serde_json::Value = serde_json::from_slice(&patch_payload(&cb_json, Some(&menu)).unwrap()).unwrap();
+        assert_eq!(patched_cb["data"]["components"][1]["type"], 1);
+        assert_eq!(patched_cb["data"]["components"][1]["components"][0]["type"], OVERFLOW_MENU_TYPE);
+
+        // Never mix an Overflow Menu into an Action Row containing a Select Menu.
+        let select_row_json = serde_json::to_vec(&serde_json::json!({
+            "components": [{ "type": 1, "components": [{ "type": 3, "custom_id": "pick", "options": [] }] }]
+        })).unwrap();
+        let patched_sel: serde_json::Value = serde_json::from_slice(&patch_payload(&select_row_json, Some(&menu)).unwrap()).unwrap();
+        assert_eq!(patched_sel["components"].as_array().unwrap().len(), 2);
+        assert_eq!(patched_sel["components"][1]["components"][0]["type"], OVERFLOW_MENU_TYPE);
+    }
+
+    #[test]
+    fn color_picker_modal_and_submit_extraction() {
+        let modal = color_picker_modal_json("explore_color", "Albums by Color", 0xEC6544);
+        assert_eq!(modal["type"], 9);
+        assert_eq!(modal["data"]["custom_id"], "explore_color");
+        assert_eq!(modal["data"]["components"][0]["type"], 18);
+        assert_eq!(modal["data"]["components"][0]["component"]["type"], COLOR_PICKER_TYPE);
+        assert_eq!(modal["data"]["components"][0]["component"]["default"], 0xEC6544);
+
+        let submit = serde_json::json!({
+            "t": "INTERACTION_CREATE",
+            "d": {
+                "type": 5,
+                "data": {
+                    "custom_id": "explore_color",
+                    "components": [
+                        {
+                            "type": 18,
+                            "id": 1,
+                            "component": {
+                                "type": 28,
+                                "id": 2,
+                                "custom_id": "color",
+                                "value": 5793266
+                            }
+                        },
+                        {
+                            "type": 18,
+                            "id": 3,
+                            "component": {
+                                "type": 28,
+                                "id": 4,
+                                "custom_id": "optional_color",
+                                "value": null
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let extracted = extract_color_picker_values(&submit.to_string());
+        assert_eq!(extracted.get("color"), Some(&Some(0x5865F2)));
+        assert_eq!(extracted.get("optional_color"), Some(&None));
+        assert!(extract_color_picker_values(r#"{"t":"MESSAGE_CREATE","d":{}}"#).is_empty());
     }
 
     #[test]

@@ -125,9 +125,8 @@ pub(crate) fn parse_np_wk(id: &str) -> Option<i32> {
     id.strip_prefix("npwk:")?.parse().ok()
 }
 
-/// Love / Hate button row placed below the `,np` card container (Components V2 top-level Action Row).
-/// Highlights the active button (`Success` for loved, `Danger` for hated) and uses `Secondary` when neutral.
-pub(crate) fn np_feedback_row(owner: i64, recording_mbid: &str, active: Option<i16>) -> Component {
+/// Love / Hate buttons for `,np`.
+pub(crate) fn np_feedback_buttons(owner: i64, recording_mbid: &str, active: Option<i16>) -> Vec<Component> {
     let love = Component::Button(Button {
         custom_id: Some(format!("npfb:l:{owner}:{recording_mbid}")),
         disabled: false,
@@ -148,7 +147,91 @@ pub(crate) fn np_feedback_row(owner: i64, recording_mbid: &str, active: Option<i
         style: if active == Some(-1) { ButtonStyle::Danger } else { ButtonStyle::Secondary },
         url: None,
     });
-    Component::ActionRow(ActionRow { components: vec![love, hate], id: None })
+    vec![love, hate]
+}
+
+/// Love / Hate button row placed below the `,np` card container (Components V2 top-level Action Row).
+/// Highlights the active button (`Success` for loved, `Danger` for hated) and uses `Secondary` when neutral.
+#[cfg(test)]
+pub(crate) fn np_feedback_row(owner: i64, recording_mbid: &str, active: Option<i16>) -> Component {
+    Component::ActionRow(ActionRow { components: np_feedback_buttons(owner, recording_mbid, active), id: None })
+}
+
+/// Single-platform link button for `,np`: textless with the platform's custom emoji when available,
+/// falling back to the platform name if its application emoji isn't loaded.
+pub(crate) fn np_link_button(
+    link: &crate::platforms::TrackLink,
+    emojis: &std::collections::HashMap<crate::platforms::Platform, EmojiReactionType>,
+) -> Component {
+    let emoji = emojis.get(&link.platform).cloned();
+    let label = emoji.is_none().then(|| link.platform.label().to_owned());
+    Component::Button(Button {
+        custom_id: None,
+        disabled: false,
+        emoji,
+        id: None,
+        label,
+        sku_id: None,
+        style: ButtonStyle::Link,
+        url: Some(link.url.clone()),
+    })
+}
+
+/// Overflow Menu (`type: 25`) with a single Overflow Menu Group containing link Menu Action Items
+/// for tracks available on two or more public streaming platforms.
+pub(crate) fn np_overflow_menu(
+    links: &[crate::platforms::TrackLink],
+    emojis: &std::collections::HashMap<crate::platforms::Platform, EmojiReactionType>,
+) -> Option<crate::card::OverflowMenu> {
+    if links.len() < 2 {
+        return None;
+    }
+    let components = links
+        .iter()
+        .take(crate::platforms::MAX_OVERFLOW_LINKS)
+        .map(|link| crate::card::MenuActionItem {
+            kind: crate::card::MENU_ACTION_ITEM_TYPE,
+            label: link.platform.label().to_owned(),
+            style: crate::card::MENU_ACTION_ITEM_STYLE_LINK,
+            url: link.url.clone(),
+            emoji: emojis.get(&link.platform).map(crate::card::MenuEmoji::from),
+        })
+        .collect();
+    Some(crate::card::OverflowMenu {
+        kind: crate::card::OVERFLOW_MENU_TYPE,
+        groups: vec![crate::card::OverflowMenuGroup {
+            label: Some("Listen on".into()),
+            components,
+        }],
+    })
+}
+
+/// Builds the top-level row(s) below the `,np` card: Love/Hate buttons (when `recording_mbid` is known)
+/// plus a textless platform link button (1 link) or an Overflow Menu (2+ links).
+pub(crate) fn np_below(
+    owner: i64,
+    recording_mbid: Option<&str>,
+    active: Option<i16>,
+    links: &[crate::platforms::TrackLink],
+    emojis: &std::collections::HashMap<crate::platforms::Platform, EmojiReactionType>,
+) -> (Vec<Component>, Option<crate::card::OverflowMenu>) {
+    let mut buttons = recording_mbid
+        .map(|rec| np_feedback_buttons(owner, rec, active))
+        .unwrap_or_default();
+    let overflow = match links {
+        [single] => {
+            buttons.push(np_link_button(single, emojis));
+            None
+        }
+        many if many.len() >= 2 => np_overflow_menu(many, emojis),
+        _ => None,
+    };
+    let below = if buttons.is_empty() {
+        Vec::new()
+    } else {
+        vec![Component::ActionRow(ActionRow { components: buttons, id: None })]
+    };
+    (below, overflow)
 }
 
 /// Parses `npfb:{l|h}:{owner}:{recording_mbid}` into `(score, owner_discord_id, recording_mbid)`.
@@ -351,6 +434,7 @@ impl Bot {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
             below: Vec::new(),
+            overflow: None,
             files: Vec::new(),
             reexport_owner: None,
         })
@@ -451,7 +535,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_art(embed, art), components, below: Vec::new(), files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_art(embed, art), components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
             .with_reexport(ctx.discord_id, true, user))
     }
 
@@ -684,7 +768,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_note(e, user.indexing_note()), components, below: Vec::new(), files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_note(e, user.indexing_note()), components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
             .with_reexport(owner_discord, target_guild.is_none(), user))
     }
 
@@ -1063,7 +1147,7 @@ impl Bot {
             e = e.thumbnail(url);
         }
         let menu = profile_menu(ctx.discord_id, &target_id.map_or_else(String::new, |id| format!("<@{id}>")), days);
-        Ok(Out { embed: with_note(e.build(), user.indexing_note()), components: vec![menu], below: Vec::new(), files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_note(e.build(), user.indexing_note()), components: vec![menu], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
             .with_reexport(ctx.discord_id, target_guild.is_none(), &user))
     }
 
@@ -1109,7 +1193,7 @@ impl Bot {
             e = e.field(top_field(kind, label, lines, "No ListenBrainz stats for this period right now."));
         }
         let menu = profile_menu(ctx.discord_id, lb_name, days);
-        Ok(Out { embed: with_note(e.build(), Some(OUTSIDER_STATS_NOTE)), components: vec![menu], below: Vec::new(), files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: with_note(e.build(), Some(OUTSIDER_STATS_NOTE)), components: vec![menu], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None })
     }
 
     /// Resolves missing metadata on a single pinned recording (e.g. merged recording, LB-1461) before formatting.
@@ -1282,7 +1366,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: e, components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: e, components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None })
     }
 
     /// `,crownleaderboard` / `,clb` — server members ranked by crown count.
@@ -1346,7 +1430,7 @@ impl Bot {
             let e = embed(format!("Top {} in {server} (all time{sort_suffix})", kind_word(kind)), numbered(lines))
                 .footer(EmbedFooterBuilder::new("Average plays per listener shown when 2+ people listened")).build();
             let components = if rows.is_empty() { Vec::new() } else { buttons };
-            return Ok(Out { embed: e, components, below: Vec::new(), files: Vec::new(), reexport_owner: None });
+            return Ok(Out { embed: e, components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None });
         }
 
         // Windowed period: decode recent chunks per active member, then resolve metadata ONCE for the whole server.
@@ -1477,7 +1561,7 @@ impl Bot {
             .footer(EmbedFooterBuilder::new(format!("{} active members · Avg shown when 2+ people listened", members.len())))
             .build();
         let components = if shown.is_empty() { Vec::new() } else { buttons };
-        Ok(Out { embed: e, components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: e, components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None })
     }
 
     /// `,members` — server members ranked by total listens (or plays in a period).
@@ -1696,6 +1780,36 @@ mod tests {
         assert_eq!(hate.style, ButtonStyle::Secondary);
         assert!(love.custom_id.as_deref().unwrap().len() <= 100);
         assert!(hate.custom_id.as_deref().unwrap().len() <= 100);
+
+        // Single link with platform emoji renders a textless Link button beside Love/Hate.
+        let sp = crate::platforms::TrackLink { platform: crate::platforms::Platform::Spotify, url: "https://open.spotify.com/track/abc".into() };
+        let am = crate::platforms::TrackLink { platform: crate::platforms::Platform::AppleMusic, url: "https://music.apple.com/us/song/1".into() };
+        let mut emojis = std::collections::HashMap::new();
+        emojis.insert(
+            crate::platforms::Platform::Spotify,
+            EmojiReactionType::Custom { animated: false, id: twilight_model::id::Id::new(999), name: Some("spotify".into()) },
+        );
+        let (below_one, overflow_one) = np_below(42, Some(rec), None, std::slice::from_ref(&sp), &emojis);
+        assert!(overflow_one.is_none());
+        twilight_validate::message::components(&below_one, true).unwrap();
+        let Component::ActionRow(r) = &below_one[0] else { panic!() };
+        assert_eq!(r.components.len(), 3);
+        let Component::Button(link_btn) = &r.components[2] else { panic!() };
+        assert_eq!(link_btn.style, ButtonStyle::Link);
+        assert_eq!(link_btn.label, None, "single platform link button is textless when emoji is present");
+        assert!(link_btn.emoji.is_some());
+        assert_eq!(link_btn.url.as_deref(), Some("https://open.spotify.com/track/abc"));
+
+        // Two or more links produce an Overflow Menu Group Structure.
+        let (below_many, overflow_many) = np_below(42, Some(rec), None, &[sp, am], &emojis);
+        twilight_validate::message::components(&below_many, true).unwrap();
+        let menu = overflow_many.expect("expected overflow menu for 2+ platforms");
+        assert_eq!(menu.kind, crate::card::OVERFLOW_MENU_TYPE);
+        assert_eq!(menu.groups.len(), 1);
+        assert_eq!(menu.groups[0].components.len(), 2);
+        assert_eq!(menu.groups[0].components[0].label, "Spotify");
+        assert_eq!(menu.groups[0].components[0].emoji.as_ref().and_then(|e| e.id.as_deref()), Some("999"));
+        assert_eq!(menu.groups[0].components[1].label, "Apple Music");
         assert_eq!(parse_wk_button("wkp:99:a:0:123:2:1"), Some((99, Kind::Artist, false, 123, 2)));
         assert_eq!(parse_wk_button("wkp:99:t:1:55:0:0"), Some((99, Kind::Track, true, 55, 0)));
         assert_eq!(parse_top_button("top:99:7:l:30:3:2"), Some((99, 7, Kind::Album, 30, 3)));

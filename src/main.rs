@@ -18,6 +18,7 @@ mod ingest;
 mod lb;
 mod mcp;
 mod meta;
+mod platforms;
 mod roster;
 mod names;
 mod social;
@@ -30,7 +31,8 @@ mod warm;
 use std::{env, sync::Arc};
 
 use anyhow::{Context, Result};
-use twilight_gateway::{ConfigBuilder, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
+use futures_util::StreamExt as _;
+use twilight_gateway::{ConfigBuilder, EventTypeFlags, Intents, Shard, ShardId};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 use twilight_model::gateway::{
     payload::outgoing::{UpdatePresence, update_presence::UpdatePresencePayload},
@@ -98,6 +100,7 @@ async fn main() -> Result<()> {
         tracing::warn!(error = %crate::bot::redacted(&e), "couldn't set the app description");
     }
 
+    let platform_emojis = platforms::sync_application_emojis(&http, app_id).await;
     let featured = Arc::new(featured::Featured::default());
     tokio::spawn(featured::run(featured.clone(), http.clone(), ingest.clone()));
     tokio::spawn(ingest::refresh_loop(ingest.clone()));
@@ -110,6 +113,9 @@ async fn main() -> Result<()> {
         prefixes: Default::default(),
         guild_names: Default::default(),
         art_cache: Default::default(),
+        links_cache: Default::default(),
+        np_overflow_cache: Default::default(),
+        platform_emojis,
         popularity_cache: Default::default(),
         featured,
         owner,
@@ -328,7 +334,7 @@ async fn run_roster(
             let bot = bot.clone();
             let sender = sender.clone();
             jobs.spawn(async move {
-                bot.clone().handle(event, sender, received, None).await;
+                bot.clone().handle(event, sender, received, None, std::collections::HashMap::new()).await;
                 bot.roster_gate.lock().unwrap().complete(guild);
                 guild
             });
@@ -382,12 +388,23 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
     let roster = run_roster(bot.clone(), shard.id(), shard.sender(), ordered);
     tokio::pin!(roster);
     loop {
-        let item = tokio::select! {
-            item = shard.next_event(wanted) => item,
+        let raw = tokio::select! {
+            raw = shard.next() => raw,
             result = &mut roster => return result,
         };
-        let Some(item) = item else { break };
+        let Some(raw) = raw else { break };
         let received = std::time::Instant::now();
+        let (item, color_values) = match raw {
+            Ok(twilight_gateway::Message::Close(frame)) => {
+                (Ok(twilight_gateway::Event::GatewayClose(frame)), std::collections::HashMap::new())
+            }
+            Ok(twilight_gateway::Message::Text(json)) => {
+                let colors = card::extract_color_picker_values(&json);
+                let Some(parsed) = twilight_gateway::parse(json, wanted).transpose() else { continue };
+                (parsed.map(Into::into), colors)
+            }
+            Err(e) => (Err(e), std::collections::HashMap::new()),
+        };
         if let Ok(event) = &item {
             telemetry::gateway_event(gateway_event_label(event.kind()));
         }
@@ -412,7 +429,7 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
             }
             Ok(event @ (twilight_gateway::Event::MessageCreate(_) | twilight_gateway::Event::InteractionCreate(_))) => {
                 let login_guard = bot.reserve_login(&event);
-                tokio::spawn(bot.clone().handle(event, shard.sender(), received, login_guard));
+                tokio::spawn(bot.clone().handle(event, shard.sender(), received, login_guard, color_values));
             }
             Ok(event) => {
                 let member_id = match &event {

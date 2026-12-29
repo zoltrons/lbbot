@@ -58,6 +58,12 @@ pub struct Bot {
     pub guild_names: RwLock<HashMap<i64, String>>,
     /// Card image/tag cache, so popular artists don't fill the MusicBrainz queue.
     pub art_cache: crate::art::TtlCache<ArtKey, Art>,
+    /// Public streaming links per recording MBID from ListenBrainz metadata.
+    pub links_cache: crate::art::TtlCache<String, Vec<crate::platforms::TrackLink>>,
+    /// Most recent Overflow Menu per `(card_owner, recording_mbid)` so Love/Hate edits keep the exact menu.
+    pub np_overflow_cache: crate::art::TtlCache<(i64, String), crate::card::OverflowMenu>,
+    /// Discord application emojis for public streaming platforms, synced at startup.
+    pub platform_emojis: HashMap<crate::platforms::Platform, twilight_model::channel::message::EmojiReactionType>,
     /// LB popularity by (entity, mbid): `None` = LB has no stats for it yet (see `meta`).
     pub popularity_cache: PopularityCache,
     pub featured: Arc<crate::featured::Featured>,
@@ -205,6 +211,8 @@ pub(crate) struct Out {
     pub components: Vec<Component>,
     /// Top-level Components V2 rows placed directly below the card `Container`.
     pub below: Vec<Component>,
+    /// Optional Overflow Menu (`type: 25`) injected into the last top-level Action Row by `card::send_with_overflow`.
+    pub overflow: Option<crate::card::OverflowMenu>,
     pub files: Vec<twilight_model::http::attachment::Attachment>,
     /// Discord id of the caller when this card shows their own `REEXPORT_NOTE`, enabling a one-click Re-sync button.
     pub reexport_owner: Option<i64>,
@@ -212,7 +220,7 @@ pub(crate) struct Out {
 
 impl From<Embed> for Out {
     fn from(embed: Embed) -> Self {
-        Self { embed, components: Vec::new(), below: Vec::new(), files: Vec::new(), reexport_owner: None }
+        Self { embed, components: Vec::new(), below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
     }
 }
 
@@ -266,7 +274,7 @@ pub(crate) fn login_first() -> Out {
         style: ButtonStyle::Primary,
         url: None,
     });
-    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), files: Vec::new(), reexport_owner: None }
+    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
 }
 
 /// Ephemeral prompt when a user presses Love/Hate without a valid stored ListenBrainz token.
@@ -288,7 +296,7 @@ fn token_needed_for_feedback(revoked: bool) -> Out {
         style: ButtonStyle::Primary,
         url: None,
     });
-    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), files: Vec::new(), reexport_owner: None }
+    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
 }
 
 /// One-click Re-sync button placed as a Components V2 `Section` accessory on the owner's own drifted cards.
@@ -554,7 +562,7 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
             )
             .option(
                 SubCommandBuilder::new("color", "Find albums matching a cover color")
-                    .option(StringBuilder::new("hex", "Hex color, e.g. #ec6544").required(true)),
+                    .option(StringBuilder::new("hex", "Optional hex color, e.g. #ec6544 (leave empty for color picker)").required(false)),
             )
             .option(
                 SubCommandBuilder::new("yim", "ListenBrainz Year in Music highlights")
@@ -1116,7 +1124,14 @@ impl Bot {
         self.ingest.claim(self.db().1.id(interaction.author_id()?.get() as i64))
     }
 
-    pub async fn handle(self: Arc<Self>, event: Event, sender: MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) {
+    pub async fn handle(
+        self: Arc<Self>,
+        event: Event,
+        sender: MessageSender,
+        received: Instant,
+        login_guard: Option<crate::ingest::BusyGuard>,
+        color_values: HashMap<String, Option<u32>>,
+    ) {
         if matches!(&event, Event::GuildCreate(_) | Event::GuildDelete(_))
             && let Some(guild) = event.guild_id().map(|id| id.get() as i64)
         {
@@ -1131,7 +1146,7 @@ impl Bot {
             _ => None,
         };
         let leaves = matches!(&event, Event::GuildDelete(g) if !g.unavailable.unwrap_or(false));
-        if let Err(e) = self.handle_event(event, &sender, received, login_guard).await {
+        if let Err(e) = self.handle_event(event, &sender, received, login_guard, color_values).await {
             if let Some(guild) = roster {
                 self.roster_gate.lock().unwrap().retry(guild.get() as i64, if leaves { Repair::Leave } else { Repair::Refresh }, leaves);
             }
@@ -1139,12 +1154,19 @@ impl Bot {
         }
     }
 
-    async fn handle_event(&self, event: Event, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
+    async fn handle_event(
+        &self,
+        event: Event,
+        sender: &MessageSender,
+        received: Instant,
+        login_guard: Option<crate::ingest::BusyGuard>,
+        color_values: HashMap<String, Option<u32>>,
+    ) -> Result<()> {
         match event {
             Event::MessageCreate(msg) => self.on_message(&msg, received).await,
             Event::InteractionCreate(i) => {
                 let span = self.command_span(interaction_label(&i), "interaction", i.author_id().map(|u| u.get() as i64), received);
-                traced(span, self.on_interaction(&i, sender, received, login_guard)).await
+                traced(span, self.on_interaction_with_colors(&i, sender, received, login_guard, &color_values)).await
             }
             event => self.on_roster_event(event, sender).await,
         }
@@ -1207,9 +1229,10 @@ impl Bot {
         use tracing::Instrument as _;
         async {
             let out = self.run_text(&ctx, &prefix, cmd).await;
-            let sent = crate::card::send::<twilight_model::channel::Message>(
+            let sent = crate::card::send_with_overflow::<twilight_model::channel::Message>(
                 &self.http,
                 self.http.create_message(channel).flags(V2).components(&out.card()).attachments(&out.files),
+                out.overflow.as_ref(),
             ).await;
             // Logged inside the span, so telemetry counts the failure against the command.
             sent.inspect_err(|e| tracing::error!(error = %redacted(e), "command reply failed"))?;
@@ -1233,7 +1256,7 @@ impl Bot {
             _ = typing => response.await,
         };
         let sending = Instant::now();
-        crate::card::send::<twilight_model::channel::Message>(
+        crate::card::send_with_overflow::<twilight_model::channel::Message>(
             &self.http,
             self.http
                 .create_message(msg.channel_id)
@@ -1241,6 +1264,7 @@ impl Bot {
                 .components(&out.card())
                 .attachments(&out.files)
                 .reply(msg.id),
+            out.overflow.as_ref(),
         )
         .await?;
         tracing::debug!(cmd = name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "text reply delivered");
@@ -1261,7 +1285,19 @@ impl Bot {
         }
     }
 
+    #[cfg(test)]
     async fn on_interaction(&self, i: &Interaction, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
+        self.on_interaction_with_colors(i, sender, received, login_guard, &HashMap::new()).await
+    }
+
+    async fn on_interaction_with_colors(
+        &self,
+        i: &Interaction,
+        sender: &MessageSender,
+        received: Instant,
+        login_guard: Option<crate::ingest::BusyGuard>,
+        color_values: &HashMap<String, Option<u32>>,
+    ) -> Result<()> {
         let Some(user) = i.author() else { return Ok(()) };
         let ctx = Ctx {
             received,
@@ -1280,7 +1316,7 @@ impl Bot {
                 Box::pin(self.on_component(i, data, &ctx)).await
             }
             Some(InteractionData::ModalSubmit(data)) => {
-                Box::pin(self.on_modal(i, data, &ctx, received, login_guard)).await
+                Box::pin(self.on_modal(i, data, &ctx, received, login_guard, color_values)).await
             }
             _ => self.ephemeral(i, "This interaction is no longer supported. Please run the command again.").await,
         }
@@ -1315,6 +1351,13 @@ impl Bot {
             client.create_response(i.id, &i.token, &login_modal()).await?;
             return Ok(());
         }
+        if let Cmd::Explore(crate::explore::ExploreCmd::Color { ref hex }) = cmd
+            && hex.trim().is_empty()
+        {
+            let modal = crate::card::color_picker_modal_json(crate::explore::COLOR_MODAL_ID, "Albums by Color", COLOR);
+            crate::card::send_raw_interaction_callback(&self.http, self.app_id, i.id, &i.token, &modal).await?;
+            return Ok(());
+        }
         // Fast O(1) in-memory registration check before deferring: avoids public channel spam for unregistered users.
         if cmd.requires_account() && !self.db().is_registered(ctx.discord_id) {
             return self.ephemeral_out(i, &login_first()).await;
@@ -1343,6 +1386,11 @@ impl Bot {
         }
         if data.custom_id == LOGIN_BUTTON {
             client.create_response(i.id, &i.token, &login_modal()).await?;
+            return Ok(());
+        }
+        if let Some(default_rgb) = crate::explore::parse_color_button(&data.custom_id) {
+            let modal = crate::card::color_picker_modal_json(crate::explore::COLOR_MODAL_ID, "Albums by Color", default_rgb);
+            crate::card::send_raw_interaction_callback(&self.http, self.app_id, i.id, &i.token, &modal).await?;
             return Ok(());
         }
         if let Some((source, owner)) = parse_reexport_button(&data.custom_id) {
@@ -1512,10 +1560,22 @@ impl Bot {
         }
         if is_own_card {
             let mut updated = i.message.as_ref().unwrap().components.clone();
-            update_np_card_feedback(&mut updated, owner, recording, new_score);
-            crate::card::send::<twilight_model::channel::Message>(
+            let had_overflow = update_np_card_feedback(&mut updated, owner, recording, new_score);
+            let overflow = if had_overflow {
+                match self.np_overflow_cache.get(&(owner, recording.to_owned())) {
+                    Some(menu) => Some(menu),
+                    None => {
+                        let links = self.recording_links(recording).await;
+                        crate::social::np_overflow_menu(&links, &self.platform_emojis)
+                    }
+                }
+            } else {
+                None
+            };
+            crate::card::send_with_overflow::<twilight_model::channel::Message>(
                 &self.http,
                 client.update_response(&i.token).flags(V2).components(Some(&updated)),
+                overflow.as_ref(),
             ).await?;
         } else {
             let msg = match new_score {
@@ -1570,8 +1630,18 @@ impl Bot {
     async fn on_modal(
         &self, i: &Interaction, data: &twilight_model::application::interaction::modal::ModalInteractionData,
         ctx: &Ctx, received: Instant, login_guard: Option<crate::ingest::BusyGuard>,
+        color_values: &HashMap<String, Option<u32>>,
     ) -> Result<()> {
         let client = self.http.interaction(self.app_id);
+        if data.custom_id == crate::explore::COLOR_MODAL_ID {
+            let Some(Some(rgb)) = color_values.get("color").copied() else {
+                return self.ephemeral(i, "Pick a color and try again.").await;
+            };
+            let hex = format!("{rgb:06x}");
+            let cmd = Cmd::Explore(crate::explore::ExploreCmd::Color { hex });
+            self.respond(i.id, &i.token, false, received, self.run(ctx, cmd)).await?;
+            return Ok(());
+        }
         if data.custom_id.starts_with("chm:") {
             let value = |id: &str| data.components.iter().find_map(|c| modal_values(c, id)).unwrap_or_default();
             let Some((owner, chart)) = crate::chart::from_modal(&data.custom_id, value) else {
@@ -1622,9 +1692,10 @@ impl Bot {
         client.create_response(i.id, &i.token, &resp).await?;
         let out = run.await.unwrap_or_else(failed);
         // `embeds: []` clears the embed of a page sent before the cards.
-        crate::card::send::<twilight_model::channel::Message>(
+        crate::card::send_with_overflow::<twilight_model::channel::Message>(
             &self.http,
             client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())),
+            out.overflow.as_ref(),
         ).await?;
         Ok(())
     }
@@ -1647,9 +1718,10 @@ impl Bot {
     /// An ephemeral card reply with its interactive components (e.g. `login_first()`).
     async fn ephemeral_out(&self, i: &Interaction, out: &Out) -> Result<()> {
         let resp = ChannelMessageBuilder::new().components(out.card()).flags(MessageFlags::EPHEMERAL | V2).build();
-        crate::card::send::<twilight_http::response::marker::EmptyBody>(
+        crate::card::send_with_overflow::<twilight_http::response::marker::EmptyBody>(
             &self.http,
             self.http.interaction(self.app_id).create_response(i.id, &i.token, &resp),
+            out.overflow.as_ref(),
         ).await?;
         Ok(())
     }
@@ -1679,9 +1751,10 @@ impl Bot {
                 // the card (a track called "<@id>") must not ping anyone.
                 let none = twilight_model::channel::message::AllowedMentions::default();
                 let resp = ChannelMessageBuilder::new().components(out.card()).flags(flags).allowed_mentions(none).build();
-                crate::card::send::<twilight_http::response::marker::EmptyBody>(
+                crate::card::send_with_overflow::<twilight_http::response::marker::EmptyBody>(
                     &self.http,
                     client.create_response(id, token, &resp),
+                    out.overflow.as_ref(),
                 ).await?;
             }
             ready => {
@@ -1691,9 +1764,10 @@ impl Bot {
                     None => run.await,
                 };
                 let out = out.unwrap_or_else(failed);
-                crate::card::send::<twilight_model::channel::Message>(
+                crate::card::send_with_overflow::<twilight_model::channel::Message>(
                     &self.http,
                     client.update_response(token).flags(V2).components(Some(&out.card())).attachments(&out.files),
+                    out.overflow.as_ref(),
                 ).await?;
             }
         }
@@ -2098,13 +2172,19 @@ impl Bot {
                 _ => None,
             })
         };
+        let recording = crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone());
         let art = async {
             let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()).await;
             let accent = self.accent_color(&art);
             (art, accent)
         };
-        let (plays, artist_id, (art, accent)) = tokio::join!(plays, artist_id_fut, art);
-        let recording = crate::names::uuid(&mapping["recording_mbid"]).or_else(|| t.recording_mbid.clone());
+        let links_fut = async {
+            match recording.as_deref() {
+                Some(rec) => self.recording_links(rec).await,
+                None => Vec::new(),
+            }
+        };
+        let (plays, artist_id, (art, accent), rec_links) = tokio::join!(plays, artist_id_fut, art, links_fut);
         let feedback = match (&user, recording.as_deref()) {
             (Some(u), Some(rec)) => self.db().stored_feedback(u.id, rec).await.ok().flatten(),
             _ => None,
@@ -2149,11 +2229,42 @@ impl Bot {
             }));
         let components = artist_id.ok().flatten().map(|id| vec![crate::social::np_wk_button(id)]).unwrap_or_default();
         let card_owner = if user.is_some() { target.unwrap_or(ctx.discord_id) } else { 0 };
-        let below = recording
-            .as_deref()
-            .map(|rec| vec![crate::social::np_feedback_row(card_owner, rec, feedback)])
-            .unwrap_or_default();
-        Ok(Out { embed: with_art(embed, art), components, below, files: Vec::new(), reexport_owner: None })
+        let links = crate::platforms::merge_track_links(&t, &rec_links);
+        let (below, overflow) = crate::social::np_below(card_owner, recording.as_deref(), feedback, &links, &self.platform_emojis);
+        if card_owner != 0
+            && let (Some(rec), Some(menu)) = (recording.as_deref(), overflow.as_ref())
+        {
+            self.np_overflow_cache.insert((card_owner, rec.to_owned()), menu.clone());
+        }
+        Ok(Out { embed: with_art(embed, art), components, below, overflow, files: Vec::new(), reexport_owner: None })
+    }
+
+    /// Public streaming links for a recording from ListenBrainz metadata, cached in memory for 24h.
+    async fn recording_links(&self, recording_mbid: &str) -> Vec<crate::platforms::TrackLink> {
+        let key = recording_mbid.to_owned();
+        if let Some(cached) = self.links_cache.get(&key) {
+            return cached;
+        }
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            self.ingest.lb.recording_meta(recording_mbid),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(meta)) => {
+                let links = crate::platforms::extract_recording_links(&meta);
+                self.links_cache.insert(key, links.clone());
+                links
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(error = %redacted(e.as_ref()), "recording links lookup failed");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::debug!("recording links lookup timed out");
+                Vec::new()
+            }
+        }
     }
 
     /// The card's accent: its cover's colour when a chart already holds that image, else `COLOR`. Never
@@ -2291,6 +2402,7 @@ impl Bot {
                         embed: reply(text),
                         components: vec![reexport_update_row(ctx.discord_id, true)],
                         below: Vec::new(),
+                        overflow: None,
                         files: Vec::new(),
                         reexport_owner: None,
                     }
@@ -2369,7 +2481,7 @@ impl Bot {
         };
         let embed = reply(format!("{} · **{}** in total. {status}{}", count(n, "new listen"), num(stored.listens), stored.uncounted_note()));
         let components = if show_reexport_btn { vec![reexport_update_row(ctx.discord_id, no_token)] } else { Vec::new() };
-        Ok(Out { embed, components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed, components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None })
     }
 
     async fn wk_cmd(&self, ctx: &Ctx, user: &crate::db::User, kind: Kind, global: bool, query: Option<String>) -> Result<Out> {
@@ -2464,7 +2576,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        Ok(Out { embed: with_art(embed, art), components, below: Vec::new(), files: Vec::new(), reexport_owner: None }
+        Ok(Out { embed: with_art(embed, art), components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
             .with_reexport(ctx.discord_id, true, user))
     }
 
@@ -2815,7 +2927,7 @@ fn np_details(t: &crate::lb::TrackMetadata, recording: Option<&str>, played_at: 
     let has_ts = played_at.filter(|&at| at > 0);
     let mut parts = Vec::new();
     if let Some(at) = has_ts { parts.push(format!("Played <t:{at}:R>")); }
-    if let Some(service) = t.service { parts.push(service.to_owned()); }
+    if let Some(service) = t.service.as_deref() { parts.push(escape(&crate::draw::clip(service, 40))); }
     let time = |ms: i32| format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
     if let Some(length) = t.length_ms {
         parts.push(match t.played_ms.filter(|&ms| past && ms >= 0 && ms < length) {
@@ -2904,6 +3016,7 @@ fn remove_confirm_card(owner: i64) -> Out {
         embed,
         components: vec![Component::ActionRow(ActionRow { components: vec![confirm, cancel], id: None })],
         below: Vec::new(),
+        overflow: None,
         files: Vec::new(),
         reexport_owner: None,
     }
@@ -3044,6 +3157,7 @@ impl Bot {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: buttons, id: None })],
             below: Vec::new(),
+            overflow: None,
             files: Vec::new(),
             reexport_owner: None,
         }
@@ -3188,6 +3302,7 @@ impl Bot {
             embed,
             components: vec![Component::ActionRow(ActionRow { components: vec![menu], id: None })],
             below: Vec::new(),
+            overflow: None,
             files: Vec::new(),
             reexport_owner: None,
         }
@@ -3195,8 +3310,10 @@ impl Bot {
 }
 
 /// Updates an existing `,np` message's Components V2 payload in place after the card owner toggles Love/Hate:
-/// updates the `❤️`/`💔` badge on the track line inside the `Container` and the active button style below it.
-fn update_np_card_feedback(components: &mut [Component], owner: i64, recording: &str, new_score: i8) {
+/// updates the `❤️`/`💔` badge on the track line inside the `Container` and the active button style below it,
+/// while preserving any sibling link button and returning whether an Overflow Menu (`Component::Unknown(25)`)
+/// was stripped so the caller can re-inject it via `card::send_with_overflow`.
+fn update_np_card_feedback(components: &mut [Component], owner: i64, recording: &str, new_score: i8) -> bool {
     let badge = match new_score {
         1 => " ❤️",
         -1 => " 💔",
@@ -3234,15 +3351,27 @@ fn update_np_card_feedback(components: &mut [Component], owner: i64, recording: 
         }
     }
     let active = (new_score != 0).then_some(i16::from(new_score));
-    let replacement = crate::social::np_feedback_row(owner, recording, active);
-    if let Some(row) = components.iter_mut().skip(1).find(|c| {
+    let mut had_overflow = false;
+    if let Some(Component::ActionRow(row)) = components.iter_mut().skip(1).find(|c| {
         matches!(
             c,
             Component::ActionRow(r) if r.components.iter().any(|b| matches!(b, Component::Button(btn) if btn.custom_id.as_deref().is_some_and(|id| id.starts_with("npfb:"))))
         )
     }) {
-        *row = replacement;
+        let mut next = crate::social::np_feedback_buttons(owner, recording, active);
+        for existing in row.components.drain(..) {
+            match existing {
+                Component::Button(ref btn) if btn.custom_id.as_deref().is_some_and(|id| id.starts_with("npfb:")) => {}
+                Component::Unknown(crate::card::OVERFLOW_MENU_TYPE) => {
+                    had_overflow = true;
+                }
+                Component::Unknown(_) => {}
+                other => next.push(other),
+            }
+        }
+        row.components = next;
     }
+    had_overflow
 }
 
 #[cfg(test)]
@@ -4003,16 +4132,19 @@ pub(crate) mod tests {
 
     #[test]
     fn np_details_only_shows_reported_playback_for_past_listens() {
-        let track = |service| serde_json::from_value(serde_json::json!({
-            "artist_name": "Artist", "track_name": "Song", "additional_info": {
-                "music_service": service, "duration_ms": 251000, "duration_played_ms": 134000
-            }
+        let track = |info: serde_json::Value| serde_json::from_value(serde_json::json!({
+            "artist_name": "Artist", "track_name": "Song", "additional_info": info
         })).unwrap();
-        let t = track("spotify.com");
+        let t = track(serde_json::json!({"music_service": "spotify.com", "duration_ms": 251000, "duration_played_ms": 134000}));
         assert_eq!(np_details(&t, None, None), "\n-# Spotify · 4:11");
         assert_eq!(np_details(&t, None, Some(1764288000)), "\n-# Played <t:1764288000:R> · Spotify · 2:14 of 4:11");
         assert_eq!(np_details(&t, None, Some(0)), "\n-# Spotify · Played 2:14 of 4:11");
-        assert_eq!(np_details(&track("private.local"), None, None), "\n-# 4:11");
+        let navidrome = track(serde_json::json!({"music_service_name": "navidrome", "submission_client": "multi-scrobbler", "duration": 223}));
+        assert_eq!(np_details(&navidrome, None, None), "\n-# Navidrome · 3:43");
+        let custom = track(serde_json::json!({"media_player": "feishin", "duration": 223}));
+        assert_eq!(np_details(&custom, None, None), "\n-# Feishin · 3:43");
+        let raw_url = track(serde_json::json!({"music_service": "https://music.example.com", "duration_ms": 251000}));
+        assert_eq!(np_details(&raw_url, None, None), "\n-# 4:11");
     }
 
     #[test]
@@ -4815,10 +4947,25 @@ pub(crate) mod tests {
             .footer(EmbedFooterBuilder::new("100 artist plays · 20 album plays · 5 track plays"))
             .thumbnail(twilight_util::builder::embed::ImageSource::url("https://coverartarchive.org/release/76df3287-6cda-33eb-8e9a-044b5e15ffdd/829521842-250.jpg").unwrap())
             .build();
+        let sp = crate::platforms::TrackLink {
+            platform: crate::platforms::Platform::Spotify,
+            url: "https://open.spotify.com/track/6LgJvl0Xdtc73RJ1mmpotq".into(),
+        };
+        let mut emojis = HashMap::new();
+        emojis.insert(
+            crate::platforms::Platform::Spotify,
+            twilight_model::channel::message::EmojiReactionType::Custom {
+                animated: false,
+                id: Id::new(123456),
+                name: Some("spotify".into()),
+            },
+        );
+        let (below, overflow) = crate::social::np_below(owner, Some(rec), None, std::slice::from_ref(&sp), &emojis);
         let out = Out {
             embed,
             components: vec![crate::social::np_wk_button(7)],
-            below: vec![crate::social::np_feedback_row(owner, rec, None)],
+            below,
+            overflow,
             files: Vec::new(),
             reexport_owner: None,
         };
@@ -4843,18 +4990,27 @@ pub(crate) mod tests {
 
         assert_eq!(styles(&components), (ButtonStyle::Secondary, ButtonStyle::Secondary));
 
-        update_np_card_feedback(&mut components, owner, rec, 1);
+        assert!(!update_np_card_feedback(&mut components, owner, rec, 1));
         assert!(track_text(&components).contains("**[Paranoid Android](https://listenbrainz.org/track/x/)** ❤️"));
         assert_eq!(styles(&components), (ButtonStyle::Success, ButtonStyle::Secondary));
+        // The sibling textless Spotify Link button survives feedback toggles intact.
+        let Component::ActionRow(r) = &components[1] else { panic!() };
+        assert_eq!(r.components.len(), 3);
+        assert!(matches!(&r.components[2], Component::Button(b) if b.style == ButtonStyle::Link && b.label.is_none() && b.url.as_deref() == Some(sp.url.as_str())));
         twilight_validate::message::components(&components, true).unwrap();
 
-        update_np_card_feedback(&mut components, owner, rec, -1);
+        assert!(!update_np_card_feedback(&mut components, owner, rec, -1));
         let text = track_text(&components);
         assert!(text.contains("**[Paranoid Android](https://listenbrainz.org/track/x/)** 💔") && !text.contains("❤️"));
         assert_eq!(styles(&components), (ButtonStyle::Secondary, ButtonStyle::Danger));
         twilight_validate::message::components(&components, true).unwrap();
 
-        update_np_card_feedback(&mut components, owner, rec, 0);
+        // Simulate Discord echoing an Overflow Menu (`type: 25`) that twilight deserialized as Unknown(25).
+        if let Component::ActionRow(r) = &mut components[1] {
+            r.components.pop();
+            r.components.push(Component::Unknown(crate::card::OVERFLOW_MENU_TYPE));
+        }
+        assert!(update_np_card_feedback(&mut components, owner, rec, 0));
         let text = track_text(&components);
         assert!(!text.contains("❤️") && !text.contains("💔"));
         assert_eq!(styles(&components), (ButtonStyle::Secondary, ButtonStyle::Secondary));

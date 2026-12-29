@@ -203,7 +203,7 @@ pub struct TrackMetadata {
     /// Public streaming/origin URL from the listen payload (`additional_info.origin_url`), used as a fallback link.
     pub origin_url: Option<String>,
     #[serde(skip)]
-    pub service: Option<&'static str>,
+    pub service: Option<std::borrow::Cow<'static, str>>,
     /// Track length the player sent.
     pub length_ms: Option<i32>,
     /// How long it actually played, when the player says.
@@ -1057,6 +1057,11 @@ impl Lb {
     /// listen's mapping may pick another release (single, deluxe); taking it from here keeps the cover in line with the page.
     pub async fn recording_release(&self, recording_mbid: &str) -> Result<Value> {
         Ok(self.recording_releases(&[recording_mbid]).await?.remove(recording_mbid).unwrap_or_default())
+    }
+
+    /// ListenBrainz's `recording` metadata object for a single recording (including `url_rels` for streaming links).
+    pub async fn recording_meta(&self, recording_mbid: &str) -> Result<Value> {
+        Ok(self.metadata_batch("recording", "recording_mbids", None, "recording", &[recording_mbid]).await?.remove(recording_mbid).unwrap_or_default())
     }
 
     async fn metadata_batch(

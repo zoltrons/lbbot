@@ -586,7 +586,7 @@ impl Bot {
             let prefix = format!("flp:{}:{}:{target_uid}", ctx.discord_id, view.code());
             components.push(crate::social::pager_row(&prefix, clamped_page, pages));
         }
-        Ok(Out { embed: eb.build(), components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
+        Ok(Out { embed: eb.build(), components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None })
     }
 
     async fn load_featured_page(&self, scope: FeaturedScope, page: usize) -> Result<(Vec<FeaturedEntry>, i64)> {
