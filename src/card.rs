@@ -87,9 +87,11 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
 /// with a one-click Re-sync button when `reexport_owner` is `Some(discord_id)`.
 pub(crate) fn card_with_reexport(e: &Embed, rows: &[Component], reexport_owner: Option<i64>) -> Vec<Component> {
     // Discord shows escapes inside link text as they are, so a link's text only loses its square brackets.
+    // A leading emoji inside `### [❤️ Title](url)` breaks Discord's link parser, so keep it before `[`.
     let header_line = |prefix: &str, suffix: &str, t: &str, url: Option<&String>| -> String {
         if let Some(u) = url {
-            let linked = format!("{prefix}[{}]({u}){suffix}", link_text(t));
+            let (lead, body) = split_leading_emoji(t);
+            let linked = format!("{prefix}{lead}[{}]({u}){suffix}", link_text(body));
             if linked.chars().count() <= TEXT {
                 return linked;
             }
@@ -268,6 +270,15 @@ fn plain(s: &str) -> String {
         }
     }
     out
+}
+
+fn split_leading_emoji(s: &str) -> (&str, &str) {
+    let Some((first, rest)) = s.split_once(' ') else { return ("", s) };
+    if !first.is_empty() && !rest.is_empty() && !first.chars().any(char::is_alphanumeric) && !first.is_ascii() {
+        (&s[..first.len() + 1], rest)
+    } else {
+        ("", s)
+    }
 }
 
 fn text(content: String) -> Component {
@@ -513,6 +524,8 @@ pub(crate) mod tests {
         };
         assert_eq!(first(&e), "### [Vignette (Live) (Remix)](https://x.org/)");
         assert_eq!(first(&plain), "### a\\_b \\(c\\)");
+        let emoji = EmbedBuilder::new().title("❤️ Loved tracks · zoltron").url("https://x.org/").description("d").build();
+        assert_eq!(first(&emoji), "### ❤️ [Loved tracks · zoltron](https://x.org/)");
     }
 
     #[test]
