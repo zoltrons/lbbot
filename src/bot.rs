@@ -3669,7 +3669,8 @@ pub(crate) mod tests {
         let ctx = Ctx { received: std::time::Instant::now(), discord_id: 409, guild: None, name: "Test".into() };
         for arg in ["50 Cent", "0 50 Cent", "1000 50 Cent"] {
             let out = bot.hist(&ctx, &user, Hc::ArtistPace, Kind::Artist, arg).await?;
-            assert_eq!(out.embed.title.as_deref(), Some("Your pace for 50 Cent"));
+            assert_eq!(out.embed.title.as_deref(), Some("50 Cent"));
+            assert_eq!(out.embed.author.as_ref().map(|a| a.name.as_str()), Some("Artist pace"));
         }
         db.delete_user(id).await?;
         Ok(())

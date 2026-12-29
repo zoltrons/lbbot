@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use twilight_model::channel::message::Embed;
-use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder};
+use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder};
 
 use twilight_model::{channel::message::Component, http::attachment::Attachment};
 use twilight_util::builder::embed::ImageSource;
@@ -305,7 +305,7 @@ pub(crate) fn ordinal(n: i64) -> String {
         (3, _) => "rd",
         _ => "th",
     };
-    format!("{n}{suffix}")
+    format!("{}{suffix}", crate::bot::num(n))
 }
 
 pub(crate) fn kind_word(kind: Kind) -> &'static str {
@@ -462,11 +462,58 @@ impl Bot {
                 return Ok(reply("No listens yet.").into());
             }
             let Some(entry) = entry else {
-                return Ok(reply(format!("{} has {total} stored listens; pick a number from 1 to {total}.", escape(&target_ctx.name))).into());
+                return Ok(reply(format!("{} has {} stored listens; pick a number from 1 to {}.", escape(&target_ctx.name), crate::bot::num(total), crate::bot::num(total))).into());
             };
-            let names = self.names_of(Kind::Track, [entry.track]).await?;
-            let out = embed(format!("{}'s {} listen", target_ctx.name, ordinal(n)), format!("**{}**\n{} ({})", names[&entry.track], date(entry.ts), ago(entry.ts)));
-            return Ok(Out::from(with_note(out.build(), note)).with_reexport(owner_discord, is_self, user));
+            let (artist, track) = match self.db().name_parts(Kind::Track, &[entry.track]).await?.remove(&entry.track) {
+                Some(parts) => parts,
+                None => (String::new(), "?".into()),
+            };
+            let album = if entry.album > 0 {
+                self.db().name_parts(Kind::Album, &[entry.album]).await?.remove(&entry.album).map(|(_, name)| name)
+            } else {
+                None
+            };
+            let fact_ids: Vec<i32> = if entry.recording > 0 && entry.recording != entry.track {
+                vec![entry.recording, entry.track]
+            } else {
+                vec![entry.track]
+            };
+            let facts = self.db().track_facts(&fact_ids).await.unwrap_or_default();
+            let db_mbid = (entry.recording > 0)
+                .then(|| facts.get(&entry.recording).and_then(|f| f.mbid.clone()))
+                .flatten()
+                .or_else(|| facts.get(&entry.track).and_then(|f| f.mbid.clone()));
+            let mapping = match db_mbid.as_deref() {
+                Some(id) => serde_json::json!({ "recording_mbid": id }),
+                None => serde_json::Value::Null,
+            };
+            let art = if !artist.is_empty() {
+                self.art(Kind::Track, &artist, Some(&track), album.as_deref(), mapping).await
+            } else {
+                Art::default()
+            };
+            let mb = db_mbid
+                .map(|id| format!("https://musicbrainz.org/recording/{id}"))
+                .or_else(|| crate::art::mb_url(Kind::Track, &art));
+            let mut desc = if artist.is_empty() {
+                String::new()
+            } else {
+                match &album {
+                    Some(al) => format!("**{}** · *{}*", escape(&artist), escape(al)),
+                    None => format!("**{}**", escape(&artist)),
+                }
+            };
+            let mut meta = vec![format!("Played {} ({})", date(entry.ts), ago(entry.ts))];
+            if let Some(mb) = mb {
+                meta.push(format!("[MusicBrainz]({mb})"));
+            }
+            if !desc.is_empty() { desc.push('\n'); }
+            desc.push_str(&format!("-# {}", meta.join(" · ")));
+            let out = embed(track, desc)
+                .author(EmbedAuthorBuilder::new(format!("{}'s {} listen", target_ctx.name, ordinal(n))).url(crate::lb::profile_url(&user.lb_name)))
+                .color(self.accent_color(&art))
+                .footer(EmbedFooterBuilder::new(format!("Listen #{} of {} in library", crate::bot::num(n), crate::bot::num(total))));
+            return Ok(Out::from(with_note(crate::art::with_art(out, art), note)).with_reexport(owner_discord, is_self, user));
         }
         if matches!(cmd, Hc::Total | Hc::TopDays) {
             // Only timestamps matter. Skip artist, credit and recording identity lookups.
@@ -546,18 +593,20 @@ impl Bot {
                     let of_id = h.counts_for(kind, id);
                     let ts: Vec<i64> = h.entries.iter().filter(|e| of_id(e)).map(|e| e.ts).collect();
                     let (count, first, last) = (ts.len(), ts.first().copied(), ts.last().copied());
-                    let title = if cmd == Hc::DiscoveryDate {
-                        format!("First listen · {raw_name}")
-                    } else {
-                        format!("Last listen · {raw_name}")
-                    };
+                    let header = if cmd == Hc::DiscoveryDate { "First listen" } else { "Last listen" };
                     let text = match (cmd, first, last) {
                         (Hc::DiscoveryDate, Some(t), _) => format!("First played **{name}** on **{}** ({}).", date(t), ago(t)),
                         (_, _, Some(t)) => format!("Last played **{name}** on **{}** ({}).", date(t), ago(t)),
                         _ => format!("You haven't listened to **{name}**."),
                     };
-                    let body = format!("{text}\n{} in total.", crate::bot::bold_count(count, "play"));
-                    let mut e = embed(title, body);
+                    let art = self.art_for_id(kind, id, &raw_name).await;
+                    let mut body = format!("{text}\n{} in total.", crate::bot::bold_count(count, "play"));
+                    if let Some(mb) = crate::art::mb_url(kind, &art) {
+                        body.push_str(&format!("\n-# [MusicBrainz]({mb})"));
+                    }
+                    let mut e = crate::art::apply_art(embed(raw_name, body), &art)
+                        .author(EmbedAuthorBuilder::new(header))
+                        .color(self.accent_color(&art));
                     if count > 1 {
                         let distinct = ts.iter().map(|&t| h.tz.day(t)).collect::<foldhash::HashSet<_>>().len();
                         let other = if cmd == Hc::DiscoveryDate {
@@ -574,7 +623,7 @@ impl Bot {
             Hc::Pace => {
                 let total = h.entries.len() as i64;
                 let goal = o.number.filter(|&g| g > 0).unwrap_or_else(|| stats::next_goal(total, false));
-                pace_embed("Your pace", &o, total, goal, &h.entries, |_| true)
+                embed("Your pace".into(), pace_desc(&o, total, goal, &h.entries, |_| true))
             }
             Hc::ArtistPace => {
                 // A full artist name wins over the optional leading goal: "50 Cent".
@@ -585,7 +634,14 @@ impl Bot {
                         let of_artist = h.counts_for(Kind::Artist, id);
                         let total = h.entries.iter().filter(|e| of_artist(e)).count() as i64;
                         let goal = goal.filter(|&g| g > 0).unwrap_or_else(|| stats::next_goal(total, true));
-                        pace_embed(&format!("Your pace for {name}"), &Opts::default(), total, goal, &h.entries, of_artist)
+                        let art = self.art(Kind::Artist, &name, None, None, serde_json::Value::Null).await;
+                        let mut desc = pace_desc(&Opts::default(), total, goal, &h.entries, of_artist);
+                        if let Some(mb) = crate::art::mb_url(Kind::Artist, &art) {
+                            desc.push_str(&format!("\n-# [MusicBrainz]({mb})"));
+                        }
+                        crate::art::apply_art(embed(name, desc), &art)
+                            .author(EmbedAuthorBuilder::new("Artist pace"))
+                            .color(self.accent_color(&art))
                     }
                     Err(e) => return Ok(e.into()),
                 }
@@ -868,19 +924,40 @@ impl Bot {
         Ok(Out { embed: with_note(embed, note), components, below: Vec::new(), files: Vec::new(), reexport_owner: None })
     }
 
+    async fn art_for_id(&self, kind: Kind, id: i32, raw_name: &str) -> Art {
+        match kind {
+            Kind::Artist => self.art(Kind::Artist, raw_name, None, None, serde_json::Value::Null).await,
+            Kind::Album | Kind::Track => match self.db().name_parts(kind, &[id]).await.ok().and_then(|mut m| m.remove(&id)) {
+                Some((artist, name)) if kind == Kind::Album => self.art(Kind::Album, &artist, None, Some(&name), serde_json::Value::Null).await,
+                Some((artist, name)) => self.art(Kind::Track, &artist, Some(&name), None, serde_json::Value::Null).await,
+                None => Art::default(),
+            },
+        }
+    }
+
     async fn streak(&self, h: &Hist) -> Result<EmbedBuilder> {
         let mut lines = Vec::new();
         let mut started = None;
+        let mut best: Option<(Kind, i32, String)> = None;
         for kind in [Kind::Artist, Kind::Album, Kind::Track] {
             if let Some((id, n, t)) = stats::streak(&h.entries, h.key(kind)).filter(|s| s.1 >= 2) {
-                let name = &self.names_of(kind, [id]).await?[&id];
-                lines.push(format!("{}: **{name}**, {} in a row", capitalized(&kind_word(kind)[..kind_word(kind).len() - 1]), crate::bot::count(n, "play")));
+                let raw = self.db().names(kind, &[id]).await?.remove(&id).unwrap_or_else(|| "?".into());
+                lines.push(format!("{}: **{}**, {} in a row", capitalized(&kind_word(kind)[..kind_word(kind).len() - 1]), escape(&raw), crate::bot::count(n, "play")));
                 started = started.min(Some(t)).or(Some(t));
+                best = Some((kind, id, raw));
             }
         }
-        Ok(match started {
-            Some(t) => embed("Current streak".into(), format!("{}\nStarted {}", lines.join("\n"), ago(t))),
-            None => embed("Current streak".into(), "No streak: your last two listens are by different artists.".into()),
+        Ok(match (started, best) {
+            (Some(t), Some((kind, id, raw))) => {
+                let art = self.art_for_id(kind, id, &raw).await;
+                let mut meta = vec![format!("Started {}", ago(t))];
+                if let Some(mb) = crate::art::mb_url(kind, &art) {
+                    meta.push(format!("[MusicBrainz]({mb})"));
+                }
+                crate::art::apply_art(embed("Current streak".into(), format!("{}\n-# {}", lines.join("\n"), meta.join(" · "))), &art)
+                    .color(self.accent_color(&art))
+            }
+            _ => embed("Current streak".into(), "No streak: your last two listens are by different artists.".into()),
         })
     }
 
@@ -1194,7 +1271,7 @@ fn goal_and_name(arg: &str) -> (Option<i64>, &str) {
 }
 
 /// When `matching` listens reach `goal` at the rate of the period (default: the last month; all time: since the first play).
-fn pace_embed(title: &str, o: &Opts, total: i64, goal: i64, entries: &[Entry], matching: impl Fn(&Entry) -> bool) -> EmbedBuilder {
+fn pace_desc(o: &Opts, total: i64, goal: i64, entries: &[Entry], matching: impl Fn(&Entry) -> bool) -> String {
     let (from, label) = match o.period.clone() {
         Some((Some(d), l)) => (now() - d * DAY, format!("last {l}")),
         Some((None, l)) => (entries.iter().find(|e| matching(e)).map_or(now(), |e| e.ts), l),
@@ -1202,7 +1279,7 @@ fn pace_embed(title: &str, o: &Opts, total: i64, goal: i64, entries: &[Entry], m
     };
     let recent = stats::range(entries, from, i64::MAX).iter().filter(|e| matching(e)).count() as f64;
     let per_day = recent / ((now() - from) as f64 / DAY as f64).max(1.0);
-    embed(title.to_owned(), pace_text(total, goal, per_day, &label, now()))
+    pace_text(total, goal, per_day, &label, now())
 }
 
 fn pace_text(total: i64, goal: i64, per_day: f64, label: &str, current: i64) -> String {

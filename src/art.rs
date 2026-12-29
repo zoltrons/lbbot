@@ -420,15 +420,31 @@ impl<K, V> std::ops::Deref for TtlCache<K, V> {
     }
 }
 
+/// MusicBrainz entity URL derived from a resolved ListenBrainz page URL (when an MBID is present).
+pub(crate) fn mb_url(kind: Kind, art: &Art) -> Option<String> {
+    let (lb_seg, mb_seg) = match kind {
+        Kind::Artist => ("artist", "artist"),
+        Kind::Album => ("album", "release-group"),
+        Kind::Track => ("track", "recording"),
+    };
+    let prefix = format!("https://listenbrainz.org/{lb_seg}/");
+    let mbid = art.url.as_deref()?.strip_prefix(&prefix)?.strip_suffix('/')?;
+    (!mbid.is_empty() && !mbid.contains('/')).then(|| format!("https://musicbrainz.org/{mb_seg}/{mbid}"))
+}
+
 /// Uses the cover as the thumbnail and the page link as the title link (a card without a title shows no link).
-pub(crate) fn with_art(mut embed: EmbedBuilder, art: Art) -> Embed {
-    if let Some(img) = art.cover.and_then(|u| ImageSource::url(crate::lb::thumb(&u, crate::lb::CARD_COVER_PX)).ok()) {
+pub(crate) fn apply_art(mut embed: EmbedBuilder, art: &Art) -> EmbedBuilder {
+    if let Some(img) = art.cover.as_deref().and_then(|u| ImageSource::url(crate::lb::thumb(u, crate::lb::CARD_COVER_PX)).ok()) {
         embed = embed.thumbnail(img);
     }
-    if let Some(url) = art.url {
+    if let Some(url) = art.url.as_deref() {
         embed = embed.url(url);
     }
-    embed.build()
+    embed
+}
+
+pub(crate) fn with_art(embed: EmbedBuilder, art: Art) -> Embed {
+    apply_art(embed, &art).build()
 }
 
 #[cfg(test)]
@@ -667,6 +683,16 @@ mod tests {
         assert_eq!(art.cover, None);
         assert!(bot.art_cache.iter().next().is_none(), "transient LB lookup failure must not be cached");
         Ok(())
+    }
+
+    #[test]
+    fn mb_url_derives_musicbrainz_links_only_from_entity_pages() {
+        let with = |url: &str| Art { cover: None, tags: None, url: Some(url.into()) };
+        assert_eq!(mb_url(Kind::Artist, &with("https://listenbrainz.org/artist/abc-123/")).as_deref(), Some("https://musicbrainz.org/artist/abc-123"));
+        assert_eq!(mb_url(Kind::Album, &with("https://listenbrainz.org/album/rg-1/")).as_deref(), Some("https://musicbrainz.org/release-group/rg-1"));
+        assert_eq!(mb_url(Kind::Track, &with("https://listenbrainz.org/track/rec-1/")).as_deref(), Some("https://musicbrainz.org/recording/rec-1"));
+        assert_eq!(mb_url(Kind::Track, &with("https://listenbrainz.org/search/?search_term=x")), None);
+        assert_eq!(mb_url(Kind::Track, &Art::default()), None);
     }
 
     #[test]

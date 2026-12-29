@@ -394,18 +394,25 @@ impl Bot {
                 Some((artist, track)) => self.art(Kind::Track, artist, Some(track), None, serde_json::Value::Null).await,
                 None => Default::default(),
             };
+            let track_line = match art.url.as_deref() {
+                Some(url) => format!("**[{}]({url})**", crate::bot::link_text(&track_title)),
+                None => format!("**{}**", escape(&track_title)),
+            };
+            let mb_line = crate::art::mb_url(Kind::Track, &art)
+                .map(|mb| format!("\n-# [MusicBrainz]({mb})"))
+                .unwrap_or_default();
             let e = embed(
                 "🎰 Server Roulette".into(),
                 format!(
-                    "**{}**\n\nRecommended from **{}**'s library ({}, and you have **0** plays).",
-                    escape(&track_title),
+                    "{track_line}\n\nRecommended from **{}**'s library ({}, and you have **0** plays).{mb_line}",
                     escape(&member_name),
                     count(their_plays, "play"),
                 ),
             )
             .color(self.accent_color(&art))
             .footer(EmbedFooterBuilder::new("A random member's favorite (5+ plays) that you haven't played yet"));
-            return Ok(crate::art::with_art(e, art).into());
+            let cover_only = crate::art::Art { cover: art.cover, ..Default::default() };
+            return Ok(crate::art::with_art(e, cover_only).into());
         }
 
         if let Err(e) = self.ingest.refresh_for_command(user).await {
@@ -426,17 +433,24 @@ impl Bot {
         let idx = pseudo_rand(user.id as u64 ^ (h.entries.len() as u64), vault.len());
         let (tid, plays, last) = vault[idx];
         let parts = self.db().name_parts(Kind::Track, &[tid]).await?.remove(&tid);
-        let (escaped_title, art) = match parts {
+        let (raw_title, art) = match parts {
             Some((artist, track)) => {
                 let art = self.art(Kind::Track, &artist, Some(&track), None, serde_json::Value::Null).await;
-                (escape(&format!("{artist} - {track}")), art)
+                (format!("{artist} - {track}"), art)
             }
-            None => (self.names_of(Kind::Track, [tid]).await?.remove(&tid).unwrap_or_else(|| "?".into()), Default::default()),
+            None => (self.db().names(Kind::Track, &[tid]).await?.remove(&tid).unwrap_or_else(|| "?".into()), Default::default()),
         };
+        let track_line = match art.url.as_deref() {
+            Some(url) => format!("**[{}]({url})**", crate::bot::link_text(&raw_title)),
+            None => format!("**{}**", escape(&raw_title)),
+        };
+        let mb_line = crate::art::mb_url(Kind::Track, &art)
+            .map(|mb| format!("\n-# [MusicBrainz]({mb})"))
+            .unwrap_or_default();
         let e = embed(
             "🎰 Vault Roulette".into(),
             format!(
-                "**{escaped_title}**\n\nYou played this **{}**, last heard {} ({}).",
+                "{track_line}\n\nYou played this **{}**, last heard {} ({}).{mb_line}",
                 count(plays, "time"),
                 date(last),
                 ago(last),
@@ -447,7 +461,8 @@ impl Bot {
             "Picked from {} forgotten tracks (unplayed for {window_note}) · try `,roulette server`",
             num(vault.len())
         )));
-        Ok(Out::from(with_note(crate::art::with_art(e, art), user.indexing_note())).with_reexport(ctx.discord_id, true, user))
+        let cover_only = crate::art::Art { cover: art.cover, ..Default::default() };
+        Ok(Out::from(with_note(crate::art::with_art(e, cover_only), user.indexing_note())).with_reexport(ctx.discord_id, true, user))
     }
 
     /// `,awards` / `,superlatives` — Fun server-wide awards card.
