@@ -678,7 +678,7 @@ async fn fetch_radio(lb: &crate::lb::Lb, prompt: &str, mode: &'static str) -> Re
     let first = lb.lb_radio(prompt, mode).await;
     let should_fallback = match &first {
         Ok(r) => r.tracks.is_empty(),
-        Err(e) => !crate::lb::unavailable(e),
+        Err(e) => !crate::lb::unavailable(e) && !crate::lb::unauthorized(e),
     };
     if mode == "hard" && should_fallback
         && let Ok(fallback) = lb.lb_radio(prompt, "medium").await
@@ -822,6 +822,13 @@ mod tests {
         assert!(fetch_radio(&lb, "tag:raretag", "hard").await.is_err());
         let outage_paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
         assert!(outage_paths.iter().all(|p| p.contains("mode=hard")), "outage must not fall back: {outage_paths:?}");
+        // Auth errors (401) must not fall back to medium either.
+        let (addr, server) = crate::lb::tests::fake_lb(&[(401, 20, r#"{"error":"auth required"}"#); 1]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
+        let err = fetch_radio(&lb, "artist:Radiohead", "hard").await.unwrap_err();
+        assert!(crate::lb::unauthorized(&err));
+        let auth_paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(auth_paths.len(), 1, "401 must not fall back: {auth_paths:?}");
         Ok(())
     }
 }
