@@ -1696,7 +1696,17 @@ impl Bot {
         let lb_arg = if target_id.is_none() { crate::hist::lb_user(&rest) } else { None };
 
         if let Some(lb_name) = lb_arg {
-            return self.sources_live(&lb_name, &lb_name, from, &period_label, false).await;
+            let Some((counts, untagged, scanned)) = self.fetch_sources_live(&lb_name, from).await? else {
+                return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(&lb_name))).into());
+            };
+            return Ok(render_sources_card(
+                &lb_name,
+                &period_label,
+                counts,
+                untagged,
+                SourcesOrigin::LiveOutsider { scanned },
+                &self.platform_emojis,
+            ));
         }
         let Some(caller) = caller else {
             return Ok(crate::bot::login_first());
@@ -1726,10 +1736,25 @@ impl Bot {
         }
         let tagged: usize = by_id.values().sum();
         let total = tagged + untagged;
-        // Before a full re-export, older chunks have `service = 0`: fall back to the newest 1,000 LB listens
-        // whenever stored source coverage is missing or sparse (<10% of at least 20 plays).
-        if tagged == 0 || (total >= 20 && tagged * 10 < total) {
-            return self.sources_live(&user.lb_name, &display, from, &period_label, true).await;
+        // Before a full re-export, older chunks have `service = 0`. When stored source coverage is missing or
+        // sparse (and below what a single 1,000-listen LB fetch can return), check LB live and prefer it only
+        // if LB actually has more tagged listens than DB (avoiding an infinite re-export prompt for histories
+        // whose older Last.fm imports legitimately lack source metadata).
+        if tagged == 0 || (tagged < 1000 && total >= 20 && tagged * 10 < total) {
+            let live = self.fetch_sources_live(&user.lb_name, from).await?;
+            if let Some((live_counts, live_untagged, scanned)) = live {
+                let live_tagged: usize = live_counts.iter().map(|(_, n)| *n).sum();
+                if live_tagged > tagged || tagged == 0 {
+                    return Ok(render_sources_card(
+                        &display,
+                        &period_label,
+                        live_counts,
+                        live_untagged,
+                        SourcesOrigin::LiveFallback { scanned },
+                        &self.platform_emojis,
+                    ));
+                }
+            }
         }
         let ids: Vec<i32> = by_id.keys().copied().collect();
         let names = self.db().service_names(&ids).await?;
@@ -1745,19 +1770,11 @@ impl Bot {
         Ok(out.with_reexport(ctx.discord_id, target_id.is_none(), &user))
     }
 
-    async fn sources_live(
-        &self,
-        lb_name: &str,
-        display: &str,
-        from: i64,
-        period_label: &str,
-        registered: bool,
-    ) -> Result<Out> {
+    /// Fetches up to the newest 1,000 listens from ListenBrainz and counts their sources (`None` if LB returns 404).
+    async fn fetch_sources_live(&self, lb_name: &str, from: i64) -> Result<Option<(Vec<(String, usize)>, usize, usize)>> {
         let listens = match self.ingest.lb.recent_listens(lb_name, 1000).await {
             Ok(list) => list,
-            Err(e) if crate::lb::not_found(&e) => {
-                return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(lb_name))).into());
-            }
+            Err(e) if crate::lb::not_found(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -1774,13 +1791,7 @@ impl Bot {
                 untagged += 1;
             }
         }
-        let counts: Vec<(String, usize)> = by_name.into_iter().collect();
-        let origin = if registered {
-            SourcesOrigin::LiveFallback { scanned }
-        } else {
-            SourcesOrigin::LiveOutsider { scanned }
-        };
-        Ok(render_sources_card(display, period_label, counts, untagged, origin, &self.platform_emojis))
+        Ok(Some((by_name.into_iter().collect(), untagged, scanned)))
     }
 }
 
@@ -1809,9 +1820,10 @@ fn render_sources_card(
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())));
     let source_count = counts.len();
     if counts.len() > 10 {
+        let extra = counts.len() - 10;
         let other: usize = counts.drain(10..).map(|(_, n)| n).sum();
         if other > 0 {
-            counts.push(("Other".to_owned(), other));
+            counts.push((format!("Other ({extra} more)"), other));
         }
     }
     const BAR_WIDTH: usize = 16;
@@ -1848,9 +1860,10 @@ fn render_sources_card(
             count(scanned, "listen"),
         ),
     };
+    let title: String = format!("Listening sources · {display} ({period_label})").chars().take(256).collect();
     EmbedBuilder::new()
         .color(crate::bot::ARCHIVE_COLOR)
-        .title(format!("Listening sources · {display} ({period_label})"))
+        .title(title)
         .description(lines.join("\n"))
         .footer(EmbedFooterBuilder::new(footer))
         .build()

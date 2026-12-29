@@ -3858,4 +3858,36 @@ mod tests {
         assert_eq!(facts[&track_id].released, None, "changing recording MBID clears stale release date");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn services_roundtrip_through_history_chunks() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+        let discord = 885_000 + i64::from(tag);
+        let u = db.upsert_user(discord, &format!("sources-test-{tag}"), "tok").await?;
+        let mk = |ts: i64, service: Option<&str>| Listen {
+            listened_at: ts as f64,
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: format!("Sources Artist {tag}"),
+                track_name: format!("Track {ts}"),
+                service: service.map(|s| std::borrow::Cow::Owned(s.to_owned())),
+                ..Default::default()
+            },
+        };
+        let entries = db.intern(&[mk(100, Some("Spotify")), mk(400, Some("Navidrome")), mk(700, None)]).await?;
+        assert!(entries[0].service > 0 && entries[1].service > 0 && entries[0].service != entries[1].service);
+        assert_eq!(entries[2].service, 0);
+        db.store(u, entries, true).await?;
+        let user = db.user(u).await?;
+        let (stored, _) = db.history_since(&user, None, i64::MIN).await?.expect("stored history");
+        let ids: Vec<i32> = stored.iter().map(|e| e.service).filter(|&id| id != 0).collect();
+        let names = db.service_names(&ids).await?;
+        assert_eq!(names.get(&stored[0].service).map(String::as_str), Some("Spotify"));
+        assert_eq!(names.get(&stored[1].service).map(String::as_str), Some("Navidrome"));
+        assert_eq!(stored[2].service, 0);
+        db.delete_user(u).await?;
+        Ok(())
+    }
 }

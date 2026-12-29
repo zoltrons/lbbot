@@ -1074,10 +1074,11 @@ fn interaction_guild(i: &Interaction) -> Option<i64> {
 impl Cmd {
     /// Whether this command requires a connected ListenBrainz account before it can do work.
     fn requires_account(&self) -> bool {
-        if let Cmd::Sources { arg } = self
-            && crate::hist::lb_user(&crate::hist::extract_mention(arg).1).is_some()
-        {
-            return false;
+        if let Cmd::Sources { arg } = self {
+            let (target_id, rest) = crate::hist::extract_mention(arg);
+            if target_id.is_none() && crate::hist::lb_user(&rest).is_some() {
+                return false;
+            }
         }
         !matches!(
             self,
