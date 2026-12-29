@@ -94,6 +94,11 @@ impl Platform {
         }
     }
 
+    /// Maps a normalized service/player display name (e.g. `"Spotify"`, `"TIDAL"`) back to its `Platform`.
+    pub(crate) fn from_service_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|p| p.label().eq_ignore_ascii_case(name.trim()))
+    }
+
     const fn rank(self) -> usize {
         match self {
             Self::Spotify => 0,
@@ -162,6 +167,18 @@ impl Platform {
             Self::SoundCloud => include_bytes!("../assets/platforms/soundcloud.png"),
             Self::AmazonMusic => include_bytes!("../assets/platforms/amazon_music.png"),
         }
+    }
+}
+
+/// Formats a Discord emoji for inline Markdown (`<:name:id>`, `<a:name:id>`, or Unicode).
+pub(crate) fn format_inline_emoji(emoji: &EmojiReactionType) -> String {
+    match emoji {
+        EmojiReactionType::Custom { animated, id, name } => {
+            let prefix = if *animated { "a" } else { "" };
+            let name = name.as_deref().unwrap_or("e");
+            format!("<{prefix}:{name}:{id}>")
+        }
+        EmojiReactionType::Unicode { name } => name.clone(),
     }
 }
 

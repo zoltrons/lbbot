@@ -776,6 +776,29 @@ impl Db {
                          FROM unnest($1::int[], $2::int[]) x(id, len) WHERE t.id = x.id AND coalesce(t.length_ms, 0) = 0")
                 .bind(ids).bind(lengths).execute(&self.0).await?;
         }
+        let mut service_names: Vec<String> = listens.iter()
+            .filter_map(|l| l.track_metadata.service.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        service_names.sort_unstable();
+        service_names.dedup();
+        let services: foldhash::HashMap<String, i32> = if service_names.is_empty() {
+            foldhash::HashMap::default()
+        } else {
+            sqlx::query(
+                "INSERT INTO services (name)
+                 SELECT DISTINCT ON (lower(x)) x FROM unnest($1::text[]) x
+                 WHERE NOT EXISTS (SELECT 1 FROM services s WHERE lower(s.name) = lower(x))
+                 ORDER BY lower(x), x ON CONFLICT DO NOTHING",
+            )
+            .bind(&service_names).execute(&self.0).await?;
+            sqlx::query_as(
+                "SELECT x, s.id FROM unnest($1::text[]) x JOIN services s ON lower(s.name) = lower(x)",
+            )
+            .bind(&service_names).fetch_all(&self.0).await?.into_iter().collect()
+        };
+
         Ok(listens
             .iter()
             .map(|l| {
@@ -791,6 +814,7 @@ impl Db {
                     started_before: m.start_offset().clamp(0, u16::MAX.into()) as u16,
                     // Last.fm counts a play after half the track or 4 minutes, so a replay can start that soon.
                     half_length: m.length_ms.map_or(0, |ms| (ms / 2000).clamp(0, 240) as u8),
+                    service: m.service.as_deref().and_then(|s| services.get(s).copied()).unwrap_or(0),
                     heard: m.heard,
                     track,
                     album: m.release_name.as_deref().and_then(|n| nested_get(&albums, a, n)).unwrap_or(0),
@@ -802,6 +826,15 @@ impl Db {
                 }
             })
             .collect())
+    }
+
+    /// Resolves interned listening service IDs (`Entry::service`) to their display names.
+    pub async fn service_names(&self, ids: &[i32]) -> Result<HashMap<i32, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(sqlx::query_as("SELECT id, name FROM services WHERE id = ANY($1)")
+            .bind(ids).fetch_all(&self.0).await?.into_iter().collect())
     }
 
     /// The other artists credited on each recording (see migration 0016). A credit's exact identity is filled in by

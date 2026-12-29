@@ -1685,6 +1685,176 @@ impl Bot {
         }
         Ok(embed("Server crown settings".into(), text).color(COLOR).build().into())
     }
+
+    /// `/sources` (`,sources`, `,src`, `,platforms`, `,players`, `,apps`): share of plays by music service / player.
+    /// Uses stored `history` (format 4) when populated for the requested period, falling back to the user's
+    /// last 1,000 listens on ListenBrainz for unindexed/pre-v4 histories and `lb-user` outsiders.
+    pub(crate) async fn sources(&self, ctx: &Ctx, caller: Option<&User>, arg: &str) -> Result<Out> {
+        let (target_id, rest) = crate::hist::extract_mention(arg);
+        let o = crate::hist::opts(&rest);
+        let (from, period_label) = crate::hist::since(&o, None, "all time");
+        let lb_arg = if target_id.is_none() { crate::hist::lb_user(&rest) } else { None };
+
+        if let Some(lb_name) = lb_arg {
+            return self.sources_live(&lb_name, &lb_name, from, &period_label, false).await;
+        }
+        let Some(caller) = caller else {
+            return Ok(crate::bot::login_first());
+        };
+        let (user, display, guild_scope) = match self.resolve_target(ctx, caller, target_id).await? {
+            Ok(v) => v,
+            Err(e) => return Ok(e.into()),
+        };
+        if let Err(e) = self.ingest.refresh_for_command(&user).await {
+            tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "refresh before sources failed");
+        }
+        let Some((entries, _)) = self.db().history_since(&user, guild_scope, from).await? else {
+            return Ok(if guild_scope.is_some() {
+                crate::hist::member_missing().into()
+            } else {
+                crate::hist::account_changed().into()
+            });
+        };
+        let mut by_id: HashMap<i32, usize> = HashMap::new();
+        let mut untagged = 0usize;
+        for e in &entries {
+            if e.service != 0 {
+                *by_id.entry(e.service).or_default() += 1;
+            } else {
+                untagged += 1;
+            }
+        }
+        let tagged: usize = by_id.values().sum();
+        let total = tagged + untagged;
+        // Before a full re-export, older chunks have `service = 0`: fall back to the newest 1,000 LB listens
+        // whenever stored source coverage is missing or sparse (<10% of at least 20 plays).
+        if tagged == 0 || (total >= 20 && tagged * 10 < total) {
+            return self.sources_live(&user.lb_name, &display, from, &period_label, true).await;
+        }
+        let ids: Vec<i32> = by_id.keys().copied().collect();
+        let names = self.db().service_names(&ids).await?;
+        let mut counts: Vec<(String, usize)> = Vec::with_capacity(by_id.len());
+        for (id, n) in by_id {
+            if let Some(name) = names.get(&id) {
+                counts.push((name.clone(), n));
+            } else {
+                untagged += n;
+            }
+        }
+        let out = render_sources_card(&display, &period_label, counts, untagged, SourcesOrigin::Stored, &self.platform_emojis);
+        Ok(out.with_reexport(ctx.discord_id, target_id.is_none(), &user))
+    }
+
+    async fn sources_live(
+        &self,
+        lb_name: &str,
+        display: &str,
+        from: i64,
+        period_label: &str,
+        registered: bool,
+    ) -> Result<Out> {
+        let listens = match self.ingest.lb.recent_listens(lb_name, 1000).await {
+            Ok(list) => list,
+            Err(e) if crate::lb::not_found(&e) => {
+                return Ok(reply(format!("There's no ListenBrainz user named **{}**.", escape(lb_name))).into());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut untagged = 0usize;
+        let mut scanned = 0usize;
+        for (meta, ts) in listens {
+            if ts < from || meta.skipped() {
+                continue;
+            }
+            scanned += 1;
+            if let Some(service) = meta.service.as_deref() {
+                *by_name.entry(service.to_owned()).or_default() += 1;
+            } else {
+                untagged += 1;
+            }
+        }
+        let counts: Vec<(String, usize)> = by_name.into_iter().collect();
+        let origin = if registered {
+            SourcesOrigin::LiveFallback { scanned }
+        } else {
+            SourcesOrigin::LiveOutsider { scanned }
+        };
+        Ok(render_sources_card(display, period_label, counts, untagged, origin, &self.platform_emojis))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SourcesOrigin {
+    Stored,
+    LiveFallback { scanned: usize },
+    LiveOutsider { scanned: usize },
+}
+
+fn render_sources_card(
+    display: &str,
+    period_label: &str,
+    mut counts: Vec<(String, usize)>,
+    untagged: usize,
+    origin: SourcesOrigin,
+    emojis: &HashMap<crate::platforms::Platform, EmojiReactionType>,
+) -> Out {
+    let tagged: usize = counts.iter().map(|(_, n)| *n).sum();
+    if tagged == 0 {
+        return reply(format!(
+            "No source or player information found in **{}**'s listens ({period_label}). Older imports (such as Last.fm) often don't report a player or service.",
+            escape(display),
+        )).into();
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())));
+    let source_count = counts.len();
+    if counts.len() > 10 {
+        let other: usize = counts.drain(10..).map(|(_, n)| n).sum();
+        if other > 0 {
+            counts.push(("Other".to_owned(), other));
+        }
+    }
+    const BAR_WIDTH: usize = 16;
+    let lines: Vec<String> = counts
+        .into_iter()
+        .map(|(name, n)| {
+            let pct = 100.0 * n as f64 / tagged as f64;
+            let filled = ((pct / 100.0) * BAR_WIDTH as f64).round().clamp(1.0, BAR_WIDTH as f64) as usize;
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(BAR_WIDTH - filled));
+            let icon = crate::platforms::Platform::from_service_name(&name)
+                .and_then(|p| emojis.get(&p))
+                .map(|e| format!("{} ", crate::platforms::format_inline_emoji(e)))
+                .unwrap_or_else(|| "💿 ".to_owned());
+            format!("{icon}**{}** — **{pct:.1}%** ({})\n`{bar}`", escape(&name), count(n, "play"))
+        })
+        .collect();
+    let untagged_note = if untagged > 0 {
+        format!(" · {} without source info", num(untagged))
+    } else {
+        String::new()
+    };
+    let footer = match origin {
+        SourcesOrigin::Stored => format!(
+            "{} across {}{untagged_note}",
+            count(tagged, "play"),
+            count(source_count, "source"),
+        ),
+        SourcesOrigin::LiveFallback { scanned } => format!(
+            "From last {} on ListenBrainz{untagged_note} · run /update full:true to index all-time sources",
+            count(scanned, "listen"),
+        ),
+        SourcesOrigin::LiveOutsider { scanned } => format!(
+            "Based on last {} on ListenBrainz{untagged_note}",
+            count(scanned, "listen"),
+        ),
+    };
+    EmbedBuilder::new()
+        .color(crate::bot::ARCHIVE_COLOR)
+        .title(format!("Listening sources · {display} ({period_label})"))
+        .description(lines.join("\n"))
+        .footer(EmbedFooterBuilder::new(footer))
+        .build()
+        .into()
 }
 
 /// Parses optional pagination for live `/top` (`top_live`):
@@ -1826,6 +1996,28 @@ mod tests {
         assert_eq!(parse_server_sort_button("srv:99:a:30:l"), Some((99, Kind::Artist, Some(30), crate::db::ServerSort::Listeners)));
         assert_eq!(parse_server_sort_button("srv:99:l:0:a"), Some((99, Kind::Album, None, crate::db::ServerSort::Avg)));
         assert_eq!(parse_server_sort_button("srv:99:t:0:x"), None);
+
+        // Sources card renders percentages, platform emoji, bars, and fallback hint cleanly.
+        let mut emojis = HashMap::new();
+        emojis.insert(
+            crate::platforms::Platform::Spotify,
+            EmojiReactionType::Custom { animated: false, id: twilight_model::id::Id::new(111), name: Some("spotify".into()) },
+        );
+        let card = render_sources_card(
+            "zoltirik",
+            "all time",
+            vec![("Navidrome".into(), 30), ("Spotify".into(), 70)],
+            15,
+            SourcesOrigin::LiveFallback { scanned: 115 },
+            &emojis,
+        );
+        let desc = card.embed.description.unwrap();
+        assert!(desc.starts_with("<:spotify:111> **Spotify** — **70.0%** (70 plays)\n`"), "{desc}");
+        assert!(desc.contains("💿 **Navidrome** — **30.0%** (30 plays)"), "{desc}");
+        let foot = card.embed.footer.unwrap().text;
+        assert!(foot.contains("15 without source info") && foot.contains("/update full:true"), "{foot}");
+        let empty = render_sources_card("zoltirik", "week", vec![], 50, SourcesOrigin::Stored, &emojis);
+        assert!(empty.embed.description.unwrap().contains("No source or player information"));
     }
 
     #[tokio::test]

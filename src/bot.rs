@@ -122,6 +122,7 @@ enum Cmd {
     Info { kind: Kind, query: Option<String> },
     Plays { kind: Kind, list: Option<Kind>, query: Option<String>, period: String },
     Profile { arg: String },
+    Sources { arg: String },
     Feedback { score: i8, arg: String },
     Pins { arg: String },
     Explore(crate::explore::ExploreCmd),
@@ -456,6 +457,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "selfunblock" => Some(Cmd::SelfBlock { unblock: true }),
         "crownsettings" | "wksettings" => Some(Cmd::CrownSettings { min_plays: None, enabled: None }),
         "persona" | "vibe" | "personality" => Some(Cmd::Persona { arg: rest.to_owned() }),
+        "sources" | "src" | "platforms" | "players" | "apps" => Some(Cmd::Sources { arg: rest.to_owned() }),
         "sessions" | "marathon" | "marathons" => Some(Cmd::Sessions { arg: rest.to_owned() }),
         "loyalty" | "loyal" | "ghosted" => Some(Cmd::Loyalty { arg: rest.to_owned() }),
         "roast" | "judge" => Some(Cmd::Roast { arg: rest.to_owned() }),
@@ -634,6 +636,11 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("selfblock", "Hide yourself from this server's lists and crowns").build(),
         cmd("selfunblock", "Show yourself in this server's lists and crowns again").build(),
         cmd("persona", "Your listening personality and traits").option(target_user()).build(),
+        cmd("sources", "Where your listens come from (Spotify, Navidrome, etc.)")
+            .option(period())
+            .option(target_user())
+            .option(lb_user())
+            .build(),
         cmd("sessions", "Listening sessions, marathons and streaks").option(target_user()).build(),
         cmd("loyalty", "Most loyal artists and dropped favorites").option(target_user()).build(),
         cmd("roast", "Roast a listening history").option(target_user()).build(),
@@ -945,6 +952,7 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
         "selfblock" => Some(Cmd::SelfBlock { unblock: false }),
         "selfunblock" => Some(Cmd::SelfBlock { unblock: true }),
         "persona" => Some(Cmd::Persona { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
+        "sources" => Some(Cmd::Sources { arg: period_and_user_in(&data.options) }),
         "sessions" => Some(Cmd::Sessions { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
         "loyalty" => Some(Cmd::Loyalty { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
         "roast" => Some(Cmd::Roast { arg: user_opt("user").map_or_default(|u| format!("<@{u}>")) }),
@@ -1066,6 +1074,11 @@ fn interaction_guild(i: &Interaction) -> Option<i64> {
 impl Cmd {
     /// Whether this command requires a connected ListenBrainz account before it can do work.
     fn requires_account(&self) -> bool {
+        if let Cmd::Sources { arg } = self
+            && crate::hist::lb_user(&crate::hist::extract_mention(arg).1).is_some()
+        {
+            return false;
+        }
         !matches!(
             self,
             Cmd::Login | Cmd::Help { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers
@@ -1996,6 +2009,7 @@ impl Bot {
                 Some(user) => self.profile(ctx, &user, &arg).await,
                 None => Ok(login_first()),
             },
+            Cmd::Sources { arg } => self.sources(ctx, caller.as_ref(), &arg).await,
             Cmd::Feedback { score, arg } => match caller {
                 Some(user) => self.feedback_cmd(ctx, &user, score, &arg).await,
                 None => Ok(login_first()),
@@ -2353,7 +2367,7 @@ impl Bot {
                 Ok(reply("Your account and all your data were deleted."))
             }
             Cmd::Wk { .. } | Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Search(_) | Cmd::Cover(_)
-            | Cmd::Profile { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Explore(_) | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
+            | Cmd::Profile { .. } | Cmd::Sources { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Explore(_) | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
             | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
             | Cmd::Login | Cmd::Update | Cmd::FullUpdate | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::Featured | Cmd::FeaturedLog { .. } | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
@@ -3234,7 +3248,7 @@ impl Bot {
                      {} · {} · {}: play count pace & nth listen milestone\n\
                      {} · {} · {} · {}: year summary, recap, receipt & iceberg\n\
                      {} · {} · {} · {} · {}: overdue, comebacks, movers, on this day & obsessions\n\
-                     {} · {} · {} · {} · {} · {} · {}: growth, decades, clock, listening time, hidden gems, obscurity & unlinked\n\
+                     {} · {} · {} · {} · {} · {} · {} · {}: growth, decades, clock, listening time, sources, hidden gems, obscurity & unlinked\n\
                      {} · {} · {} · {} · {}: persona, sessions, loyalty, roast & roulette\n\
                      {} · {} · {}: loved/hated tracks, pins & discovery (fresh, map, recs, playlists, radio, color, YIM, trending, listeners, genres, eras)\n\
                      {} · {} · {}: image charts (with Edit button)",
@@ -3243,7 +3257,7 @@ impl Bot {
                     m("pace"), m("artistpace"), m("milestone"),
                     m("year"), m("recap"), m("receipt"), m("iceberg"),
                     m("overdue"), m("comebacks"), m("movers"), m("onthisday"), m("obsessions"),
-                    m("growth"), m("decades"), m("clock"), m("listeningtime"), m("hidden"), m("obscurity"), m("unlinked"),
+                    m("growth"), m("decades"), m("clock"), m("listeningtime"), m("sources"), m("hidden"), m("obscurity"), m("unlinked"),
                     m("persona"), m("sessions"), m("loyalty"), m("roast"), m("roulette"),
                     m("feedback"), m("pins"), m("explore fresh"),
                     m("chart albums"), m("chart artists"), m("chart tracks"),
@@ -4408,8 +4422,8 @@ pub(crate) mod tests {
     #[test]
     fn slash_list_and_escape() {
         let cmds = slash_commands(false);
-        assert_eq!(cmds.len(), 74);
-        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 71);
+        assert_eq!(cmds.len(), 75);
+        assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::ChatInput).count(), 72);
         assert_eq!(cmds.iter().filter(|c| c.kind == CommandType::User).count(), 3);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
@@ -4420,7 +4434,7 @@ pub(crate) mod tests {
     fn slash_command_contexts_and_integrations() {
         for user_install in [false, true] {
             let commands = slash_commands(user_install);
-            assert_eq!(commands.len(), 74);
+            assert_eq!(commands.len(), 75);
             let expected_dm_contexts = if user_install {
                 vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
             } else {

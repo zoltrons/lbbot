@@ -28,6 +28,8 @@ pub struct Entry {
     /// the player sent (`TrackMetadata::heard`). They fit the struct's padding, so a history costs no more memory.
     pub started_before: u16,
     pub half_length: u8,
+    /// Interned listening service/player ID from `services` (0 = unknown/none; format 4+).
+    pub service: i32,
     pub heard: u32,
 }
 
@@ -113,7 +115,8 @@ pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
 }
 
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
-    let timing = entries.iter().any(|e| e.started_before != 0 || e.half_length != 0 || e.heard != 0);
+    let has_service = entries.iter().any(|e| e.service != 0);
+    let timing = has_service || entries.iter().any(|e| e.started_before != 0 || e.half_length != 0 || e.heard != 0);
     let flagged = timing || entries.iter().any(|e| !e.counted());
     let extended = flagged || entries.iter().any(|e| e.recording != 0 || e.artist != 0 || e.source != 0);
     // Reuse a thread-local zstd CCtx (~1 MB) and varint scratch buffer across chunk writes.
@@ -145,13 +148,16 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
                 put(raw, u64::from(e.half_length));
                 put(raw, u64::from(e.heard));
             }
+            if has_service {
+                put(raw, e.service as u64);
+            }
             prev = e.ts;
         }
         let compressed = compressor.compress(raw).expect("zstd compress into Vec cannot fail");
         if extended {
             let mut versioned = Vec::with_capacity(compressed.len() + 1);
             // Legacy chunks start with zstd's frame magic, not this format byte.
-            versioned.push(if timing { 3 } else if flagged { 2 } else { 1 });
+            versioned.push(if has_service { 4 } else if timing { 3 } else if flagged { 2 } else { 1 });
             versioned.extend(compressed);
             versioned
         } else {
@@ -162,7 +168,7 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
 
 pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
     let format = match data.first() {
-        Some(&f @ 1..=3) => f,
+        Some(&f @ 1..=4) => f,
         _ => 0,
     };
     let extended = format != 0;
@@ -207,6 +213,9 @@ pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
                 entry.half_length = get(raw, &mut pos)?.try_into()?;
                 entry.heard = get(raw, &mut pos)?.try_into()?;
             }
+            if format >= 4 {
+                entry.service = get(raw, &mut pos)? as i32;
+            }
             out.push(entry);
         }
         Ok(out)
@@ -247,6 +256,16 @@ mod tests {
         assert_eq!(decode(&data).unwrap(), entries);
         assert!(data.len() < CHUNK * 4, "{} bytes for {CHUNK} listens", data.len());
         assert!(decode(&encode(&[])).unwrap().is_empty());
+
+        // Format 4 preserves per-listen service ids without affecting older format 0/3 chunks.
+        let with_service = vec![
+            Entry { ts: 1_700_000_000, track: 10, album: 2, service: 1, ..Entry::default() },
+            Entry { ts: 1_700_000_180, track: 11, album: 0, service: 0, ..Entry::default() },
+            Entry { ts: 1_700_000_360, track: 12, album: 3, service: 42, heard: 7, ..Entry::default() },
+        ];
+        let enc4 = encode(&with_service);
+        assert_eq!(enc4[0], 4);
+        assert_eq!(decode(&enc4).unwrap(), with_service);
     }
 
     #[test]
@@ -287,8 +306,8 @@ mod tests {
         let enc = encode(&entries);
         assert_eq!(enc[0], 2);
         assert_eq!(decode(&enc).unwrap(), entries);
-        // The write-time fields sit in padding: a loaded history of 500k listens stays 20 MB.
-        assert_eq!(std::mem::size_of::<Entry>(), 40);
+        // Keep `Entry` compact: a loaded history of 500k listens stays 24 MB.
+        assert_eq!(std::mem::size_of::<Entry>(), 48);
         assert!(!entries[1].counted() && entries[0].counted());
         let mut raw = Vec::new();
         for v in [1, 1, 0, 0, 0, 0, 9] { put(&mut raw, v); }
