@@ -1888,7 +1888,19 @@ pub fn page_url(kind: &str, mbid: &str) -> String {
 /// The user's ListenBrainz profile URL.
 /// Whether a ListenBrainz call failed because the user (or thing) doesn't exist: LB answers 404 "Cannot find user".
 pub fn not_found(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(StatusCode::NOT_FOUND))
+    status_is(e, StatusCode::NOT_FOUND)
+}
+
+pub fn unauthorized(e: &anyhow::Error) -> bool {
+    status_is(e, StatusCode::UNAUTHORIZED)
+}
+
+pub fn bad_request(e: &anyhow::Error) -> bool {
+    status_is(e, StatusCode::BAD_REQUEST)
+}
+
+fn status_is(e: &anyhow::Error, code: StatusCode) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(code))
 }
 
 pub fn profile_url(user: &str) -> String {

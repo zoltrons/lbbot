@@ -2341,39 +2341,31 @@ impl Db {
                      SELECT gm.user_id FROM ranked_members gm
                      WHERE gm.guild_hash = $1
                        AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 ), ambiguous_bases AS (
-                     SELECT base_id AS id FROM artists
-                     WHERE base_id IS NOT NULL AND mbid IS NOT NULL
-                     GROUP BY base_id HAVING count(DISTINCT mbid) > 1
-                 ), exact_ambiguous AS (
-                     SELECT c.user_id, a.id AS artist_id, a.base_id, a.mbid, c.plays::bigint AS plays
+                 ), exact AS (
+                     SELECT c.user_id, c.artist_id, c.plays::bigint AS plays
                      FROM eligible e JOIN artist_identity_plays c ON c.user_id = e.user_id
-                     JOIN artists a ON a.id = c.artist_id
-                     WHERE a.base_id IN (SELECT id FROM ambiguous_bases)
-                 ), exact_sum AS (
-                     SELECT user_id, base_id, sum(plays)::bigint AS plays
-                     FROM exact_ambiguous GROUP BY user_id, base_id
+                 ), named AS (
+                     SELECT c.user_id, c.artist_id, c.plays::bigint AS plays
+                     FROM eligible e JOIN artist_plays c ON c.user_id = e.user_id
+                 ), known AS (
+                     SELECT ex.user_id, a.base_id, sum(ex.plays)::bigint AS plays
+                     FROM exact ex JOIN artists a ON a.id = ex.artist_id
+                     GROUP BY ex.user_id, a.base_id
                  ), per_user AS (
-                     -- Unambiguous base artists merge by MBID (or stay separate if unmapped).
-                     SELECT c.user_id, a.mbid, a.id AS artist_id, c.plays::bigint AS plays
-                     FROM eligible e JOIN artist_plays c ON c.user_id = e.user_id
-                     JOIN artists a ON a.id = c.artist_id
-                     WHERE a.id NOT IN (SELECT id FROM ambiguous_bases)
+                     SELECT user_id, artist_id, plays FROM exact
                      UNION ALL
-                     -- Known namesakes stay separate under their own MBID identity.
-                     SELECT user_id, mbid, artist_id, plays FROM exact_ambiguous
-                     UNION ALL
-                     -- Remaining name-only plays under an ambiguous base stay unmerged.
-                     SELECT c.user_id, NULL::uuid AS mbid, a.id AS artist_id,
-                            (c.plays::bigint - coalesce(es.plays, 0)) AS plays
-                     FROM eligible e JOIN artist_plays c ON c.user_id = e.user_id
-                     JOIN artists a ON a.id = c.artist_id
-                     LEFT JOIN exact_sum es ON es.user_id = c.user_id AND es.base_id = a.id
-                     WHERE a.id IN (SELECT id FROM ambiguous_bases)
-                       AND c.plays::bigint > coalesce(es.plays, 0)
+                     SELECT n.user_id, n.artist_id, n.plays - coalesce(k.plays, 0)
+                     FROM named n LEFT JOIN known k ON k.user_id = n.user_id AND k.base_id = n.artist_id
+                     WHERE n.plays > coalesce(k.plays, 0)
+                 ), resolved AS (
+                     SELECT p.user_id, p.artist_id, p.plays,
+                            CASE WHEN NOT EXISTS (
+                                SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid
+                            ) THEN a.mbid END AS mbid
+                     FROM per_user p JOIN artists a ON a.id = p.artist_id
                  ), merged AS (
                      SELECT min(artist_id) AS artist_id, mbid, user_id, sum(plays)::bigint AS plays
-                     FROM per_user
+                     FROM resolved
                      GROUP BY user_id, mbid, CASE WHEN mbid IS NULL THEN artist_id END
                  ), ranked AS (
                      SELECT min(artist_id) AS artist_id, sum(plays)::bigint AS plays, count(*)::bigint AS listeners

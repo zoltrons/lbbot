@@ -415,7 +415,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "crowns" | "cw" => Some(Cmd::Crowns { arg: rest.to_owned() }),
         "crownleaderboard" | "clb" | "crownlb" => Some(Cmd::CrownLeaderboard),
         "serverartists" | "sa" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: rest.to_owned() }),
-        "serveralbums" | "sab" => Some(Cmd::ServerTop { kind: Kind::Album, arg: rest.to_owned() }),
+        "serveralbums" | "sab" | "sal" => Some(Cmd::ServerTop { kind: Kind::Album, arg: rest.to_owned() }),
         "servertracks" | "st" => Some(Cmd::ServerTop { kind: Kind::Track, arg: rest.to_owned() }),
         "members" | "servermembers" | "scrobbleleaderboard" => Some(Cmd::Members { arg: rest.to_owned() }),
         "selfblock" => Some(Cmd::SelfBlock { unblock: false }),

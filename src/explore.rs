@@ -267,7 +267,16 @@ impl Bot {
             "hard" => "hard",
             _ => "easy",
         };
-        let (radio, mode_label) = fetch_radio(&self.ingest.lb, prompt, mode).await?;
+        let (radio, mode_label) = match fetch_radio(&self.ingest.lb, prompt, mode).await {
+            Ok(v) => v,
+            Err(e) if crate::lb::unauthorized(&e) => {
+                return Ok(reply("ListenBrainz Radio requires a ListenBrainz token. Save yours with `/login` (choose **Keep encrypted**) or ask the bot host to set `LB_TOKEN`.").into());
+            }
+            Err(e) if crate::lb::bad_request(&e) => {
+                return Ok(reply(format!("ListenBrainz Radio couldn't understand `{}`. Try `artist:Radiohead`, `tag:shoegaze`, or `user:rob`.", escape(&crate::draw::clip(prompt, 120)))).into());
+            }
+            Err(e) => return Err(e),
+        };
         if radio.tracks.is_empty() {
             let note = radio.feedback.first().map(|s| format!("\n{}", escape(&crate::draw::clip(s, 300)))).unwrap_or_default();
             return Ok(reply(format!("LB Radio returned no tracks for `{}`.{note}", escape(&crate::draw::clip(prompt, 120)))).into());
