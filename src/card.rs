@@ -106,11 +106,12 @@ pub(crate) fn card_with_reexport(e: &Embed, rows: &[Component], reexport_owner: 
         format!("{prefix}{cut}{suffix}")
     };
     let mut header = Vec::new();
-    if let Some(a) = &e.author {
-        header.push(header_line("-# ", "", &a.name, a.url.as_ref()));
-    }
+    // Put `### title` before `-# author` so Discord drops the heading's top margin (no gap above the title).
     if let Some(t) = &e.title {
         header.push(header_line("### ", "", t, e.url.as_ref()));
+    }
+    if let Some(a) = &e.author {
+        header.push(header_line("-# ", "", &a.name, a.url.as_ref()));
     }
     // Embed footers show no Markdown, so their text is escaped; keep footer within both per-display and total budgets.
     let header_used: usize = header.iter().map(|h| h.chars().count() + 1).sum();
