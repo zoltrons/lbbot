@@ -352,7 +352,7 @@ impl Bot {
         }
         if user.skipped >= 20 {
             burn_lines.push(format!(
-                "• **{}** skipped before reaching the scrobble threshold—attention span confirmed.",
+                "• **{}** skipped before finishing—attention span confirmed.",
                 count(user.skipped, "track")
             ));
         }

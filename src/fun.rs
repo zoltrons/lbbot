@@ -348,11 +348,15 @@ impl Bot {
         let n = (rows.len() / 2).clamp(1, 3);
         let ends: Vec<i32> = rows.iter().take(n).chain(rows.iter().rev().take(n)).map(|r| r.0).collect();
         let names = self.names_of(Kind::Artist, ends).await?;
-        let list = |it: &mut dyn Iterator<Item = &(i32, u32, i64)>| it.map(|r| format!("{} ({})", names[&r.0], crate::bot::count(r.2, "listener"))).collect::<Vec<_>>().join(", ");
+        let bullets = |it: &mut dyn Iterator<Item = &(i32, u32, i64)>| {
+            it.map(|r| format!("• **{}** ({})", names[&r.0], crate::bot::count(r.2, "listener"))).collect::<Vec<_>>().join("\n")
+        };
+        let filled = ((score / 10.0).round() as usize).min(10);
+        let meter = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
         let mut desc = format!(
-            "**{score:.0}**/100 underground ({label})\n0 = everybody knows them, 100 = nobody does.\n\n**Deepest**: {}\n**Best known**: {}",
-            list(&mut rows.iter().take(n)),
-            list(&mut rows.iter().rev().take(n))
+            "`{meter}` **{score:.0}/100** underground ({label})\n-# 0 = mainstream · 100 = unknown\n\n**Deepest cuts**\n{}\n\n**Most mainstream**\n{}",
+            bullets(&mut rows.iter().take(n)),
+            bullets(&mut rows.iter().rev().take(n))
         );
         if let Some(g) = ctx.guild {
             let ranking = self.roster_read(Some(g), self.db().member_obscurity(g)).await?;

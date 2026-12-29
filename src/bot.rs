@@ -2489,7 +2489,7 @@ pub(crate) fn with_spotify(mut mapping: Value, t: &crate::lb::TrackMetadata) -> 
         let mut footer = format!("{kind_name} · {} · {}", count(listeners, "listener"), count(total, "play"));
         // An average of one listener is just their plays again.
         if listeners > 1 {
-            footer.push_str(&format!(" · {} per listener on average", count(total / listeners, "play")));
+            footer.push_str(&format!(" · {} avg/listener", num(total / listeners)));
         }
         if pages > 1 {
             footer.push_str(&format!(" · Page {}/{pages}", page + 1));
@@ -3017,7 +3017,7 @@ impl Bot {
                     m("server artists"), m("server awards"),
                     m("update"), m("privacy"), m("remove"),
                 ),
-                "Slash commands + text prefix , (e.g. ,np, ,w, ,ta, ,c 4x4 month) · Pick a category below",
+                "Text shortcuts also work (e.g. ,np, ,w, ,ta, ,c 4x4 month)",
             ),
         };
         let options = [

@@ -645,18 +645,18 @@ impl Bot {
         let rank = ranked.0.iter().position(|(k, _)| *k == ranked.1).map(|i| i + 1);
 
         let mut lines = Vec::new();
-        let mut summary_parts = vec![bold_count(total_plays, "play"),
-            format!("{:.2}% of your listens", crate::fun::percent(total_plays as f64, h.entries.len() as f64))];
+        let pct = crate::fun::percent(total_plays as f64, h.entries.len() as f64);
+        let mut head = format!("{} ({pct:.2}%)", bold_count(total_plays, "play"));
         if let Some(r) = rank {
-            summary_parts.push(format!("#{} in your library", num(r)));
+            head.push_str(&format!(" · **#{}** in your library", num(r)));
         }
+        lines.push(head);
         let previous = matching.iter().filter(|e| (month_cut - 30 * DAY..month_cut).contains(&e.ts)).count();
         if month_plays + previous > 0 {
-            summary_parts.push(format!("**{}** in 30 days ({:+} vs previous 30)", num(month_plays), month_plays as i64 - previous as i64));
+            lines.push(format!("**{}** in last 30 days ({:+} vs prior 30)", num(month_plays), month_plays as i64 - previous as i64));
         }
-        lines.push(summary_parts.join(" · "));
         if let (Some(first), Some(last)) = (matching.first(), matching.last()) {
-            lines.push(format!("First listened {} · last {}", date(first.ts), ago(last.ts)));
+            lines.push(format!("-# First played {} · Last played {}", date(first.ts), ago(last.ts)));
         }
 
         // Sub-items: top tracks & albums for Artist, top tracks for Album.
@@ -1237,10 +1237,15 @@ impl Bot {
                 return Ok(roster_pending().into());
             };
             let lines = rows.iter().map(|(_, name, plays, listeners)| {
-                format!("**{}** · {} · {} · `{:.1}/listener`", escape(name), count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
+                let avg = if *listeners > 1 {
+                    format!(" · `{:.0}/listener`", *plays as f64 / *listeners as f64)
+                } else {
+                    String::new()
+                };
+                format!("**{}** · {} · {}{avg}", escape(name), count(*plays, "play"), count(*listeners, "listener"))
             });
             let e = embed(format!("Top {} in {server} (all time)", kind_word(kind)), numbered(lines))
-                .footer(EmbedFooterBuilder::new("Average plays per listener shown at the end of each row")).build();
+                .footer(EmbedFooterBuilder::new("Average plays per listener shown when 2+ people listened")).build();
             return Ok(e.into());
         }
 
@@ -1353,10 +1358,15 @@ impl Bot {
         let shown = &ranked[..ranked.len().min(15)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(id, plays, listeners)| {
-            format!("**{}** · {} · {} · `{:.1}/listener`", names[id], count(*plays, "play"), count(*listeners, "listener"), *plays as f64 / (*listeners).max(1) as f64)
+            let avg = if *listeners > 1 {
+                format!(" · `{:.0}/listener`", *plays as f64 / *listeners as f64)
+            } else {
+                String::new()
+            };
+            format!("**{}** · {} · {}{avg}", names[id], count(*plays, "play"), count(*listeners, "listener"))
         });
         let e = embed(format!("Top {} in {server} ({label})", kind_word(kind)), numbered(lines))
-            .footer(EmbedFooterBuilder::new(format!("{} active members · Average plays per listener shown per row", members.len())))
+            .footer(EmbedFooterBuilder::new(format!("{} active members · Avg shown when 2+ people listened", members.len())))
             .build();
         Ok(e.into())
     }
