@@ -17,7 +17,7 @@ use tokio::{io::AsyncSeekExt, sync::{Semaphore, mpsc}};
 use crate::{
     db::{Db, User},
     history::Entry,
-    lb::{Lb, Listen, PAGE, Prio, RequestFailure},
+    lb::{ExportKind, Lb, Listen, PAGE, Prio, RequestFailure},
 };
 
 const REFRESH_TTL: Duration = Duration::from_secs(30);
@@ -28,8 +28,6 @@ const MAX_INCREMENTAL_PAGES: usize = 10;
 const DIRECT_IMPORT_LIMIT: i64 = 10_000;
 /// Two extra pages cover boundary-second overlap when paging up to `DIRECT_IMPORT_LIMIT`.
 const DIRECT_IMPORT_MAX_PAGES: usize = MAX_INCREMENTAL_PAGES + 2;
-/// On initial `/login`, reuse an existing completed full export if it is at most this old.
-const FRESH_EXPORT_WINDOW_SECS: i64 = 24 * 3600;
 const EXPORT_POLL_BUDGET: Duration = Duration::from_secs(2 * 3600);
 const EXPORT_DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
 const EXPORT_VERIFICATION_BUDGET: Duration = Duration::from_secs(60);
@@ -354,50 +352,37 @@ impl Ingest {
             return Ok(Some(total));
         }
         let export_deadline = tokio::time::Instant::now() + export_budget;
-        let (export_id, created_new) = match user.export_id {
-            Some(id) => (id, false),
-            None => {
-                self.set_phase(user_id, Phase::Requesting);
-                self.db.begin_export_request(user_id).await?;
-                let reuse_since = user.export_requested_at
-                    .or_else(|| (!force && first_attempt).then(|| crate::hist::now() - FRESH_EXPORT_WINDOW_SECS));
-                let (id, created_new) = tokio::time::timeout_at(export_deadline, self.lb.export(&token, reuse_since))
-                    .await.context("export lookup or creation exceeded its deadline")??;
-                self.db.set_export_id(user_id, Some(id)).await?;
-                (id, created_new)
+        let mut pending_id = user.export_id;
+        // On initial `/login`, reuse any completed unexpired full export (LB keeps them ~30 days) and catch up via
+        // `/listens` (up to `MAX_INCREMENTAL_PAGES` = 10,000 listens); fall back immediately to a fresh export if stale.
+        let mut reuse_existing = !force && first_attempt && user.export_id.is_none() && user.export_requested_at.is_none();
+        let (entries, feedback, verified_boundary) = loop {
+            let (export_id, kind) = match pending_id.take() {
+                Some(id) => (id, ExportKind::Existing),
+                None => {
+                    self.set_phase(user_id, Phase::Requesting);
+                    self.db.begin_export_request(user_id).await?;
+                    let reuse_since = if reuse_existing { Some(0) } else { user.export_requested_at };
+                    let (id, kind) = tokio::time::timeout_at(export_deadline, self.lb.export(&token, reuse_since))
+                        .await.context("export lookup or creation exceeded its deadline")??;
+                    self.db.set_export_id(user_id, Some(id)).await?;
+                    (id, kind)
+                }
+            };
+            let reused_completed = reuse_existing && kind == ExportKind::Reused;
+            reuse_existing = false;
+            match self.fetch_and_verify_export(
+                &user, &token, export_id, kind == ExportKind::Created, export_deadline, verification_budget,
+            ).await {
+                Ok(data) => break data,
+                Err(error) if reused_completed && !export_failed(&error)
+                    && self.db.user(user_id).await.ok().is_some_and(|u| u.export_id.is_none()) =>
+                {
+                    tracing::info!(user_id, export_id, error = %crate::bot::redacted(error.as_ref()),
+                        "reused export unusable, requesting a fresh export");
+                }
+                Err(error) => return Err(error),
             }
-        };
-        self.set_phase(user_id, Phase::Preparing);
-        self.wait_export(&token, export_id, user_id, created_new, export_deadline).await?;
-        self.set_phase(user_id, Phase::Queued);
-        let _permit = self.heavy.acquire().await?;
-        self.set_phase(user_id, Phase::Downloading);
-        let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(&token, export_id, user_id))
-            .await.context("export download exceeded its time budget")??;
-        self.set_phase(user_id, Phase::Reading);
-        let (mut entries, feedback) = match self.import_archive(archive).await {
-            Ok(data) => data,
-            Err(error) if error.is::<InvalidExport>() => {
-                self.db.set_export_id(user_id, None).await?;
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
-        self.set_phase(user_id, Phase::Verifying);
-        let verification = tokio::time::timeout(
-            verification_budget, self.verify_import(&user, &mut entries),
-        ).await.context("export verification exceeded its time budget")?;
-        let verified_boundary = match verification {
-            Ok(Some(verified_boundary)) => verified_boundary,
-            Ok(None) => {
-                self.db.set_export_id(user_id, None).await?;
-                anyhow::bail!("export and catch-up are missing listens from the ListenBrainz count");
-            }
-            Err(error) if error.is::<PagingLimit>() => {
-                self.db.set_export_id(user_id, None).await?;
-                return Err(error);
-            }
-            Err(error) => return Err(error),
         };
         // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
         let mut tx = self.db.begin_import(user_id).await?;
@@ -406,6 +391,45 @@ impl Ingest {
         Db::complete_import(&mut tx, user_id, verified_boundary).await?;
         tx.commit().await?;
         Ok(Some(total))
+    }
+
+    async fn fetch_and_verify_export(
+        &self, user: &User, token: &str, export_id: i64, new_job: bool,
+        export_deadline: tokio::time::Instant, verification_budget: Duration,
+    ) -> Result<(Vec<Entry>, Vec<ExportFeedback>, bool)> {
+        self.set_phase(user.id, Phase::Preparing);
+        self.wait_export(token, export_id, user.id, new_job, export_deadline).await?;
+        self.set_phase(user.id, Phase::Queued);
+        let _permit = self.heavy.acquire().await?;
+        self.set_phase(user.id, Phase::Downloading);
+        let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(token, export_id, user.id))
+            .await.context("export download exceeded its time budget")??;
+        self.set_phase(user.id, Phase::Reading);
+        let (mut entries, feedback) = match self.import_archive(archive).await {
+            Ok(data) => data,
+            Err(error) if error.is::<InvalidExport>() => {
+                self.db.set_export_id(user.id, None).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        self.set_phase(user.id, Phase::Verifying);
+        let verification = tokio::time::timeout(
+            verification_budget, self.verify_import(user, &mut entries),
+        ).await.context("export verification exceeded its time budget")?;
+        let verified_boundary = match verification {
+            Ok(Some(verified_boundary)) => verified_boundary,
+            Ok(None) => {
+                self.db.set_export_id(user.id, None).await?;
+                anyhow::bail!("export and catch-up are missing listens from the ListenBrainz count");
+            }
+            Err(error) if error.is::<PagingLimit>() => {
+                self.db.set_export_id(user.id, None).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((entries, feedback, verified_boundary))
     }
 
     /// Imports small accounts (≤ `DIRECT_IMPORT_LIMIT` listens) directly via `/listens` + `/get-feedback` instead of
@@ -463,6 +487,10 @@ impl Ingest {
         for _ in 0..2 {
             let last_ts = entries.last().map_or(0, |e| e.ts);
             let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            if entries.len().saturating_add(MAX_INCREMENTAL_PAGES * PAGE) < usize::try_from(before)? {
+                tracing::warn!(user_id = user.id, total = entries.len(), upstream_count = before, "export too far behind to catch up");
+                return Ok(None);
+            }
             let rest = self.pages(&user.lb_name, last_ts, Prio::Background).await;
             let verified_boundary = match rest {
                 Ok(rest) => {
@@ -1971,6 +1999,123 @@ mod tests {
             "/1/export/",
             "/1/export/list",
         ]);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_reused_export_skips_paging_and_requests_fresh_export_immediately() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(112, "stale-reuse", "token").await?;
+        let created = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 10)).to_string();
+        let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 20)).to_string();
+        let list = serde_json::json!([{
+            "export_id": 88, "status": "completed", "created": created, "available_until": until
+        }]).to_string().into_bytes();
+        let status = serde_json::json!({
+            "export_id": 88, "status": "completed", "available_until": until
+        }).to_string().into_bytes();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("listens/2026/1.jsonl", zip::write::SimpleFileOptions::default())?;
+        writeln!(zip, r#"{{"listened_at":100,"recording_msid":"m1","track_metadata":{{"artist_name":"A","track_name":"Old"}}}}"#)?;
+        let archive = zip.finish()?.into_inner();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let replies = [
+                ("GET /1/user/stale-reuse/listen-count ", 200u16, "application/json", br#"{"payload":{"count":20000}}"#.to_vec()),
+                ("GET /1/export/list ", 200, "application/json", list.clone()),
+                ("GET /1/export/88 ", 200, "application/json", status),
+                ("GET /1/export/88/download ", 200, "application/zip", archive),
+                ("GET /1/user/stale-reuse/listen-count ", 200, "application/json", br#"{"payload":{"count":20000}}"#.to_vec()),
+                ("GET /1/export/list ", 200, "application/json", list),
+                ("POST /1/export/ ", 401, "application/json", br#"{"error":"invalid token"}"#.to_vec()),
+                ("GET /1/export/list ", 401, "application/json", br#"{"error":"invalid token"}"#.to_vec()),
+            ];
+            for (expected, code, mime, body) in replies {
+                let (mut socket, _) = listener.accept().await?;
+                let mut req = [0; 2048];
+                let n = socket.read(&mut req).await?;
+                let head = String::from_utf8_lossy(&req[..n]);
+                assert!(head.starts_with(expected), "expected {expected:?}, got {head:?}");
+                let header = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await?;
+                socket.write_all(&body).await?;
+            }
+            anyhow::Ok(())
+        });
+        // Zero retries: proves fallback to a fresh export happens immediately inside the first attempt without paging.
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        let err = ingest.index_now(id, Some(112), guard).await.unwrap_err();
+        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn older_reused_export_catches_up_without_creating_new_export() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(113, "older-reuse-ok", "token").await?;
+        let created = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 10)).to_string();
+        let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 20)).to_string();
+        let list = serde_json::json!([{
+            "export_id": 77, "status": "completed", "created": created, "available_until": until
+        }]).to_string().into_bytes();
+        let status = serde_json::json!({
+            "export_id": 77, "status": "completed", "available_until": until
+        }).to_string().into_bytes();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("listens/2026/1.jsonl", zip::write::SimpleFileOptions::default())?;
+        for i in 1..=10_001 {
+            let ts = i * 60;
+            writeln!(zip, r#"{{"listened_at":{ts},"recording_msid":"m{i}","track_metadata":{{"artist_name":"A","track_name":"T"}}}}"#)?;
+        }
+        let archive = zip.finish()?.into_inner();
+        let catchup = br#"{"payload":{"listens":[{"listened_at":600120,"recording_msid":"m10002","track_metadata":{"artist_name":"A","track_name":"New"}},{"listened_at":600060,"recording_msid":"m10001","track_metadata":{"artist_name":"A","track_name":"T"}}]}}"#.to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let replies = [
+                ("GET /1/user/older-reuse-ok/listen-count ", "application/json", br#"{"payload":{"count":10002}}"#.to_vec()),
+                ("GET /1/export/list ", "application/json", list),
+                ("GET /1/export/77 ", "application/json", status),
+                ("GET /1/export/77/download ", "application/zip", archive),
+                ("GET /1/user/older-reuse-ok/listen-count ", "application/json", br#"{"payload":{"count":10002}}"#.to_vec()),
+                ("GET /1/user/older-reuse-ok/listens?count=1000&min_ts=600059 ", "application/json", catchup),
+                ("GET /1/user/older-reuse-ok/listen-count ", "application/json", br#"{"payload":{"count":10002}}"#.to_vec()),
+            ];
+            for (expected, mime, body) in replies {
+                let (mut socket, _) = listener.accept().await?;
+                let mut req = [0; 2048];
+                let n = socket.read(&mut req).await?;
+                let head = String::from_utf8_lossy(&req[..n]);
+                assert!(head.starts_with(expected), "expected {expected:?}, got {head:?}");
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await?;
+                socket.write_all(&body).await?;
+            }
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        assert_eq!(ingest.index_now(id, Some(113), guard).await?, Some(10_002));
+        let user = db.user(id).await?;
+        assert!(user.indexed && user.listens == 10_002 && user.export_id.is_none() && user.lb_token.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
         db.delete_user(id).await?;
         Ok(())
     }

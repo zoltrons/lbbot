@@ -242,6 +242,17 @@ pub struct Export {
     pub available_until: Option<String>,
 }
 
+/// How `Lb::export` obtained an export job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    /// Newly queued via `POST /1/export/` (wait before first poll).
+    Created,
+    /// Already in progress, or recovered right after `POST /1/export/` (poll immediately).
+    Existing,
+    /// Pre-existing `completed` export reused from `/1/export/list` (may be behind current listens).
+    Reused,
+}
+
 /// While a command request waits, background work (index, export) gives it the turn.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Prio {
@@ -1501,20 +1512,26 @@ impl Lb {
         Ok(serde_json::from_value(list)?)
     }
 
-    /// Reuse a pending or fresh completed full export, or create a new one. Returns `(export_id, created_new)`.
-    pub async fn export(&self, token: &str, reuse_since: Option<i64>) -> Result<(i64, bool)> {
+    /// Reuse a pending or unexpired completed full export created at or after `reuse_since`, or create a new one.
+    pub async fn export(&self, token: &str, reuse_since: Option<i64>) -> Result<(i64, ExportKind)> {
         let full = |e: &Export| e.start_time.is_none() && e.end_time.is_none();
         let pending = |e: &Export| matches!(e.status.as_str(), "waiting" | "in_progress");
         let list = self.exports(token).await?;
         if let Some(e) = list.iter().find(|e| full(e) && pending(e)) {
-            return Ok((e.export_id, false));
+            return Ok((e.export_id, ExportKind::Existing));
         }
         if let Some(since) = reuse_since
-            && let Some(e) = list.iter().find(|e| full(e) && e.status == "completed"
-                && e.created.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t.as_second() >= since)
-                && e.available_until.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t > jiff::Timestamp::now()))
+            && let Some(e) = list.iter()
+                .filter(|e| full(e) && e.status == "completed"
+                    && e.available_until.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t > jiff::Timestamp::now()))
+                .filter_map(|e| {
+                    let created = e.created.as_deref()?.parse::<jiff::Timestamp>().ok()?.as_second();
+                    (created >= since).then_some((created, e))
+                })
+                .max_by_key(|(created, e)| (*created, e.export_id))
+                .map(|(_, e)| e)
         {
-            return Ok((e.export_id, false));
+            return Ok((e.export_id, ExportKind::Reused));
         }
         anyhow::ensure!(!list.iter().any(pending), "a date-ranged ListenBrainz export is already pending");
         let req = self.req(Method::POST, &["1", "export", ""], Some(token))
@@ -1532,7 +1549,7 @@ impl Lb {
                 Ok::<Export, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }.await;
             match result {
-                Ok(created) => return Ok((created.export_id, true)),
+                Ok(created) => return Ok((created.export_id, ExportKind::Created)),
                 Err(error) => {
                     let retry = match failure {
                         Some(RequestFailure::Http(status)) => status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
@@ -1544,7 +1561,7 @@ impl Lb {
                     if let Some(e) = self.exports(token).await?.into_iter().find(|e| {
                         full(e) && (pending(e) || (e.status == "completed" && !list.iter().any(|old| old.export_id == e.export_id)))
                     }) {
-                        return Ok((e.export_id, pending(&e)));
+                        return Ok((e.export_id, if pending(&e) { ExportKind::Created } else { ExportKind::Existing }));
                     }
                     if attempt == 2 || !retry {
                         return Err(error);
@@ -2211,7 +2228,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A completed export can predate an import, so `/login` must ask for a new one; a pending one is reused.
+    /// A completed export can predate an import, so `/login` must ask for a new one when `reuse_since` is `None`;
+    /// a pending one is reused.
     #[tokio::test]
     async fn export_reuses_only_pending_exports() {
         const COMPLETED: &str = r#"[{"export_id": 1, "status": "completed", "start_time": null, "end_time": null}]"#;
@@ -2219,24 +2237,28 @@ pub(crate) mod tests {
         const PENDING: &str = r#"[{"export_id": 3, "status": "in_progress", "start_time": null, "end_time": null}]"#;
         let (addr, server) = fake_lb(&[(200, 10, COMPLETED), (200, 10, CREATED), (200, 10, PENDING)]).await;
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
-        assert_eq!(lb.export("t", None).await.unwrap(), (2, true));
-        assert_eq!(lb.export("t", None).await.unwrap(), (3, false));
+        assert_eq!(lb.export("t", None).await.unwrap(), (2, super::ExportKind::Created));
+        assert_eq!(lb.export("t", None).await.unwrap(), (3, super::ExportKind::Existing));
         let paths: Vec<String> = server.await.unwrap().into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, ["/1/export/list", "/1/export/", "/1/export/list"]);
     }
 
     #[tokio::test]
-    async fn export_reuses_fresh_completed_unexpired_full_export() {
+    async fn export_reuses_newest_completed_unexpired_full_export() {
         let now = jiff::Timestamp::now();
-        let fresh_created = (now - jiff::SignedDuration::from_hours(1)).to_string();
+        let older_created = (now - jiff::SignedDuration::from_hours(24 * 15)).to_string();
+        let newer_created = (now - jiff::SignedDuration::from_hours(24 * 5)).to_string();
         let future_expiry = (now + jiff::SignedDuration::from_hours(24)).to_string();
+        let past_expiry = (now - jiff::SignedDuration::from_hours(1)).to_string();
         let body: &'static str = Box::leak(serde_json::json!([
-            {"export_id": 11, "status": "completed", "start_time": 100, "end_time": 200, "created": fresh_created, "available_until": future_expiry},
-            {"export_id": 12, "status": "completed", "start_time": null, "end_time": null, "created": fresh_created, "available_until": future_expiry},
+            {"export_id": 10, "status": "completed", "start_time": null, "end_time": null, "created": older_created, "available_until": future_expiry},
+            {"export_id": 11, "status": "completed", "start_time": 100, "end_time": 200, "created": now.to_string(), "available_until": future_expiry},
+            {"export_id": 12, "status": "completed", "start_time": null, "end_time": null, "created": newer_created, "available_until": future_expiry},
+            {"export_id": 13, "status": "completed", "start_time": null, "end_time": null, "created": now.to_string(), "available_until": past_expiry},
         ]).to_string().into_boxed_str());
         let (addr, server) = fake_lb(Box::leak(Box::new([(200, 10, body)]))).await;
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
-        assert_eq!(lb.export("t", Some(now.as_second() - 86_400)).await.unwrap(), (12, false));
+        assert_eq!(lb.export("t", Some(0)).await.unwrap(), (12, super::ExportKind::Reused));
         assert_eq!(server.await.unwrap().len(), 1);
     }
 
@@ -2269,7 +2291,7 @@ pub(crate) mod tests {
         const COMPLETE: &str = r#"[{"export_id":3,"status":"completed","start_time":null,"end_time":null}]"#;
         let (addr, server) = fake_lb(&[(200, 20, "[]"), (503, 19, "{}"), (200, 18, COMPLETE)]).await;
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
-        assert_eq!(lb.export("t", None).await.unwrap(), (3, false));
+        assert_eq!(lb.export("t", None).await.unwrap(), (3, super::ExportKind::Existing));
         let requests = server.await.unwrap();
         assert_eq!(requests.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["/1/export/list", "/1/export/", "/1/export/list"]);
     }
@@ -2826,7 +2848,7 @@ pub(crate) mod tests {
             }
             anyhow::Ok(headers)
         });
-        assert_eq!(lb.export("tok", None).await?, (9, true));
+        assert_eq!(lb.export("tok", None).await?, (9, super::ExportKind::Created));
         let path = std::env::temp_dir().join(format!("lbbot-export-test-{}.zip", std::process::id()));
         let mut tmp = tokio::fs::File::create(&path).await?;
         let download = lb.download_export("tok", 9, &mut tmp).await;
