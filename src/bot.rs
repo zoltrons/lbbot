@@ -2001,7 +2001,7 @@ impl Bot {
             },
             None => None,
         };
-        let mut desc = np_text(&t.track_name, &t.artist_name, album, np_track_url(art.url.as_deref(), t.origin_url.as_deref()), played_at);
+        let mut desc = np_text(&t.track_name, &t.artist_name, album, np_track_url(art.url.as_deref(), t.origin_url.as_deref()));
         if !badge.is_empty() {
             if let Some(pos) = desc.find('\n') {
                 desc.insert_str(pos, badge);
@@ -2009,7 +2009,7 @@ impl Bot {
                 desc.push_str(badge);
             }
         }
-        desc.push_str(&np_details(&t, recording.as_deref(), played_at.is_some()));
+        desc.push_str(&np_details(&t, recording.as_deref(), played_at));
         let author = format!("{} · {name}", if played_at.is_none() { "Now playing" } else { "Last played" });
         let embed = EmbedBuilder::new()
             .color(accent)
@@ -2677,18 +2677,22 @@ fn np_track_url<'a>(art_url: Option<&'a str>, origin_url: Option<&'a str>) -> Op
     }
 }
 
-fn np_details(t: &crate::lb::TrackMetadata, recording: Option<&str>, past: bool) -> String {
+fn np_details(t: &crate::lb::TrackMetadata, recording: Option<&str>, played_at: Option<i64>) -> String {
     let mut out = String::new();
     if !t.credits.is_empty() {
         let names = t.credits.iter().take(3).map(|(n, _)| escape(&crate::draw::clip(n, 45))).collect::<Vec<_>>();
         out.push_str(&format!("\nWith **{}**", names.join("**, **")));
         if t.credits.len() > 3 { out.push_str(&format!(" +{}", t.credits.len() - 3)); }
     }
+    let past = played_at.is_some();
+    let has_ts = played_at.filter(|&at| at > 0);
     let mut parts = Vec::new();
+    if let Some(at) = has_ts { parts.push(format!("Played <t:{at}:R>")); }
     if let Some(service) = t.service { parts.push(service.to_owned()); }
     let time = |ms: i32| format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
     if let Some(length) = t.length_ms {
         parts.push(match t.played_ms.filter(|&ms| past && ms >= 0 && ms < length) {
+            Some(ms) if has_ts.is_some() => format!("{} of {}", time(ms), time(length)),
             Some(ms) => format!("Played {} of {}", time(ms), time(length)),
             None => time(length),
         });
@@ -2698,7 +2702,7 @@ fn np_details(t: &crate::lb::TrackMetadata, recording: Option<&str>, past: bool)
     out
 }
 
-fn np_text(track: &str, artist: &str, album: Option<&str>, url: Option<&str>, played_at: Option<i64>) -> String {
+fn np_text(track: &str, artist: &str, album: Option<&str>, url: Option<&str>) -> String {
     let track = match url {
         Some(url) => format!("[{}]({url})", link_text(track)),
         None => escape(track),
@@ -2706,10 +2710,6 @@ fn np_text(track: &str, artist: &str, album: Option<&str>, url: Option<&str>, pl
     let mut desc = format!("**{track}**\n**{}**", escape(artist));
     if let Some(album) = album {
         desc.push_str(&format!(" · *{}*", escape(album)));
-    }
-    // The author line is a link, which can't hold a timestamp; Discord shows `<t:…:R>` in the reader's time.
-    if let Some(at) = played_at.filter(|&at| at > 0) {
-        desc.push_str(&format!("\n-# Played <t:{at}:R>"));
     }
     desc
 }
@@ -3827,20 +3827,19 @@ pub(crate) mod tests {
             }
         })).unwrap();
         let t = track("spotify.com");
-        assert_eq!(np_details(&t, None, false), "\n-# Spotify · 4:11");
-        assert_eq!(np_details(&t, None, true), "\n-# Spotify · Played 2:14 of 4:11");
-        assert_eq!(np_details(&track("private.local"), None, false), "\n-# 4:11");
+        assert_eq!(np_details(&t, None, None), "\n-# Spotify · 4:11");
+        assert_eq!(np_details(&t, None, Some(1764288000)), "\n-# Played <t:1764288000:R> · Spotify · 2:14 of 4:11");
+        assert_eq!(np_details(&t, None, Some(0)), "\n-# Spotify · Played 2:14 of 4:11");
+        assert_eq!(np_details(&track("private.local"), None, None), "\n-# 4:11");
     }
 
     #[test]
     fn np_text_and_footer() {
         assert_eq!(
-            np_text("Song_1", "A*B", Some("LP"), Some("https://x.org/t"), Some(1764288000)),
-            "**[Song_1](https://x.org/t)**\n**A\\*B** · *LP*\n-# Played <t:1764288000:R>"
+            np_text("Song_1", "A*B", Some("LP"), Some("https://x.org/t")),
+            "**[Song_1](https://x.org/t)**\n**A\\*B** · *LP*"
         );
-        // Playing now (no time), no album, no page: no timestamp line, escaped name.
-        assert_eq!(np_text("a_b", "C", None, None, None), "**a\\_b**\n**C**");
-        assert!(!np_text("t", "a", None, None, Some(0)).contains("Played"));
+        assert_eq!(np_text("a_b", "C", None, None), "**a\\_b**\n**C**");
         assert_eq!(np_footer([Some(1204), Some(402), Some(77)]), "1,204 artist plays · 402 album plays · 77 track plays");
         assert_eq!(np_footer([Some(5), None, Some(1)]), "5 artist plays · 1 track play");
         assert_eq!(np_footer([None; 3]), "Plays unavailable: no unambiguous identity");
