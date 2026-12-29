@@ -170,6 +170,33 @@ pub struct CrownStatus {
     pub note: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerSort {
+    #[default]
+    Plays,
+    Listeners,
+    Avg,
+}
+
+impl ServerSort {
+    pub fn code(self) -> &'static str {
+        match self { Self::Plays => "p", Self::Listeners => "l", Self::Avg => "a" }
+    }
+
+    pub fn arg(self) -> &'static str {
+        match self { Self::Plays => "plays", Self::Listeners => "listeners", Self::Avg => "avg" }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "p" => Some(Self::Plays),
+            "l" => Some(Self::Listeners),
+            "a" => Some(Self::Avg),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Artist,
@@ -2333,8 +2360,13 @@ impl Db {
     }
 
     /// All-time top artists, albums or tracks across non-blocked server members: (id, display_name, total_plays, listeners).
-    pub async fn server_top_alltime(&self, guild: i64, kind: Kind, limit: i64) -> Result<Vec<(i32, String, i64, i64)>> {
+    pub async fn server_top_alltime(&self, guild: i64, kind: Kind, sort: ServerSort, limit: i64) -> Result<Vec<(i32, String, i64, i64)>> {
         let gh = self.1.id(guild);
+        let sort_key: i16 = match sort {
+            ServerSort::Plays => 0,
+            ServerSort::Listeners => 1,
+            ServerSort::Avg => 2,
+        };
         match kind {
             Kind::Artist => Ok(sqlx::query_as(
                 "WITH eligible AS (
@@ -2374,24 +2406,38 @@ impl Db {
                  )
                  SELECT r.artist_id, a.name, r.plays, r.listeners
                  FROM ranked r JOIN artists a ON a.id = r.artist_id
-                 ORDER BY r.plays DESC, r.artist_id LIMIT $2",
-            ).bind(gh).bind(limit).fetch_all(&self.0).await?),
+                 ORDER BY CASE $3
+                     WHEN 1 THEN r.listeners::double precision
+                     WHEN 2 THEN r.plays::double precision / GREATEST(r.listeners, 1)
+                     ELSE r.plays::double precision
+                 END DESC, r.plays DESC, r.listeners DESC, r.artist_id LIMIT $2",
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?),
             Kind::Album => Ok(sqlx::query_as(
                 "SELECT al.id, a.name || ' - ' || al.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
                  FROM ranked_members gm JOIN user_albums c ON c.user_id = gm.user_id
                  JOIN albums al ON al.id = c.album_id JOIN artists a ON a.id = al.artist_id
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 GROUP BY al.id, a.name, al.name ORDER BY plays DESC, al.id LIMIT $2",
-            ).bind(gh).bind(limit).fetch_all(&self.0).await?),
+                 GROUP BY al.id, a.name, al.name
+                 ORDER BY CASE $3
+                     WHEN 1 THEN count(*)::double precision
+                     WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
+                     ELSE sum(c.plays)::double precision
+                 END DESC, plays DESC, listeners DESC, al.id LIMIT $2",
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?),
             Kind::Track => Ok(sqlx::query_as(
                 "SELECT t.id, a.name || ' - ' || t.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
                  FROM ranked_members gm JOIN user_tracks c ON c.user_id = gm.user_id
                  JOIN tracks t ON t.id = c.track_id JOIN artists a ON a.id = t.artist_id
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 GROUP BY t.id, a.name, t.name ORDER BY plays DESC, t.id LIMIT $2",
-            ).bind(gh).bind(limit).fetch_all(&self.0).await?),
+                 GROUP BY t.id, a.name, t.name
+                 ORDER BY CASE $3
+                     WHEN 1 THEN count(*)::double precision
+                     WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
+                     ELSE sum(c.plays)::double precision
+                 END DESC, plays DESC, listeners DESC, t.id LIMIT $2",
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?),
         }
     }
 
@@ -3439,8 +3485,12 @@ mod tests {
         let _ = db.reconcile_crown(guild, alias_two_id, &wk_steal).await?;
         assert_eq!(db.user_crown_count(guild, u2).await?, 1);
         // server_top_alltime merges artist aliases and counts distinct listeners.
-        let top_srv = db.server_top_alltime(guild, Kind::Artist, 5).await?;
+        let top_srv = db.server_top_alltime(guild, Kind::Artist, ServerSort::Plays, 5).await?;
         assert_eq!((top_srv[0].2, top_srv[0].3), (71, 2));
+        let top_by_listeners = db.server_top_alltime(guild, Kind::Artist, ServerSort::Listeners, 5).await?;
+        assert_eq!((top_by_listeners[0].2, top_by_listeners[0].3), (71, 2));
+        let top_by_avg = db.server_top_alltime(guild, Kind::Artist, ServerSort::Avg, 5).await?;
+        assert_eq!((top_by_avg[0].2, top_by_avg[0].3), (71, 2));
         // Eclectic leader & server roulette pick.
         assert!(db.server_eclectic_leader(guild).await?.is_some());
         assert!(db.random_server_pick(guild, u2).await?.is_some(), "u1 has Track A with 20 plays, unheard by u2");

@@ -125,6 +125,54 @@ pub(crate) fn parse_np_wk(id: &str) -> Option<i32> {
     id.strip_prefix("npwk:")?.parse().ok()
 }
 
+pub(crate) fn parse_server_sort(arg: &str) -> (crate::db::ServerSort, String) {
+    let mut sort = crate::db::ServerSort::Plays;
+    let mut rest = Vec::new();
+    for word in arg.split_whitespace() {
+        match word.to_ascii_lowercase().as_str() {
+            "listeners" | "listener" | "l" | "people" | "users" => sort = crate::db::ServerSort::Listeners,
+            "avg" | "average" | "perlistener" => sort = crate::db::ServerSort::Avg,
+            "plays" | "p" => sort = crate::db::ServerSort::Plays,
+            _ => rest.push(word),
+        }
+    }
+    (sort, rest.join(" "))
+}
+
+fn server_sort_row(owner: i64, kind: Kind, period_days: Option<i64>, active: crate::db::ServerSort) -> Component {
+    let days = period_days.unwrap_or(0);
+    let btn = |label: &str, sort: crate::db::ServerSort| {
+        Component::Button(Button {
+            custom_id: Some(format!("srv:{owner}:{}:{days}:{}", kind_code(kind), sort.code())),
+            disabled: sort == active,
+            emoji: None,
+            id: None,
+            label: Some(label.into()),
+            sku_id: None,
+            style: if sort == active { ButtonStyle::Primary } else { ButtonStyle::Secondary },
+            url: None,
+        })
+    };
+    Component::ActionRow(ActionRow {
+        components: vec![
+            btn("Plays", crate::db::ServerSort::Plays),
+            btn("Listeners", crate::db::ServerSort::Listeners),
+            btn("Avg/listener", crate::db::ServerSort::Avg),
+        ],
+        id: None,
+    })
+}
+
+pub(crate) fn parse_server_sort_button(id: &str) -> Option<(i64, Kind, Option<i64>, crate::db::ServerSort)> {
+    let mut p = id.split(':');
+    (p.next() == Some("srv")).then_some(())?;
+    let owner: i64 = p.next()?.parse().ok()?;
+    let kind = parse_kind_code(p.next()?)?;
+    let days: i64 = p.next()?.parse().ok()?;
+    let sort = crate::db::ServerSort::from_code(p.next()?)?;
+    p.next().is_none().then_some((owner, kind, (days > 0).then_some(days), sort))
+}
+
 /// Parses `wkp:{owner}:{kind}:{global}:{entity_id}:{page}:{slot}`.
 pub(crate) fn parse_wk_button(id: &str) -> Option<(i64, Kind, bool, i32, usize)> {
     let mut p = id.strip_prefix("wkp:")?.split(':');
@@ -1228,12 +1276,20 @@ impl Bot {
         if self.roster_ticket(guild).is_none() {
             return Ok(roster_pending().into());
         }
-        let o = opts(arg);
+        let (sort, rest) = parse_server_sort(arg);
+        let o = opts(&rest);
+        let period_days = o.period.as_ref().and_then(|p| p.0);
         let (from, label) = since(&o, None, "all time");
         let server = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "this server".into());
+        let sort_suffix = match sort {
+            crate::db::ServerSort::Plays => "",
+            crate::db::ServerSort::Listeners => " · by listeners",
+            crate::db::ServerSort::Avg => " · by avg/listener",
+        };
+        let buttons = vec![server_sort_row(ctx.discord_id, kind, period_days, sort)];
 
         if from == i64::MIN {
-            let Some(rows) = self.roster_read(Some(guild), self.db().server_top_alltime(guild, kind, 15)).await? else {
+            let Some(rows) = self.roster_read(Some(guild), self.db().server_top_alltime(guild, kind, sort, 15)).await? else {
                 return Ok(roster_pending().into());
             };
             let lines = rows.iter().map(|(_, name, plays, listeners)| {
@@ -1244,9 +1300,10 @@ impl Bot {
                 };
                 format!("**{}** · {} · {}{avg}", escape(name), count(*plays, "play"), count(*listeners, "listener"))
             });
-            let e = embed(format!("Top {} in {server} (all time)", kind_word(kind)), numbered(lines))
+            let e = embed(format!("Top {} in {server} (all time{sort_suffix})", kind_word(kind)), numbered(lines))
                 .footer(EmbedFooterBuilder::new("Average plays per listener shown when 2+ people listened")).build();
-            return Ok(e.into());
+            let components = if rows.is_empty() { Vec::new() } else { buttons };
+            return Ok(Out { embed: e, components, files: Vec::new(), reexport_owner: None });
         }
 
         // Windowed period: decode recent chunks per active member, then resolve metadata ONCE for the whole server.
@@ -1354,7 +1411,15 @@ impl Bot {
             }
         }
         let mut ranked: Vec<(i32, i64, usize)> = totals.into_iter().map(|(k, (p, l))| (k, p, l)).collect();
-        ranked.sort_unstable_by_key(|&(k, p, _)| (std::cmp::Reverse(p), k));
+        match sort {
+            crate::db::ServerSort::Plays => ranked.sort_unstable_by_key(|&(k, p, l)| (std::cmp::Reverse(p), std::cmp::Reverse(l), k)),
+            crate::db::ServerSort::Listeners => ranked.sort_unstable_by_key(|&(k, p, l)| (std::cmp::Reverse(l), std::cmp::Reverse(p), k)),
+            crate::db::ServerSort::Avg => ranked.sort_unstable_by(|a, b| {
+                let avg_a = a.1 as f64 / a.2.max(1) as f64;
+                let avg_b = b.1 as f64 / b.2.max(1) as f64;
+                avg_b.total_cmp(&avg_a).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
+            }),
+        }
         let shown = &ranked[..ranked.len().min(15)];
         let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(id, plays, listeners)| {
@@ -1365,10 +1430,11 @@ impl Bot {
             };
             format!("**{}** · {} · {}{avg}", names[id], count(*plays, "play"), count(*listeners, "listener"))
         });
-        let e = embed(format!("Top {} in {server} ({label})", kind_word(kind)), numbered(lines))
+        let e = embed(format!("Top {} in {server} ({label}{sort_suffix})", kind_word(kind)), numbered(lines))
             .footer(EmbedFooterBuilder::new(format!("{} active members · Avg shown when 2+ people listened", members.len())))
             .build();
-        Ok(e.into())
+        let components = if shown.is_empty() { Vec::new() } else { buttons };
+        Ok(Out { embed: e, components, files: Vec::new(), reexport_owner: None })
     }
 
     /// `,members` — server members ranked by total listens (or plays in a period).
@@ -1578,6 +1644,17 @@ mod tests {
         assert_eq!(parse_top_button("top:99:7:l:30:3:2"), Some((99, 7, Kind::Album, 30, 3)));
         assert_eq!(parse_crowns_button("crp:99:7:1:2"), Some((99, 7, 1)));
         assert_eq!(parse_namesake_select("ns:99:a:0"), Some((99, Kind::Artist, false)));
+        assert_eq!(parse_server_sort("month listeners"), (crate::db::ServerSort::Listeners, "month".into()));
+        assert_eq!(parse_server_sort("avg 7d"), (crate::db::ServerSort::Avg, "7d".into()));
+        assert_eq!(parse_server_sort("week"), (crate::db::ServerSort::Plays, "week".into()));
+        assert_eq!(parse_server_sort("a"), (crate::db::ServerSort::Plays, "a".into()));
+        for s in [crate::db::ServerSort::Plays, crate::db::ServerSort::Listeners, crate::db::ServerSort::Avg] {
+            assert_eq!(parse_server_sort(s.arg()), (s, String::new()));
+            assert_eq!(parse_server_sort(&format!("30d {}", s.arg())), (s, "30d".into()));
+        }
+        assert_eq!(parse_server_sort_button("srv:99:a:30:l"), Some((99, Kind::Artist, Some(30), crate::db::ServerSort::Listeners)));
+        assert_eq!(parse_server_sort_button("srv:99:l:0:a"), Some((99, Kind::Album, None, crate::db::ServerSort::Avg)));
+        assert_eq!(parse_server_sort_button("srv:99:t:0:x"), None);
     }
 
     #[tokio::test]

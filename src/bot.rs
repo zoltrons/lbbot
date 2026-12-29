@@ -470,6 +470,9 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
     let kind = || StringBuilder::new("type", "Artists, albums or tracks (default: artists)").required(false).choices(KIND_CHOICES);
     let target_user = || UserBuilder::new("user", "Server member (default: you)").required(false);
     let lb_user = || StringBuilder::new("lb-user", "Any ListenBrainz username").required(false);
+    let server_sort = || StringBuilder::new("sort", "Sort by plays, listeners, or average per listener")
+        .required(false)
+        .choices([("Plays", "plays"), ("Listeners", "listeners"), ("Average per listener", "avg")]);
     let mut out = vec![
         cmd("login", "Connect your ListenBrainz account").build(),
         cmd("update", "Fetch your latest listens").option(BooleanBuilder::new("full", "Re-import your full ListenBrainz history").required(false)).build(),
@@ -566,9 +569,9 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("crowns", "Artist crowns held in this server").option(target_user()).build(),
         cmd("crownleaderboard", "Members with the most crowns in this server").build(),
         cmd("server", "Server leaderboards, iceberg and awards")
-            .option(SubCommandBuilder::new("artists", "Top artists in this server").option(period()))
-            .option(SubCommandBuilder::new("albums", "Top albums in this server").option(period()))
-            .option(SubCommandBuilder::new("tracks", "Top tracks in this server").option(period()))
+            .option(SubCommandBuilder::new("artists", "Top artists in this server").option(period()).option(server_sort()))
+            .option(SubCommandBuilder::new("albums", "Top albums in this server").option(period()).option(server_sort()))
+            .option(SubCommandBuilder::new("tracks", "Top tracks in this server").option(period()).option(server_sort()))
             .option(SubCommandBuilder::new("members", "Top listeners in this server").option(period()))
             .option(SubCommandBuilder::new("iceberg", "Server's top artists from mainstream to niche"))
             .option(SubCommandBuilder::new("awards", "Fun server listening awards"))
@@ -875,10 +878,16 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
         "crownleaderboard" => Some(Cmd::CrownLeaderboard),
         "server" => {
             let (sub, opts) = subcmd()?;
+            let top_arg = || {
+                let mut parts = Vec::new();
+                if let Some(p) = string_in(opts, "time-period") { parts.push(p); }
+                if let Some(s) = string_in(opts, "sort") { parts.push(s); }
+                parts.join(" ")
+            };
             match sub {
-                "artists" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: string_in(opts, "time-period").unwrap_or_default() }),
-                "albums" => Some(Cmd::ServerTop { kind: Kind::Album, arg: string_in(opts, "time-period").unwrap_or_default() }),
-                "tracks" => Some(Cmd::ServerTop { kind: Kind::Track, arg: string_in(opts, "time-period").unwrap_or_default() }),
+                "artists" => Some(Cmd::ServerTop { kind: Kind::Artist, arg: top_arg() }),
+                "albums" => Some(Cmd::ServerTop { kind: Kind::Album, arg: top_arg() }),
+                "tracks" => Some(Cmd::ServerTop { kind: Kind::Track, arg: top_arg() }),
                 "members" => Some(Cmd::Members { arg: string_in(opts, "time-period").unwrap_or_default() }),
                 "iceberg" => Some(Cmd::Hist { cmd: Hc::ServerIceberg, kind: Kind::Artist, arg: String::new() }),
                 "awards" => Some(Cmd::Awards),
@@ -1373,6 +1382,13 @@ impl Bot {
         }
         if let Some((owner, target_user_id, kind, days, page)) = crate::social::parse_top_button(&data.custom_id) {
             return self.redraw(i, ctx, owner, TURN_PAGES, Box::pin(self.top_turn(ctx, target_user_id, kind, days, page))).await;
+        }
+        if let Some((owner, kind, days, sort)) = crate::social::parse_server_sort_button(&data.custom_id) {
+            let arg = match days {
+                Some(d) => format!("{d}d {}", sort.arg()),
+                None => sort.arg().to_owned(),
+            };
+            return self.redraw(i, ctx, owner, "change the sort", Box::pin(self.server_top(ctx, kind, &arg))).await;
         }
         if let Some((owner, target)) = crate::social::parse_profile_select(&data.custom_id) {
             let Some(period) = data.values.first().filter(|v| crate::stats::period(v).is_some()) else {
