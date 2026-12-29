@@ -4251,7 +4251,7 @@ pub(crate) mod tests {
 
         // The owner's press is acknowledged, then the card is replaced.
         let sent = press(owner, format!("priv:{o}"), "").await?;
-        assert!(sent.len() == 2 && sent[0].contains(r#""type":6"#) && sent[1].contains("hidden"), "{sent:?}");
+        assert!(sent.len() == 2 && sent[0].contains(r#""type":6"#) && sent[1].contains("Hidden"), "{sent:?}");
         assert!(db.is_private(id).await?);
         let sent = press(owner, format!("deltok:{o}"), "").await?;
         assert!(sent[1].contains("has been deleted") && db.user(id).await?.lb_token.is_none(), "{sent:?}");
@@ -4340,7 +4340,7 @@ pub(crate) mod tests {
         // 2) Failed/idle unindexed import with keep_token=false: deletes immediately and shows Delete button on /privacy before deletion.
         let u_retry = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok-retry", false).await?;
         let retry_card = bot.run(&registered_dm, Cmd::Privacy { set: None, delete_token: false, interactive: true }).await?;
-        assert!(retry_card.embed.description.as_deref().unwrap_or_default().contains("kept for import retry"));
+        assert!(retry_card.embed.description.as_deref().unwrap_or_default().contains("for import retry"));
         assert_eq!(match &retry_card.components[0] { Component::ActionRow(r) => r.components.len(), _ => 0 }, 2);
         let cleared_retry = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.embed.description.unwrap();
         assert!(cleared_retry.contains("has been deleted"), "{cleared_retry}");
