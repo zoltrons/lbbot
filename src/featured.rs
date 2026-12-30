@@ -173,23 +173,24 @@ impl Featured {
     }
 }
 
-/// Picks the first fresh, unblocked album whose cover downloads cleanly.
+/// A rejected image is skipped. A MusicBrainz error stops the rotation.
 async fn pick_cover<'a, F, Fut>(
-    recent: &HashSet<String>, blocked: &HashSet<String>, albums: &'a [crate::lb::FeaturedAlbum],
-    user: &str, mut fetch: F,
-) -> Option<(&'a crate::lb::FeaturedAlbum, String)>
+    recent: &HashSet<String>, blocked: &HashSet<String>, albums: &'a [crate::lb::FeaturedAlbum], mut screen: F,
+) -> Result<Option<(&'a crate::lb::FeaturedAlbum, String)>>
 where
-    F: FnMut(&'a str) -> Fut,
-    Fut: std::future::Future<Output = Result<String>>,
+    F: FnMut(&'a crate::lb::FeaturedAlbum) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>>>,
 {
-    let fresh = |a: &&crate::lb::FeaturedAlbum| !recent.contains(&a.release_group) && !blocked.contains(&a.release_group);
-    for album in albums.iter().filter(fresh) {
-        match fetch(&album.cover).await {
-            Ok(data) => return Some((album, data)),
-            Err(error) => tracing::warn!(%user, release_group = %album.release_group, error = %crate::bot::redacted(error.as_ref()), "featured cover download failed"),
+    let mut seen = HashSet::new();
+    for album in albums {
+        if !recent.contains(&album.release_group) && !blocked.contains(&album.release_group)
+            && seen.insert(&album.cover)
+            && let Some(data) = screen(album).await?
+        {
+            return Ok(Some((album, data)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Fetches candidate albums for the selected mode, falling back to recent listens when stats return empty (LB-2057/LB-2110).
@@ -210,7 +211,6 @@ async fn fetch_featured_albums(lb: &crate::lb::Lb, user: &str, mode: i32) -> Res
 
 /// Sets a new avatar and returns its "Album - Artist", or `None` when no user had a new album with a cover.
 async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Option<String>> {
-    // shortcut: no automatic check for explicit covers (fmbot keeps a hand-made list too); the owner blocks them.
     let blocked = ingest.db.featured_blocked().await?;
     let recent = ingest.db.featured_recent_groups(RECENT_SECS).await?;
     let mut tried = Vec::with_capacity(TRIES);
@@ -229,10 +229,16 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
                 continue;
             }
         };
-        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| {
-            let direct = crate::lb::thumb(url, crate::lb::CARD_COVER_PX);
-            async move { ingest.lb.image_data_uri(&direct, 8 << 20).await }
-        }).await else {
+        let pick = pick_cover(&recent, &blocked, &albums, |album| async {
+            if ingest.lb.cover_flagged(&album.cover_release).await? {
+                return Ok(None);
+            }
+            let direct = crate::lb::thumb(&album.cover, crate::lb::CARD_COVER_PX);
+            Ok(ingest.lb.image_data_uri(&direct, 8 << 20).await
+                .inspect_err(|error| tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "featured cover download failed"))
+                .ok())
+        });
+        let Some((album, data)) = tokio::time::timeout(Duration::from_secs(30), pick).await?? else {
             continue;
         };
         let me = http.update_current_user().avatar(Some(&data)).await?.model().await?;
@@ -350,7 +356,7 @@ impl Bot {
     /// `/featured` / `,featured` — shows the currently featured album (and the bot's avatar).
     pub(crate) async fn featured_cmd(&self, ctx: &Ctx, caller: Option<&User>) -> Result<Out> {
         let Some(entry) = self.db().current_featured().await? else {
-            return Ok(reply("Nothing is currently featured yet. Check back at the top of the hour.").into());
+            return Ok(reply("Nothing is currently featured.").into());
         };
         let is_self = matches!((caller, entry.user_id), (Some(u), Some(uid)) if u.id == uid);
         let member_name = match (ctx.guild, entry.user_id) {
@@ -369,8 +375,7 @@ impl Bot {
 
         let mut desc = format!("{}\n\n{source_line}\n-# Featured <t:{}:R>", format_album_artist(&entry, "\nby "), entry.featured_at);
         if is_self {
-            let next_hour = (entry.featured_at / 3600 + 1) * 3600;
-            desc.push_str(&format!("\n\n🥳 Congratulations, it's you! You'll be featured until <t:{next_hour}:t>."));
+            desc.push_str("\n\n🥳 Congratulations, it's you!");
         } else if let Some(name) = member_name {
             desc.push_str(&format!("\n\n🥳 Congratulations! This user is in this server as **{}**.", escape(&name)));
         } else {
@@ -386,10 +391,6 @@ impl Bot {
             && let Ok(thumb) = ImageSource::url(url)
         {
             eb = eb.thumbnail(thumb);
-        }
-        let odds = self.db().featured_odds().await?;
-        if odds > 0 {
-            eb = eb.footer(EmbedFooterBuilder::new(format!("Changes hourly · 1 in {} chance each hour", num(odds))));
         }
         Ok(eb.build().into())
     }
@@ -455,26 +456,12 @@ impl Bot {
                         msg.push_str(&format!("\n\nYou have {} enabled, so you won't be picked for featured.", self.cmd_mention("privacy")));
                     } else if !is_other && !target.indexed {
                         msg.push_str("\n\nYou'll become eligible once your history finishes importing.");
-                    } else {
-                        let odds = self.db().featured_odds().await?;
-                        if odds > 0 {
-                            msg.push_str(&format!(
-                                "\n\nEvery hour there's a **1 in {}** chance {} might be picked.",
-                                num(odds),
-                                if is_other { "they" } else { "you" },
-                            ));
-                        }
                     }
                     empty_body = msg;
                 } else {
                     empty_body = String::new();
-                    let odds = if count_total == 1 { self.db().featured_odds().await? } else { 0 };
-                    let summary = match (is_other, count_total) {
-                        (false, 1) if odds > 0 => format!("You've been featured once · 1 in {} hourly chance", num(odds)),
-                        (true, 1) if odds > 0 => format!("Featured once · 1 in {} hourly chance", num(odds)),
-                        (false, n) => format!("You've been featured {}", count(n, "time")),
-                        (true, n) => format!("Featured {}", count(n, "time")),
-                    };
+                    let label = if is_other { "Featured" } else { "You've been featured" };
+                    let summary = format!("{label} {}", count(count_total, "time"));
                     footer_lines.push(summary);
                 }
                 rows = fetched;
@@ -564,6 +551,7 @@ mod tests {
     fn sample_album(rg: &str, cover: &str, album: &str, artist: &str) -> crate::lb::FeaturedAlbum {
         crate::lb::FeaturedAlbum {
             release_group: rg.into(),
+            cover_release: "00000000-0000-4000-8000-000000000011".into(),
             cover: cover.into(),
             album: album.into(),
             artist: artist.into(),
@@ -605,17 +593,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotate_skips_failing_and_db_recent_covers() -> Result<()> {
+    async fn rotation_skips_rejected_covers_and_stops_on_lookup_failure() -> Result<()> {
         let recent = HashSet::from(["rg-recent".to_owned()]);
-        let blocked = HashSet::new();
+        let blocked = HashSet::from(["rg-blocked".to_owned()]);
         let albums = vec![
+            sample_album("rg-working", "https://valid.example/other.jpg", "Alternate", "A"),
+            sample_album("rg-blocked", "https://valid.example/blocked.jpg", "Blocked", "A"),
             sample_album("rg-recent", "https://valid.example/recent.jpg", "Recent", "A"),
             sample_album("rg-broken", "https://invalid.example/broken.jpg", "Broken", "A"),
             sample_album("rg-working", "https://valid.example/ok.jpg", "Working", "A"),
         ];
-        let (picked, data) = pick_cover(&recent, &blocked, &albums, "tester", |url| async move {
-            if url.contains("broken") { anyhow::bail!("404") } else { Ok("data:image/png;base64,AA==".into()) }
-        }).await.expect("third album succeeds");
+        let failed = pick_cover(&recent, &blocked, &albums, |_| async { anyhow::bail!("offline") }).await;
+        assert!(failed.is_err());
+        let (picked, data) = pick_cover(&recent, &blocked, &albums, |album| async move {
+            let url = &album.cover;
+            assert!(!url.ends_with("/blocked.jpg") && !url.ends_with("/recent.jpg"));
+            Ok(url.ends_with("/ok.jpg").then(|| "data:image/png;base64,AA==".into()))
+        }).await?.expect("safe album succeeds");
         assert_eq!((picked.release_group.as_str(), data.as_str()), ("rg-working", "data:image/png;base64,AA=="));
         Ok(())
     }

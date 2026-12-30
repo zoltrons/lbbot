@@ -117,6 +117,11 @@
   discord-embed-description, discord-embed-footer { grid-column: 1 / -1; }
   /* A divider above the footer, as in Discord's newer cards */
   discord-embed-footer { border-top: 1px solid var(--dline); margin-top: 12px; padding-top: 4px; }
+  .sample-chart { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); width: min(320px, 55vw); }
+  .sample-chart > span { position: relative; min-width: 0; container-type: inline-size; }
+  .sample-chart img { display: block; width: 100%; aspect-ratio: 1; }
+  .sample-chart b { position: absolute; inset: auto 0 0; padding: 12px 4px 4px; color: white; background: linear-gradient(transparent, #000e); font-size: 11px; line-height: 1.2; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @container (width < 65px) { .sample-chart b { display: none; } }
   .md a { color: var(--link); text-decoration: underline; text-underline-offset: 2px; }
   .md .sub { font-size: 14px; color: var(--dmuted); }
   .md code { font: 14px/1.1 var(--mono); background: var(--ddeep); padding: .2em .3em; border-radius: 4px; }
@@ -484,14 +489,60 @@ function whoKnows(kind, arg, global) {
     footer: `alternative rock · art rock · electronic\n${kind[0].toUpperCase() + kind.slice(1)} · 10 listeners · ${n(total)} plays · ${Math.round(total / 10)} plays per listener on average`,
   };
 }
+// Weekly plays, earlier weekly average, then lifetime album, track and artist plays.
+// The first album for each artist supplies their lifetime total, including albums outside this sample.
+const samples = [
+  ["ok-computer", "Radiohead", "OK Computer", "Paranoid Android", 32, 9, 402, 77, 1204],
+  ["homogenic", "Björk", "Homogenic", "Jóga", 29, 12, 201, 64, 822],
+  ["dummy", "Portishead", "Dummy", "Roads", 24, 14, 322, 90, 610],
+  ["mezzanine", "Massive Attack", "Mezzanine", "Teardrop", 20, 7, 318, 88, 541],
+  ["heaven-or-las-vegas", "Cocteau Twins", "Heaven or Las Vegas", "Cherry-coloured Funk", 18, 6, 194, 54, 352],
+  ["souvlaki", "Slowdive", "Souvlaki", "Alison", 16, 10, 146, 48, 240],
+  ["loveless", "My Bloody Valentine", "Loveless", "Sometimes", 14, 5, 185, 73, 317],
+  ["endtroducing", "DJ Shadow", "Endtroducing", "Midnight in a Perfect World", 12, 8, 142, 51, 209],
+  ["in-rainbows", "Radiohead", "In Rainbows", "Reckoner", 11, 11, 251, 58],
+  ["kid-a", "Radiohead", "Kid A", "Idioteque", 10, 4, 219, 47],
+  ["third", "Portishead", "Third", "The Rip", 9, 3, 118, 26],
+  ["treasure", "Cocteau Twins", "Treasure", "Lorelei", 8, 2, 96, 32],
+  ["pygmalion", "Slowdive", "Pygmalion", "Rutti", 7, 1, 61, 19],
+  ["isnt-anything", "My Bloody Valentine", "Isn't Anything", "Soft as Snow", 6, 2, 83, 23],
+];
+const periods = [
+  ["week", 7, "w", "weekly"], ["month", 30, "m", "monthly"], ["quarter", 90, "q", "quarterly"],
+  ["half", 182, "h", "halfyear"], ["year", 365, "y", "yearly"], ["alltime", 3650, "a", "at", "all", "overall"],
+];
 const chart = kind => arg => {
-  const size = (arg.match(/\d+x\d+/) || ["3x3"])[0];
-  const period = (arg.match(/week|month|quarter|half|year|alltime|\d+d/) || ["week"])[0];
+  const [, x, y] = arg.match(/\b(\d+)x(\d+)\b/i) || ["", "3", "3"];
+  const cols = Number(x), rows = Number(y), count = cols * rows;
+  if (!count || cols > 20 || rows > 20 || count > 100)
+    return { desc: "Use up to 20 on a side and 100 images in all." };
+  let [period, days] = periods[0];
+  for (const word of arg.toLowerCase().split(/\s+/)) {
+    const match = periods.find(names => names.includes(word));
+    if (match) { [period, days] = match; break; }
+    if (/^\d+d$/.test(word)) {
+      period = word;
+      days = parseInt(word, 10);
+      if (days < 1 || days > 3650) return { desc: "Choose a period from 1d to 3650d." };
+      break;
+    }
+  }
+  const ranked = new Map();
+  for (const [cover, artist, album, track, week, prior, albumTotal, trackTotal, artistTotal] of samples) {
+    const label = kind === "artist" ? artist : artist + " — " + (kind === "track" ? track : album);
+    const estimate = Math.round((week * Math.min(days, 7) + prior * Math.max(days - 7, 0)) / 7);
+    let plays = Math.min(estimate, albumTotal);
+    if (kind === "track") plays = Math.round(plays * trackTotal / albumTotal);
+    if (kind === "artist" && period === "alltime") plays = artistTotal;
+    if (!plays) continue;
+    const tile = ranked.get(label);
+    if (tile) tile.plays += plays;
+    else ranked.set(label, { cover, label, plays });
+  }
+  const tiles = [...ranked.values()].sort((a, b) => b.plays - a.plays).slice(0, count);
   return {
-    image: "img/chart.webp", title: `3x3 weekly album chart for ${ME}`, url: LB,
-    // shortcut: one sample picture, so the reply says when the request asked for another size, period or kind.
-    footer: `${ME} has 97,003 listens` + (size !== "3x3" || period !== "week" || kind !== "album"
-      ? `\nThis preview always shows a 3x3 weekly album chart; in Discord you'd get your ${size} ${period} ${kind} chart` : ""),
+    cols, tiles, title: `${cols}x${rows} ${period} ${kind} chart for ${ME}`, url: LB,
+    footer: `Sample history · ${tiles.length} of ${count} tiles · ${n(tiles.reduce((sum, t) => sum + t.plays, 0))} plays`,
     buttons: [{ label: "Edit", off: true }],
   };
 };
@@ -666,6 +717,8 @@ function card(c) {
   const buttons = c.buttons ? `<discord-attachments slot="components"><discord-action-row>${c.buttons.map(b =>
     `<discord-button type="${b.primary ? "primary" : b.danger ? "destructive" : "secondary"}"${b.off ? " disabled" : ""}${b.url ? attr("url", b.url) : ""}>${esc(b.label)}</discord-button>`).join("")}</discord-action-row></discord-attachments>` : "";
   return `<discord-embed slot="embeds" color="${c.accent || "#ec6544"}"${attr("author-name", c.author)}${attr("embed-title", c.title)}${attr("url", c.title && c.url)}${attr("thumbnail", !narrow.matches && c.thumb)}${attr("image", c.image)}>` +
+    (c.tiles ? `<discord-embed-description slot="description"><div class="sample-chart" style="--cols:${c.cols}">${c.tiles.map(t =>
+      `<span title="${esc(t.label)} · ${t.plays} plays"><img src="img/covers/${t.cover}.webp" alt="${esc(t.label)}"><b aria-hidden="true">${esc(t.label)}</b></span>`).join("")}</div></discord-embed-description>` : "") +
     (desc ? `<discord-embed-description slot="description"><div class="md">${md(desc)}</div></discord-embed-description>` : "") +
     (c.footer ? `<discord-embed-footer slot="footer">${esc(c.footer).replace(/\n/g, " · ")}</discord-embed-footer>` : "") +
     `</discord-embed>${buttons}`;
@@ -737,7 +790,7 @@ function run(text) {
       ? (cmd.slash && !slash ? { desc: `\`${name}\` is a slash command: type \`/${name}\`.` } : cmd.reply(arg, name))
       : { desc: `I don't know \`${name}\`. Try \`,help\`.` };
     if (cmd && cmd.archive && !(cmd.slash && !slash) && !reply.accent) reply.accent = "#937def";
-    const answer = () => { typing.textContent = ""; post("LBbot", card(reply), slash ? text.slice(1) : null, text, !!reply.image); done(); };
+    const answer = () => { typing.textContent = ""; post("LBbot", card(reply), slash ? text.slice(1) : null, text, !!(reply.image || reply.tiles)); done(); };
     // The opening messages are already there when the page loads, like a channel's history.
     if (seeding) return answer();
     typing.textContent = "LBbot is typing…";

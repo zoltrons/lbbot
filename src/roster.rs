@@ -33,6 +33,7 @@ impl MemberState {
 
 #[derive(Default)]
 pub(crate) struct RosterGate {
+    shard_guilds: HashMap<u32, HashSet<i64>>,
     pending: HashMap<i64, usize>,
     ready: HashMap<i64, u64>,
     revision: u64,
@@ -62,6 +63,17 @@ impl Repair {
 }
 
 impl RosterGate {
+    // Stored guild IDs are hashed, so we cannot assign them back to individual shards.
+    fn ready_snapshot(&mut self, shard: u32, total: u32, live: HashSet<i64>) -> Option<HashSet<i64>> {
+        self.shard_guilds.insert(shard, live);
+        if self.shard_guilds.len() != total as usize {
+            return None;
+        }
+        // A shard can be empty. Never erase every stored crown on an empty global snapshot.
+        let all: HashSet<_> = self.shard_guilds.drain().flat_map(|(_, ids)| ids).collect();
+        (!all.is_empty()).then_some(all)
+    }
+
     pub(crate) fn enqueue(&mut self, guild: i64, invalidate: bool) {
         *self.pending.entry(guild).or_default() += 1;
         self.enqueued += 1;
@@ -309,51 +321,42 @@ impl Bot {
         }
     }
 
-    pub(crate) async fn reconcile_ready(&self, shard_number: u32, shard_total: u32, live_guilds: &HashSet<i64>) {
-        let stale: Vec<i64> = {
-            let names = self.guild_names.read().unwrap();
-            names.keys()
-                .copied()
-                .filter(|&g| ((g as u64 >> 22) % u64::from(shard_total)) as u32 == shard_number && !live_guilds.contains(&g))
-                .collect()
-        };
+    // Record READY before accepting another gateway event. A later join must follow any pending removal.
+    pub(crate) fn reconcile_ready(
+        &self, shard: u32, total: u32, mut live: HashSet<i64>, received: Instant,
+    ) -> Option<HashSet<i64>> {
+        let stale: Vec<_> = self.guild_names.read().unwrap().keys().copied()
+            .filter(|&g| (g as u64 >> 22) % u64::from(total) == u64::from(shard) && !live.contains(&g))
+            .collect();
+        let mut gate = self.roster_gate.lock().unwrap();
         for guild in stale {
-            {
-                let mut gate = self.roster_gate.lock().unwrap();
-                gate.ready.remove(&guild);
-                if !gate.coalescing(guild) {
-                    gate.repairs.remove(&guild);
-                }
-            }
-            if let Err(error) = self.forget_guild(guild).await {
-                tracing::warn!(guild = %self.db().1.log_id(guild), error = %crate::bot::redacted(error.as_ref()), "couldn't discard stale server after READY");
+            if live.is_empty() {
+                gate.schedule_recovery(guild, Repair::Unavailable, received);
+            } else {
+                gate.schedule_recovery(guild, Repair::Leave, received);
+                // The roster worker owns this removal. Don't delete a rejoin in the offline sweep.
+                live.insert(guild);
             }
         }
-        // shortcut: only with one shard, whose READY lists every server; with more, do it once all shards are ready.
-        // An empty list is more likely a hiccup than the bot having left every server, and crowns can't be rebuilt.
-        if shard_total == 1 && !live_guilds.is_empty() {
-            let forget = async {
-                let departed = self.departed_guilds(live_guilds).await?;
-                for &guild in &departed {
-                    self.db().forget_guild_hash(guild).await?;
-                }
-                anyhow::Ok(departed.len())
-            };
-            match forget.await {
-                Ok(0) => {}
-                Ok(servers) => tracing::info!(servers, "discarded servers left while offline"),
-                Err(error) => tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "couldn't discard servers left while offline"),
-            }
+        gate.ready_snapshot(shard, total, live)
+    }
+
+    pub(crate) async fn discard_offline_guilds(&self, live: HashSet<i64>) -> Result<()> {
+        let (tx, departed) = self.departed_guilds(&live).await?;
+        let servers = crate::db::Db::forget_departed(tx, departed).await?;
+        if servers > 0 {
+            tracing::info!(servers, "discarded servers left while offline");
         }
+        Ok(())
     }
 
     /// Hashes of stored servers the bot is no longer in: it was removed while it was offline.
-    async fn departed_guilds(&self, live_guilds: &HashSet<i64>) -> Result<Vec<i64>> {
-        let stored = self.db().stored_guilds().await?;
+    async fn departed_guilds(&self, live_guilds: &HashSet<i64>) -> Result<(crate::db::Tx<'static>, Vec<i64>)> {
+        let (tx, stored) = self.db().stored_guilds().await?;
         // Read after the stored ones: a server joined since READY has its name here before anything is stored for it.
         let names = self.guild_names.read().unwrap();
         let live: HashSet<i64> = live_guilds.iter().chain(names.keys()).map(|&g| self.db().1.id(g)).collect();
-        Ok(stored.into_iter().filter(|g| !live.contains(g)).collect())
+        Ok((tx, stored.into_iter().filter(|g| !live.contains(g)).collect()))
     }
 
     async fn forget_guild(&self, guild: i64) -> Result<()> {
@@ -470,27 +473,54 @@ impl Bot {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cleanup_waits_for_distinct_shards_and_uses_latest_ready() {
+        let mut gate = RosterGate::default();
+        assert_eq!(gate.ready_snapshot(1, 2, HashSet::from([1])), None);
+        assert_eq!(gate.ready_snapshot(1, 2, HashSet::from([2])), None);
+        assert_eq!(gate.ready_snapshot(0, 2, HashSet::from([3])), Some(HashSet::from([2, 3])));
+        assert_eq!(gate.ready_snapshot(0, 2, HashSet::from([4])), None);
+        assert_eq!(gate.ready_snapshot(1, 2, HashSet::new()), Some(HashSet::from([4])));
+        assert_eq!(gate.ready_snapshot(1, 2, HashSet::new()), None);
+        assert_eq!(gate.ready_snapshot(0, 2, HashSet::new()), None);
+        assert_eq!(gate.ready_snapshot(0, 2, HashSet::from([5])), None);
+    }
+
     #[tokio::test]
     async fn servers_left_while_offline_are_found_by_their_hash() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
-        let (live, joined, left, left_member_only) = (380, 381, 382, 383);
-        for guild in [live, joined, left] {
+        let (live, joined, left, left_member_only, rejoined) = (380, 381, 382, 383, 384);
+        for guild in [live, joined, left, rejoined] {
             db.set_prefix(guild, "!").await?;
         }
         let user = db.upsert_user(91376, "left-while-offline", "tok").await?;
         db.add_members(left_member_only, &[(91376, "Member".into())]).await?;
         bot.guild_names.write().unwrap().insert(joined, "Joined after READY".into());
         // Other tests' servers are in the list too, so only these four are checked and forgotten.
-        let departed = bot.departed_guilds(&HashSet::from([live])).await?;
+        let (tx, departed) = bot.departed_guilds(&HashSet::from([live])).await?;
         assert_eq!([live, joined, left, left_member_only].map(|g| departed.contains(&db.1.id(g))), [false, false, true, true]);
-        db.forget_guild_hash(db.1.id(left)).await?;
-        db.forget_guild_hash(db.1.id(left_member_only)).await?;
+        // A server with only old membership data rejoins and saves a new prefix during cleanup.
+        db.set_prefix(left_member_only, "?").await?;
+        // Updating an existing row conflicts with the snapshot. Other servers must still be cleaned.
+        db.set_prefix(rejoined, "#").await?;
+        let hashes = [left, left_member_only, rejoined].map(|guild| db.1.id(guild));
+        assert_eq!(crate::db::Db::forget_departed(tx, hashes.to_vec()).await?, 2);
+        assert_eq!(db.prefix(rejoined).await?.as_deref(), Some("#"));
+        assert_eq!(db.prefix(left_member_only).await?.as_deref(), Some("?"));
         assert!(db.prefix(left).await?.is_none() && !db.is_member(left_member_only, user).await?);
-        bot.reconcile_ready(0, 1, &HashSet::new()).await;
+        let now = Instant::now();
+        assert!(bot.reconcile_ready(0, 1, HashSet::new(), now).is_none());
         assert!(db.prefix(live).await?.is_some(), "an empty READY must not wipe every server");
-        for guild in [live, joined] {
+        let snapshot = bot.reconcile_ready(0, 1, HashSet::from([live]), now).unwrap();
+        assert!(snapshot.contains(&joined), "queued cleanup must be excluded from the offline sweep");
+        {
+            let mut gate = bot.roster_gate.lock().unwrap();
+            gate.schedule_recovery(joined, Repair::Join("Rejoined".into()), now + Duration::from_secs(1));
+            assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((joined, Repair::Join("Rejoined".into()), true)));
+        }
+        for guild in [live, joined, left_member_only, rejoined] {
             db.forget_guild(guild).await?;
         }
         db.delete_user(user).await?;

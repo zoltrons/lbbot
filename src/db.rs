@@ -521,15 +521,6 @@ impl Db {
         .fetch_optional(&self.0).await?)
     }
 
-    /// Number of users currently eligible to be picked as featured (hourly odds denominator).
-    pub async fn featured_odds(&self) -> Result<i64> {
-        Ok(sqlx::query_scalar(
-            "SELECT count(*) FROM ranked_users
-             WHERE indexed AND NOT private AND last_ts > extract(epoch FROM now())::bigint - 30 * 86400",
-        )
-        .fetch_one(&self.0).await?)
-    }
-
     pub async fn featured_blocked(&self) -> Result<HashSet<String>> {
         let rows: Vec<String> = sqlx::query_scalar("SELECT release_group FROM featured_block").fetch_all(&self.0).await?;
         Ok(rows.into_iter().collect())
@@ -2264,26 +2255,59 @@ impl Db {
 
     /// The bot was removed from a server: drop its member list, crowns, blocks and prefix.
     pub async fn forget_guild(&self, guild: i64) -> Result<()> {
-        self.forget_guild_hash(self.1.id(guild)).await
+        let mut tx = self.0.begin().await?;
+        Self::forget_guild_hashes(&mut tx, &[self.1.id(guild)]).await?;
+        Ok(tx.commit().await?)
     }
 
-    /// Hashes of the servers anything is stored for.
-    pub async fn stored_guilds(&self) -> Result<Vec<i64>> {
-        Ok(sqlx::query_scalar(
+    /// Keep the snapshot through deletion so a rejoin cannot lose rows saved after the scan.
+    pub async fn stored_guilds(&self) -> Result<(Tx<'static>, Vec<i64>)> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
+        let hashes = sqlx::query_scalar(
             "SELECT guild_hash FROM guilds UNION SELECT guild_hash FROM guild_members
              UNION SELECT guild_hash FROM guild_crowns UNION SELECT guild_hash FROM guild_blocks",
-        ).fetch_all(&self.0).await?)
+        ).fetch_all(&mut *tx).await?;
+        Ok((tx, hashes))
     }
 
-    /// `forget_guild` for a server known only by its hash.
-    pub async fn forget_guild_hash(&self, gh: i64) -> Result<()> {
-        let mut tx = self.0.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM guild_blocks WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM guild_members WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM guilds WHERE guild_hash = $1").bind(gh).execute(&mut *tx).await?;
-        Ok(tx.commit().await?)
+    /// Keep the original snapshot. If a rejoin changed a row, isolate that guild and leave it alone.
+    pub async fn forget_departed(mut tx: Tx<'_>, mut hashes: Vec<i64>) -> Result<usize> {
+        use sqlx::Acquire;
+        hashes.sort_unstable();
+        let mut pending = vec![hashes.as_slice()];
+        let mut removed = 0;
+        while let Some(batch) = pending.pop() {
+            let mut savepoint = tx.begin().await?;
+            match Self::forget_guild_hashes(&mut savepoint, batch).await {
+                Ok(()) => {
+                    savepoint.commit().await?;
+                    removed += batch.len();
+                }
+                Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("40001") => {
+                    savepoint.rollback().await?;
+                    if batch.len() > 1 {
+                        let (first, last) = batch.split_at(batch.len() / 2);
+                        pending.extend([last, first]);
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        tx.commit().await?;
+        Ok(removed)
+    }
+
+    async fn forget_guild_hashes(tx: &mut Tx<'_>, hashes: &[i64]) -> sqlx::Result<()> {
+        if hashes.is_empty() { return Ok(()) }
+        // Overlapping cleanup jobs must acquire the locks in the same order.
+        sqlx::query("SELECT pg_advisory_xact_lock(gh) FROM unnest($1::bigint[]) AS g(gh) ORDER BY gh")
+            .bind(hashes).execute(&mut **tx).await?;
+        sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = ANY($1)").bind(hashes).execute(&mut **tx).await?;
+        sqlx::query("DELETE FROM guild_blocks WHERE guild_hash = ANY($1)").bind(hashes).execute(&mut **tx).await?;
+        sqlx::query("DELETE FROM guild_members WHERE guild_hash = ANY($1)").bind(hashes).execute(&mut **tx).await?;
+        sqlx::query("DELETE FROM guilds WHERE guild_hash = ANY($1)").bind(hashes).execute(&mut **tx).await?;
+        Ok(())
     }
 
     pub async fn prefix(&self, guild: i64) -> Result<Option<String>> {

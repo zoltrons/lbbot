@@ -424,11 +424,14 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
                 tracing::info!(shard = shard.id().number(), guilds = ready.guilds.len(), "shard ready");
                 telemetry::shard(&shard);
                 let live_guilds: std::collections::HashSet<i64> = ready.guilds.iter().map(|g| g.id.get() as i64).collect();
-                let bot = bot.clone();
-                let (shard_number, shard_total) = (shard.id().number(), shard.id().total());
-                tokio::spawn(async move {
-                    bot.reconcile_ready(shard_number, shard_total, &live_guilds).await;
-                });
+                if let Some(live) = bot.reconcile_ready(shard.id().number(), shard.id().total(), live_guilds, received) {
+                    let bot = bot.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = bot.discard_offline_guilds(live).await {
+                            tracing::warn!(error = %bot::redacted(error.as_ref()), "couldn't discard servers left while offline");
+                        }
+                    });
+                }
             }
             Ok(event @ (twilight_gateway::Event::MessageCreate(_) | twilight_gateway::Event::InteractionCreate(_))) => {
                 let login_guard = bot.reserve_login(&event);

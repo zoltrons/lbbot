@@ -51,7 +51,7 @@ Personal and global commands also work in direct messages with the bot.
 | `,unlinked` | Your top tracks without a verified MusicBrainz recording ID |
 | `,loved` `,hated` `,pins` | ListenBrainz loved/hated recording feedback and pinned tracks with blurbs (slash: `/feedback`, `/pins`) |
 | `,fresh` `,map` `,recs` `,jams` `,radio` `,color` `,yim` | ListenBrainz discovery: fresh releases, artist country map, CF recommendations (unplayed first, dislikes removed), Weekly Jams, LB Radio (with matching plays and loves), cover color search & Year in Music (slash: `/explore`) |
-| `/featured` · `/featuredlog` (`,fl`, `,rf`) | Show the currently featured album (the bot's hourly avatar) and User / Members / Global featured history |
+| `/featured` · `/featuredlog` (`,fl`, `,rf`) | Show the currently featured album ([automatic cover tag checks](docs/how-it-works.md#the-bots-avatar)) and User / Members / Global featured history |
 | `/timezone` | The time zone your days and hours are counted in; suggests the one for your Discord language |
 | `,update` | Fetch new listens, check the newest page for edits/deletions, and auto-backfill missing metadata if an unexpired export is already available |
 | `,update full` | Rebuild full history, reusing your latest unexpired ListenBrainz export + `/listens` catch-up (falls back to a new export if stale) |

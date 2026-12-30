@@ -28,7 +28,7 @@ Compared with the [upstream builders at ce0991e](https://github.com/fmbot-discor
 | feedback, pins | Added displayed feedback count, links to identified pins and relative expiry for active pins. These remain read-only. |
 | explore map, genres, eras, trending | Added distribution shares and explicit denominators, plus total plays in the displayed sitewide ranks. Genre counts can overlap. |
 | explore fresh, recs, playlists, radio, color, yim, listeners | Recommendations and radio show matching plays and loves. Recommendations skip dislikes and prioritize unmatched recordings. Kept release dates, recordings, generated mixes, palette matches, official year data and sitewide listener results. Coverage depends on ListenBrainz. |
-| featured, featuredlog | Added elapsed time to the current feature. Kept odds, paged personal, server and global logs, and the prefix moderation action. |
+| featured, featuredlog | Added elapsed time to the current feature. Removed hourly odds because cover screening affects selection. Kept paged personal, server and global logs, and the prefix moderation action. |
 | login, update, remove, privacy, timezone, help | Updated neighbor help. Kept account confirmation, import status, token controls and timezone selection focused on their action. |
 | admin block, unblock, crownsettings, prefix, refreshmembers, selfblock, selfunblock | Retained permission checks, roster refresh and ranking exclusions. No extra member data in administrative replies. |
 

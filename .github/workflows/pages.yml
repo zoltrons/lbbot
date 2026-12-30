@@ -27,6 +27,7 @@ jobs:
       # The repository keeps readable sources; only the published copy is minified.
       # The tools come from a lockfile, so every package this job runs is checked against its recorded hash.
       - run: |
+          node .github/site-tools/chart.test.cjs
           npm ci --prefix .github/site-tools
           bin=.github/site-tools/node_modules/.bin
           # base.css is small, so each page carries it inline instead of waiting on a second request before it can paint.

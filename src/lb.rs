@@ -1078,6 +1078,18 @@ impl Lb {
         }
     }
 
+    /// Community warnings apply to the exact release that supplied the image.
+    pub async fn cover_flagged(&self, release: &str) -> Result<bool> {
+        let Some(value) = self.mb_get_optional(&["release", release], &[("inc", "tags")]).await? else {
+            return Ok(true);
+        };
+        let tags = value["tags"].as_array().context("missing MusicBrainz release tags")?;
+        Ok(tags.iter().any(|tag| {
+            tag["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("nsfw cover art"))
+                && tag["count"].as_i64().unwrap_or(1) > 0
+        }))
+    }
+
     /// The releases of a release group, with their formats, dates and whether the Cover Art Archive has a front.
     pub async fn mb_group_releases(&self, group: &str) -> Result<Value> {
         self.mb_get(&["release"], &[("release-group", group), ("inc", "media"), ("limit", "100")]).await
@@ -2058,6 +2070,7 @@ fn date_number(s: &str) -> Option<i32> {
 pub struct FeaturedAlbum {
     /// One album has many releases, each with its own cover URL; repeats are checked by release group.
     pub release_group: String,
+    pub cover_release: String,
     pub cover: String,
     pub album: String,
     pub artist: String,
@@ -2078,6 +2091,7 @@ fn featured_candidates(body: &Value) -> Vec<FeaturedAlbum> {
         }
         Some(FeaturedAlbum {
             release_group: v["release_group_mbid"].as_str()?.to_owned(),
+            cover_release: uuid(&v["caa_release_mbid"])?,
             cover: cover_url(v)?,
             album: album_name.to_owned(),
             artist: artist_name.to_owned(),
@@ -2820,6 +2834,20 @@ pub(crate) mod tests {
         assert_eq!(paths, ["/1/popularity/recording", "/1/metadata/recording/"]);
     }
 
+    #[tokio::test]
+    async fn artwork_warnings_are_distinct_from_explicit_audio() {
+        let (addr, server) = fake_lb(&[
+            (200, 10, r#"{"tags":[{"name":"nsfw cover art","count":1}]}"#),
+            (200, 10, r#"{"tags":[{"name":"explicit","count":1}]}"#),
+            (200, 10, r#"{"tags":[]}"#),
+        ]).await;
+        let lb = super::Lb::new(String::new()).with_mb_base(&format!("http://{addr}/"));
+        assert!(lb.cover_flagged("cover").await.unwrap());
+        assert!(!lb.cover_flagged("audio").await.unwrap());
+        assert!(!lb.cover_flagged("untagged").await.unwrap());
+        assert!(server.await.unwrap()[0].1.contains("release/cover?inc=tags"));
+    }
+
     #[test]
     fn featured_candidates_need_a_cover() {
         let (r1, r2, r3) = ("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003");
@@ -2832,6 +2860,7 @@ pub(crate) mod tests {
         ]}});
         let album = |g: &str, r: &str, id: i64, album: &str, artist: &str, artist_mbid: Option<&str>| super::FeaturedAlbum {
             release_group: g.into(),
+            cover_release: r.into(),
             cover: format!("https://coverartarchive.org/release/{r}/{id}-1200.jpg"),
             album: album.into(),
             artist: artist.into(),

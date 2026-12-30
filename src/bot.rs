@@ -4350,6 +4350,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn filtered_chart_renders_when_only_rank_201_matches() -> Result<()> {
+        use crate::lb::{Listen, TrackMetadata};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let ctx = Ctx { received: Instant::now(), discord_id: 92376, guild: None, name: "Deep chart".into() };
+        let id = db.upsert_user(ctx.discord_id, "deep-chart-test", "token").await?;
+        // Two plays for every album except the last, independent of database ID order.
+        let listens: Vec<_> = (0..401).map(|i| Listen {
+            listened_at: 100.0 + 240.0 * f64::from(i), recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: "D201".into(), track_name: format!("T{i}"),
+                release_name: Some(format!("A{}", i / 2)), ..Default::default()
+            },
+        }).collect();
+        db.store(id, db.intern(&listens).await?, true).await?;
+        let misses = serde_json::json!((0..50).map(|index| serde_json::json!({"index":index})).collect::<Vec<_>>()).to_string();
+        let mut responses = vec![(200, 20, misses.leak() as &str); 4];
+        responses.push((200, 20, r#"[{"index":0,"artist_mbids":["artist"],"release_name":"A200","release_group_mbid":"last"}]"#));
+        responses.push((200, 20, r#"{"last":{"release_group":{"date":"2020-03-01"}}}"#));
+        let (addr, server) = crate::lb::tests::fake_lb(responses.leak()).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        bot.chart_cache.fallback_covers.insert("it:d201:a200".into(), None);
+        let (chart, _) = crate::chart::parse(Kind::Album, "1x1 alltime r:2020");
+        let out = bot.chart(&ctx, &chart).await;
+        db.delete_user(id).await?;
+        let out = out?;
+        let requests = tokio::time::timeout(Duration::from_secs(1), server).await;
+        assert_eq!(out.files.len(), 1, "{:?} {requests:?}", out.embed.description);
+        assert_eq!(requests??.len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn empty_weekly_chart_waits_for_the_current_refresh() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
