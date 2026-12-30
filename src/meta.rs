@@ -319,7 +319,7 @@ impl Bot {
     }
 }
 
-async fn find_album_release(lb: &crate::lb::Lb, hints: &crate::db::AlbumRelease) -> Result<Option<String>> {
+pub(crate) async fn find_album_release(lb: &crate::lb::Lb, hints: &crate::db::AlbumRelease) -> Result<Option<String>> {
     // A named release without cover art still names its release group, whose digital releases may have one.
     let mut group = hints.group_mbid.clone();
     let mut candidates: Vec<String> = hints.release_hint.iter().cloned().collect();
@@ -330,7 +330,7 @@ async fn find_album_release(lb: &crate::lb::Lb, hints: &crate::db::AlbumRelease)
         candidates.extend(linked.map(str::to_owned));
     }
     for id in candidates {
-        let release = lb.mb_release(&id).await?;
+        let Some(release) = lb.mb_release(&id).await? else { continue };
         // A Spotify link or a player's tag can name a release of another album with the same title.
         let in_group = hints.group_mbid.as_deref()
             .is_none_or(|g| release["release-group"]["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(g)));
@@ -405,6 +405,49 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use twilight_model::id::Id;
+
+    #[tokio::test]
+    async fn find_album_release_handles_bootleg_cover_and_caches_mb_release() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let rel = "9aff3b40-bc60-416e-a5a6-317075d5361c";
+        let group = "08d42bfb-dc6d-4e67-9b43-1f81e1c412b2";
+        let yt = "https://www.youtube.com/watch?v=pdEZSC_oN-Q";
+        let mb_body = serde_json::json!({
+            "id": rel,
+            "status": "Bootleg",
+            "cover-art-archive": {"front": true},
+            "release-group": {"id": group},
+            "media": [{"format": "Digital Media", "track-count": 1}],
+            "relations": [{"type": "free streaming", "ended": false, "url": {"resource": yt}}]
+        }).to_string();
+        // Server accepts only ONE connection: proves the second `mb_release` call hits the in-memory cache.
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await?;
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{mb_body}", mb_body.len());
+            socket.write_all(resp.as_bytes()).await?;
+            anyhow::Ok(req)
+        });
+        let lb = crate::lb::Lb::with_base("http://127.0.0.1:9", String::new())
+            .with_mb_base(&format!("http://{addr}/ws/2/"));
+        let hints = crate::db::AlbumRelease { group_mbid: Some(group.into()), release_hint: Some(rel.into()), spotify_album: None };
+        let found = super::find_album_release(&lb, &hints).await?;
+        let req = server.await??;
+        assert!(req.contains("url-rels"), "expected url-rels in request: {req}");
+        assert_eq!(found.as_deref(), Some(rel));
+        let cached = lb.mb_release(&rel.to_uppercase()).await?.expect("cached mb release json");
+        assert!(crate::platforms::is_single_track_release(&cached));
+        assert_eq!(
+            crate::platforms::extract_recording_links(&cached),
+            vec![crate::platforms::TrackLink { platform: crate::platforms::Platform::YouTube, url: yt.into() }]
+        );
+        Ok(())
+    }
 
     /// Hits the real MusicBrainz: `cargo test -- --ignored live_album_release --nocapture`
     #[tokio::test]

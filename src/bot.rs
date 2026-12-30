@@ -1708,7 +1708,7 @@ impl Bot {
                 match self.np_overflow_cache.get(&(owner, recording.to_owned())) {
                     Some(menu) => Some(menu),
                     None => {
-                        let links = self.recording_links(recording).await;
+                        let links = self.recording_links(recording, None).await;
                         crate::social::np_overflow_menu(&links, &self.platform_emojis)
                     }
                 }
@@ -2478,23 +2478,33 @@ impl Bot {
                 if let Some(rec) = initial_recording.as_deref() {
                     self.links_cache.insert(rec.to_owned(), links.clone());
                 }
-                return links;
+                return Some(links);
             }
             match initial_recording.as_deref() {
-                Some(rec) => self.recording_links(rec).await,
-                None => Vec::new(),
+                Some(rec) => self.recording_links_lb(rec).await,
+                None => None,
             }
         };
-        let (plays, artist_id, (art, accent), mut rec_links) = tokio::join!(plays, artist_id_fut, art, links_fut);
+        let (plays, artist_id, (art, accent), lb_links) = tokio::join!(plays, artist_id_fut, art, links_fut);
         // `playing-now` from Spotify/YouTube Music often omits `recording_mbid`, while `self.art` already
         // resolves it via DB or `/1/metadata/lookup/` and puts it in `art.url`.
         let recording = initial_recording.clone().or_else(|| track_url_mbid(art.url.as_deref()));
-        if !mapping["url_rels"].is_array()
-            && initial_recording.is_none()
-            && let Some(rec) = recording.as_deref()
-        {
-            rec_links = self.recording_links(rec).await;
-        }
+        let rec_links = match lb_links {
+            Some(links) => links,
+            None => match recording.as_deref() {
+                Some(rec) => {
+                    let release_hint = t.release_mbid.as_deref().or_else(|| caa_release_mbid(art.cover.as_deref()));
+                    if initial_recording.is_none() {
+                        self.recording_links(rec, release_hint).await
+                    } else {
+                        // LB already returned `{}` in `links_fut`; check `links_cache` (which `art` may have
+                        // seeded from `mb_release`) before querying MusicBrainz.
+                        self.recording_links_mb(rec, release_hint).await
+                    }
+                }
+                None => Vec::new(),
+            },
+        };
         let feedback = match (&user, recording.as_deref()) {
             (Some(u), Some(rec)) => self.db().stored_feedback(u.id, rec).await.ok().flatten(),
             _ => None,
@@ -2549,11 +2559,21 @@ impl Bot {
         Ok(Out { embed: with_art(embed, art), components, below, overflow, files: Vec::new(), reexport_owner: None })
     }
 
-    /// Public streaming links for a recording from ListenBrainz metadata, cached in memory for 24h.
-    async fn recording_links(&self, recording_mbid: &str) -> Vec<crate::platforms::TrackLink> {
+    /// Public streaming links for a recording from ListenBrainz metadata (falling back to MusicBrainz
+    /// when ListenBrainz has no metadata for the recording), cached in memory for 24h.
+    async fn recording_links(&self, recording_mbid: &str, release_mbid: Option<&str>) -> Vec<crate::platforms::TrackLink> {
+        match self.recording_links_lb(recording_mbid).await {
+            Some(links) => links,
+            None => self.recording_links_mb(recording_mbid, release_mbid).await,
+        }
+    }
+
+    /// Checks `links_cache` then ListenBrainz `/1/metadata/recording/`. Returns `None` only when
+    /// ListenBrainz returned `{}` (unknown recording, e.g. Bootleg) so the caller can fall back to MusicBrainz.
+    async fn recording_links_lb(&self, recording_mbid: &str) -> Option<Vec<crate::platforms::TrackLink>> {
         let key = recording_mbid.to_owned();
         if let Some(cached) = self.links_cache.get(&key) {
-            return cached;
+            return Some(cached);
         }
         let fetched = tokio::time::timeout(
             std::time::Duration::from_millis(1500),
@@ -2561,17 +2581,46 @@ impl Bot {
         )
         .await;
         match fetched {
-            Ok(Ok(meta)) => {
+            Ok(Ok(meta)) if !meta.is_null() => {
                 let links = crate::platforms::extract_recording_links(&meta);
+                self.links_cache.insert(key, links.clone());
+                Some(links)
+            }
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => {
+                tracing::debug!(error = %redacted(e.as_ref()), "recording links lookup failed");
+                Some(Vec::new())
+            }
+            Err(_) => {
+                tracing::debug!("recording links lookup timed out");
+                Some(Vec::new())
+            }
+        }
+    }
+
+    /// MusicBrainz fallback for streaming links when ListenBrainz returned `{}`: checks `links_cache` first,
+    /// then MusicBrainz release/recording `url-rels` (reusing any `mb_release` cached by `art`).
+    async fn recording_links_mb(&self, recording_mbid: &str, release_mbid: Option<&str>) -> Vec<crate::platforms::TrackLink> {
+        let key = recording_mbid.to_owned();
+        if let Some(cached) = self.links_cache.get(&key) {
+            return cached;
+        }
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            mb_recording_links(&self.ingest.lb, recording_mbid, release_mbid),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(links)) => {
                 self.links_cache.insert(key, links.clone());
                 links
             }
             Ok(Err(e)) => {
-                tracing::debug!(error = %redacted(e.as_ref()), "recording links lookup failed");
+                tracing::debug!(error = %redacted(e.as_ref()), "musicbrainz recording links lookup failed");
                 Vec::new()
             }
             Err(_) => {
-                tracing::debug!("recording links lookup timed out");
+                tracing::debug!("musicbrainz recording links lookup timed out");
                 Vec::new()
             }
         }
@@ -3325,6 +3374,52 @@ fn np_track_url<'a>(art_url: Option<&'a str>, origin_url: Option<&'a str>) -> Op
 fn track_url_mbid(url: Option<&str>) -> Option<String> {
     let id = url?.strip_prefix("https://listenbrainz.org/track/")?.trim_end_matches('/');
     crate::names::uuid(&Value::String(id.to_owned()))
+}
+
+async fn mb_recording_links(lb: &crate::lb::Lb, recording_mbid: &str, release_mbid: Option<&str>) -> Result<Vec<crate::platforms::TrackLink>> {
+    let mut release_links = Vec::new();
+    let mut fetched_release = false;
+    if let Some(rel) = release_mbid {
+        fetched_release = true;
+        if let Some(mb_rel) = lb.mb_release(rel).await? {
+            release_links = crate::platforms::extract_recording_links(&mb_rel);
+            // A 1-track release's streaming URLs are the track's own links; skip a second MB call.
+            if crate::platforms::is_single_track_release(&mb_rel) && !release_links.is_empty() {
+                return Ok(release_links);
+            }
+        }
+    }
+    let Some(mb_rec) = lb.mb_recording(recording_mbid).await? else {
+        return Ok(release_links);
+    };
+    let rec_links = crate::platforms::extract_recording_links(&mb_rec);
+    if !rec_links.is_empty() {
+        return Ok(crate::platforms::combine_links(rec_links, release_links));
+    }
+    if !fetched_release
+        && let Some(rel) = mb_first_release(&mb_rec)
+        && let Some(mb_rel) = lb.mb_release(rel).await?
+    {
+        return Ok(crate::platforms::extract_recording_links(&mb_rel));
+    }
+    Ok(release_links)
+}
+
+fn caa_release_mbid(cover: Option<&str>) -> Option<&str> {
+    let id = cover?.strip_prefix("https://coverartarchive.org/release/")?.split('/').next()?;
+    uuid::Uuid::try_parse(id).ok().map(|_| id)
+}
+
+fn mb_first_release(recording: &Value) -> Option<&str> {
+    recording["releases"]
+        .as_array()?
+        .iter()
+        .filter_map(|r| {
+            let id = r["id"].as_str().filter(|id| uuid::Uuid::try_parse(id).is_ok())?;
+            Some((r["status"].as_str() != Some("Official"), id))
+        })
+        .min_by_key(|&(not_official, _)| not_official)
+        .map(|(_, id)| id)
 }
 
 fn np_details(t: &crate::lb::TrackMetadata, recording: Option<&str>, played_at: Option<i64>) -> String {
@@ -5691,6 +5786,140 @@ pub(crate) mod tests {
         }
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/target/cards-live.json"), serde_json::to_string(&cards)?)?;
         bot.db().delete_user(id).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn caa_release_mbid_and_mb_first_release_parse_expected_values() {
+        let rel = "9aff3b40-bc60-416e-a5a6-317075d5361c";
+        let off = "11111111-1111-4000-8000-000000000001";
+        assert_eq!(caa_release_mbid(Some(&format!("https://coverartarchive.org/release/{rel}/front-1200"))), Some(rel));
+        assert_eq!(caa_release_mbid(Some("https://coverartarchive.org/release/not-a-uuid/front-1200")), None);
+        assert_eq!(caa_release_mbid(Some("https://i.scdn.co/image/abc")), None);
+        let bootleg_only = serde_json::json!({"releases": [{"id": rel, "status": "Bootleg"}]});
+        assert_eq!(mb_first_release(&bootleg_only), Some(rel));
+        let mixed = serde_json::json!({"releases": [{"id": "bad", "status": "Official"}, {"id": rel, "status": "Bootleg"}, {"id": off, "status": "Official"}]});
+        assert_eq!(mb_first_release(&mixed), Some(off));
+        let bad_official = serde_json::json!({"releases": [{"id": "bad", "status": "Official"}, {"id": rel, "status": "Bootleg"}]});
+        assert_eq!(mb_first_release(&bad_official), Some(rel));
+    }
+
+    #[tokio::test]
+    async fn mb_recording_links_covers_single_multi_and_release_discovery() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let rec_single = "d9f3b83d-f27a-411f-bae6-46e2f0e7a372";
+        let rel_single = "9aff3b40-bc60-416e-a5a6-317075d5361c";
+        let rec_multi = "11111111-1111-4000-8000-000000000010";
+        let rel_multi = "11111111-1111-4000-8000-000000000011";
+        let yt_single = "https://www.youtube.com/watch?v=pdEZSC_oN-Q";
+        let yt_rec = "https://www.youtube.com/watch?v=tracklevel";
+        let bc_album = "https://artist.bandcamp.com/album/bootleg";
+        let single_body = serde_json::json!({
+            "id": rel_single,
+            "media": [{"format": "Digital Media", "track-count": 1}],
+            "relations": [{"type": "free streaming", "ended": false, "url": {"resource": yt_single}}]
+        }).to_string();
+        let rec_single_body = serde_json::json!({
+            "id": rec_single,
+            "relations": [],
+            "releases": [{"id": rel_single, "status": "Bootleg"}]
+        }).to_string();
+        let multi_rel_body = serde_json::json!({
+            "id": rel_multi,
+            "media": [{"format": "Digital Media", "track-count": 8}],
+            "relations": [
+                {"type": "free streaming", "ended": false, "url": {"resource": "https://www.youtube.com/watch?v=albumlevel"}},
+                {"type": "purchase for download", "ended": false, "url": {"resource": bc_album}}
+            ]
+        }).to_string();
+        let multi_rec_body = serde_json::json!({
+            "id": rec_multi,
+            "relations": [{"type": "free streaming", "ended": false, "url": {"resource": yt_rec}}],
+            "releases": [{"id": rel_multi, "status": "Bootleg"}]
+        }).to_string();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let (sb, rsb, mrb, mrecb) = (single_body.clone(), rec_single_body.clone(), multi_rel_body.clone(), multi_rec_body.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.contains(rel_single) {
+                        ("200 OK", sb.as_str())
+                    } else if req.contains(rec_single) {
+                        ("200 OK", rsb.as_str())
+                    } else if req.contains(rel_multi) {
+                        ("200 OK", mrb.as_str())
+                    } else if req.contains(rec_multi) {
+                        ("200 OK", mrecb.as_str())
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        // Use separate Lb instances so each case doesn't sleep 1 s on MB's per-IP quota.
+        let make_lb = || crate::lb::Lb::with_base("http://127.0.0.1:9", String::new())
+            .with_mb_base(&format!("http://{addr}/ws/2/"));
+        // 1. Single-track release: returns YouTube in one MB call (no recording fetch needed).
+        let lb1 = make_lb();
+        let links = mb_recording_links(&lb1, rec_single, Some(rel_single)).await?;
+        assert_eq!(links, vec![crate::platforms::TrackLink { platform: crate::platforms::Platform::YouTube, url: yt_single.into() }]);
+        // 2. No release hint: discovers release from `mb_recording` and reuses cached `mb_release` on `lb1`.
+        let links2 = mb_recording_links(&lb1, rec_single, None).await?;
+        assert_eq!(links2, vec![crate::platforms::TrackLink { platform: crate::platforms::Platform::YouTube, url: yt_single.into() }]);
+        // 3. Multi-track release: recording YouTube overrides release YouTube, Bandcamp kept from release.
+        let lb2 = make_lb();
+        let links3 = mb_recording_links(&lb2, rec_multi, Some(rel_multi)).await?;
+        assert_eq!(links3, vec![
+            crate::platforms::TrackLink { platform: crate::platforms::Platform::YouTube, url: yt_rec.into() },
+            crate::platforms::TrackLink { platform: crate::platforms::Platform::Bandcamp, url: bc_album.into() },
+        ]);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_links_falls_back_to_musicbrainz_when_listenbrainz_returns_empty() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let rec = "d9f3b83d-f27a-411f-bae6-46e2f0e7a372";
+        let rel = "9aff3b40-bc60-416e-a5a6-317075d5361c";
+        let yt = "https://www.youtube.com/watch?v=pdEZSC_oN-Q";
+        let rel_body = serde_json::json!({
+            "id": rel,
+            "media": [{"format": "Digital Media", "track-count": 1}],
+            "relations": [{"type": "free streaming", "ended": false, "url": {"resource": yt}}]
+        }).to_string();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await?;
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await?;
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/ws/2/release/") { rel_body.as_str() } else { "{}" };
+                let resp = format!("HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 10\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(resp.as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new())
+            .with_mb_base(&format!("http://{addr}/ws/2/"));
+        let bot = crate::meta::tests::bot(db, lb);
+        let links = bot.recording_links(rec, Some(rel)).await;
+        server.await??;
+        assert_eq!(links, vec![crate::platforms::TrackLink { platform: crate::platforms::Platform::YouTube, url: yt.into() }]);
+        assert_eq!(bot.links_cache.get(rec), Some(links));
         Ok(())
     }
 

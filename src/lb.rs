@@ -74,10 +74,13 @@ struct QuotaStats {
 pub struct Lb {
     pub(crate) profile_batches: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) profiles: moka::future::Cache<String, std::sync::Arc<TasteProfile>>,
+    /// MusicBrainz release JSON (`inc=media release-groups url-rels`), coalescing concurrent lookups and caching 404s.
+    mb_releases: moka::future::Cache<String, Option<Value>>,
     profiles_hits: AtomicU64,
     profiles_misses: AtomicU64,
     http: reqwest::Client,
     base: Url,
+    mb_base: Url,
     /// Requests left in the current window, and when the window ends.
     gate: SyncMutex<Quota>,
     quota_changed: Notify,
@@ -597,8 +600,16 @@ impl Lb {
             .build()
             .expect("reqwest client");
         let base = Url::parse(base).expect("valid base url");
+        let mb_base = Url::parse("https://musicbrainz.org/ws/2/").expect("static url");
         let profiles = moka::future::Cache::builder().max_capacity(4096).time_to_live(Duration::from_secs(6 * 3600)).build();
-        Self { profile_batches: std::sync::Arc::new(tokio::sync::Semaphore::new(2)), profiles, profiles_hits: AtomicU64::new(0), profiles_misses: AtomicU64::new(0), http, base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), quota_stats: QuotaStats::default(), service_token, mb_next: Mutex::new(Instant::now()) }
+        let mb_releases = moka::future::Cache::builder().max_capacity(512).time_to_live(Duration::from_secs(6 * 3600)).build();
+        Self { profile_batches: std::sync::Arc::new(tokio::sync::Semaphore::new(2)), profiles, mb_releases, profiles_hits: AtomicU64::new(0), profiles_misses: AtomicU64::new(0), http, base, mb_base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), quota_stats: QuotaStats::default(), service_token, mb_next: Mutex::new(Instant::now()) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mb_base(mut self, base: &str) -> Self {
+        self.mb_base = Url::parse(base).expect("valid mb base url");
+        self
     }
 
     pub(crate) async fn profiles_cache_stats(&self) -> serde_json::Value {
@@ -1047,7 +1058,7 @@ impl Lb {
     }
 
     async fn mb_get_once(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Value> {
-        let mut url = Url::parse("https://musicbrainz.org/ws/2/").expect("static url");
+        let mut url = self.mb_base.clone();
         url.path_segments_mut().expect("has path").pop_if_empty().extend(path);
         url.query_pairs_mut().extend_pairs(query).append_pair("fmt", "json");
         self.wait_for_musicbrainz_slot().await?;
@@ -1059,24 +1070,40 @@ impl Lb {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    async fn mb_get_optional(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Option<Value>> {
+        match self.mb_get(path, query).await {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.to_string().starts_with("musicbrainz 404") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The releases of a release group, with their formats, dates and whether the Cover Art Archive has a front.
     pub async fn mb_group_releases(&self, group: &str) -> Result<Value> {
         self.mb_get(&["release"], &[("release-group", group), ("inc", "media"), ("limit", "100")]).await
     }
 
-    /// One release, with the same fields as `mb_group_releases` and its release group.
-    pub async fn mb_release(&self, release: &str) -> Result<Value> {
-        self.mb_get(&["release", release], &[("inc", "media release-groups")]).await
+    /// One release, with the same fields as `mb_group_releases`, its release group and URL relations; `None` on 404.
+    /// Cached and coalesced in memory so concurrent cover + link lookups share one MusicBrainz request.
+    pub async fn mb_release(&self, release: &str) -> Result<Option<Value>> {
+        let key = release.to_ascii_lowercase();
+        self.mb_releases
+            .try_get_with(key, async {
+                self.mb_get_optional(&["release", release], &[("inc", "media release-groups url-rels")]).await
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+    }
+
+    /// One recording with its URL relations and releases; `None` on 404.
+    pub async fn mb_recording(&self, recording: &str) -> Result<Option<Value>> {
+        self.mb_get_optional(&["recording", recording], &[("inc", "url-rels releases")]).await
     }
 
     /// The releases MusicBrainz links to a Spotify album; `None` when it has no such link.
     pub async fn mb_spotify_releases(&self, album: &str) -> Result<Option<Value>> {
         let resource = format!("https://open.spotify.com/album/{album}");
-        match self.mb_get(&["url"], &[("resource", &resource), ("inc", "release-rels")]).await {
-            Ok(url) => Ok(Some(url)),
-            Err(e) if e.to_string().starts_with("musicbrainz 404") => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.mb_get_optional(&["url"], &[("resource", &resource), ("inc", "release-rels")]).await
     }
 
     /// ListenBrainz's copy of a MusicBrainz artist (like its site, without asking MusicBrainz): `rels` (link

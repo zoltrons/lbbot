@@ -182,22 +182,41 @@ pub(crate) fn format_inline_emoji(emoji: &EmojiReactionType) -> String {
     }
 }
 
-/// Extracts deduplicated public streaming links from a ListenBrainz `recording` metadata object's `url_rels`.
-pub(crate) fn extract_recording_links(recording: &Value) -> Vec<TrackLink> {
-    let Some(rels) = recording["url_rels"].as_array() else { return Vec::new() };
+/// Extracts deduplicated public streaming links from ListenBrainz `url_rels` or MusicBrainz `relations`.
+pub(crate) fn extract_recording_links(entity: &Value) -> Vec<TrackLink> {
+    let Some(rels) = entity["url_rels"].as_array().or_else(|| entity["relations"].as_array()) else {
+        return Vec::new();
+    };
     let mut by_platform: HashMap<Platform, String> = HashMap::new();
     let is_streaming = |rel: &Value| matches!(rel["type"].as_str(), Some("free streaming" | "streaming"));
     for prefer_streaming in [true, false] {
         for rel in rels {
-            if is_streaming(rel) != prefer_streaming {
+            if rel["ended"].as_bool() == Some(true) || is_streaming(rel) != prefer_streaming {
                 continue;
             }
-            if let Some(url) = rel["url"].as_str()
+            if let Some(url) = rel["url"].as_str().or_else(|| rel["url"]["resource"].as_str())
                 && let Some((platform, safe)) = Platform::from_url(url)
             {
                 by_platform.entry(platform).or_insert(safe);
             }
         }
+    }
+    let mut links: Vec<TrackLink> = by_platform.into_iter().map(|(platform, url)| TrackLink { platform, url }).collect();
+    links.sort_by_key(|l| l.platform.rank());
+    links
+}
+
+/// True when a MusicBrainz release has exactly one track across its media (so release-level streaming URLs are the track's own).
+pub(crate) fn is_single_track_release(release: &Value) -> bool {
+    let Some(media) = release["media"].as_array() else { return false };
+    !media.is_empty() && media.iter().try_fold(0u64, |acc, m| acc.checked_add(m["track-count"].as_u64()?)) == Some(1)
+}
+
+/// Combines primary links with fallback links, keeping `primary` when both cover the same platform.
+pub(crate) fn combine_links(primary: Vec<TrackLink>, fallback: Vec<TrackLink>) -> Vec<TrackLink> {
+    let mut by_platform: HashMap<Platform, String> = HashMap::new();
+    for link in primary.into_iter().chain(fallback) {
+        by_platform.entry(link.platform).or_insert(link.url);
     }
     let mut links: Vec<TrackLink> = by_platform.into_iter().map(|(platform, url)| TrackLink { platform, url }).collect();
     links.sort_by_key(|l| l.platform.rank());
@@ -346,6 +365,36 @@ mod tests {
         assert_eq!(Platform::from_url("https://music.amazon.co.uk/albums/B001").map(|(p, _)| p), Some(Platform::AmazonMusic));
         assert_eq!(Platform::from_url("https://music.amazon.evil.com/phish"), None);
         assert_eq!(Platform::from_url("http://open.spotify.com/track/123"), None);
+    }
+
+    #[test]
+    fn extracts_musicbrainz_relations_and_checks_single_track_release() {
+        let mb_release = serde_json::json!({
+            "media": [{"format": "Digital Media", "track-count": 1}],
+            "relations": [
+                {"type": "free streaming", "ended": true, "url": {"resource": "https://soundcloud.com/dead"}},
+                {"type": "purchase for download", "ended": false, "url": {"resource": "https://www.youtube.com/watch?v=old"}},
+                {"type": "free streaming", "ended": false, "url": {"resource": "https://www.youtube.com/watch?v=pdEZSC_oN-Q"}},
+                {"type": "artist", "artist": {"id": "not-a-url"}}
+            ]
+        });
+        assert!(is_single_track_release(&mb_release));
+        let links = extract_recording_links(&mb_release);
+        assert_eq!(links, vec![TrackLink { platform: Platform::YouTube, url: "https://www.youtube.com/watch?v=pdEZSC_oN-Q".into() }]);
+        let album = serde_json::json!({"media": [{"track-count": 10}]});
+        assert!(!is_single_track_release(&album));
+        let partial = serde_json::json!({"media": [{"track-count": 1}, {}]});
+        assert!(!is_single_track_release(&partial));
+        let combined = combine_links(
+            vec![TrackLink { platform: Platform::YouTube, url: "https://www.youtube.com/watch?v=rec".into() }],
+            vec![
+                TrackLink { platform: Platform::YouTube, url: "https://www.youtube.com/watch?v=rel".into() },
+                TrackLink { platform: Platform::Bandcamp, url: "https://x.bandcamp.com/track/a".into() },
+            ],
+        );
+        assert_eq!(combined.len(), 2);
+        assert_eq!(combined[0], TrackLink { platform: Platform::YouTube, url: "https://www.youtube.com/watch?v=rec".into() });
+        assert_eq!(combined[1].platform, Platform::Bandcamp);
     }
 
     #[test]
