@@ -157,9 +157,12 @@ pub struct Ingest {
     busy: Mutex<HashSet<i64>>,
     /// Users refreshed within `REFRESH_TTL`.
     recent: moka::sync::Cache<i32, ()>,
+    recent_hits: AtomicU64,
+    recent_misses: AtomicU64,
     /// Full indexes processed at the same time: download and parse (or page through) a whole history and write it.
     /// The rest wait their turn in order, so many logins at once don't spike memory and disk.
     heavy: Semaphore,
+    heavy_waits: crate::telemetry::WaitCounter,
     idle: tokio::sync::Notify,
     /// Running full imports by user id: the phase and when the import started.
     progress: Mutex<HashMap<i32, (Phase, i64)>>,
@@ -194,7 +197,31 @@ impl Drop for BusyGuard {
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new(), progress: Mutex::default(), interrupted: Mutex::default(), retry: (if cfg!(test) { 0 } else { 2 }, Duration::from_secs(10 * 60)), fetch_limits: (COMMAND_FETCH_LIMIT, SCHEDULED_FETCH_LIMIT) })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: moka::sync::Cache::builder().max_capacity(4096).time_to_live(REFRESH_TTL).build(), recent_hits: AtomicU64::new(0), recent_misses: AtomicU64::new(0), heavy: Semaphore::new(2), heavy_waits: Default::default(), idle: tokio::sync::Notify::new(), progress: Mutex::default(), interrupted: Mutex::default(), retry: (if cfg!(test) { 0 } else { 2 }, Duration::from_secs(10 * 60)), fetch_limits: (COMMAND_FETCH_LIMIT, SCHEDULED_FETCH_LIMIT) })
+    }
+
+    pub(crate) fn heavy_stats(&self) -> serde_json::Value {
+        self.heavy_waits.stats(self.heavy.available_permits())
+    }
+
+    pub(crate) fn recent_cache_stats(&self) -> serde_json::Value {
+        self.recent.run_pending_tasks();
+        let hits = self.recent_hits.load(Ordering::Relaxed);
+        let misses = self.recent_misses.load(Ordering::Relaxed);
+        serde_json::json!({
+            "entries": self.recent.entry_count(),
+            "max_capacity": 4096,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": crate::telemetry::hit_rate(hits, misses),
+        })
+    }
+
+    fn is_recent(&self, user_id: i32) -> bool {
+        let hit = self.recent.contains_key(&user_id);
+        let counter = if hit { &self.recent_hits } else { &self.recent_misses };
+        counter.fetch_add(1, Ordering::Relaxed);
+        hit
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -366,59 +393,67 @@ impl Ingest {
             user.export_id = None;
             user.export_requested_at = None;
         }
-        if first_attempt && user.export_id.is_none() && user.export_requested_at.is_none()
-            && let Some(total) = self.try_direct_import(&user, verification_budget).await?
-        {
-            return Ok(Some(total));
-        }
-        let export_deadline = tokio::time::Instant::now() + export_budget;
-        let mut pending_id = user.export_id;
-        // Reuse any completed unexpired full export (LB keeps them ~30 days) and catch up via `/listens` (up to
-        // `MAX_INCREMENTAL_PAGES` = 10,000 listens) unless `FullFresh` explicitly requests a brand-new export.
-        let mut reuse_existing = !matches!(mode, IndexMode::FullFresh)
-            && first_attempt
-            && user.export_id.is_none()
-            && user.export_requested_at.is_none();
-        let (entries, feedback, verified_boundary) = loop {
-            let (export_id, kind) = match pending_id.take() {
-                Some(id) => (id, ExportKind::Existing),
-                None => {
-                    self.set_phase(user_id, Phase::Requesting);
-                    self.db.begin_export_request(user_id).await?;
-                    let reuse_since = if reuse_existing { Some(0) } else { user.export_requested_at };
-                    let (id, kind) = tokio::time::timeout_at(export_deadline, self.lb.export(&token, reuse_since))
-                        .await.context("export lookup or creation exceeded its deadline")??;
-                    self.db.set_export_id(user_id, Some(id)).await?;
-                    (id, kind)
-                }
-            };
-            let reused_completed = reuse_existing && kind == ExportKind::Reused;
-            reuse_existing = false;
-            let fetch_kind = match (reused_completed, kind) {
-                (true, _) => ExportKind::Reused,
-                (false, ExportKind::Created) => ExportKind::Created,
-                (false, ExportKind::Existing | ExportKind::Reused) => ExportKind::Existing,
-            };
-            match self.fetch_and_verify_export(
-                &user, &token, export_id, fetch_kind, export_deadline, verification_budget,
-            ).await {
-                Ok(data) => break data,
-                Err(error) if reused_completed && !export_failed(&error)
-                    && self.db.user(user_id).await.ok().is_some_and(|u| u.export_id.is_none()) =>
-                {
-                    tracing::info!(user_id, export_id, error = %crate::bot::redacted(error.as_ref()),
-                        "reused export unusable, requesting a fresh export");
-                }
-                Err(error) => return Err(error),
+        let span = tracing::info_span!("ingest", label = "full_import", mode = ?mode);
+        let run = async {
+            if first_attempt && user.export_id.is_none() && user.export_requested_at.is_none()
+                && let Some(total) = self.try_direct_import(&user, verification_budget).await?
+            {
+                return Ok(Some(total));
             }
+            let export_deadline = tokio::time::Instant::now() + export_budget;
+            let mut pending_id = user.export_id;
+            // Reuse any completed unexpired full export (LB keeps them ~30 days) and catch up via `/listens` (up to
+            // `MAX_INCREMENTAL_PAGES` = 10,000 listens) unless `FullFresh` explicitly requests a brand-new export.
+            let mut reuse_existing = !matches!(mode, IndexMode::FullFresh)
+                && first_attempt
+                && user.export_id.is_none()
+                && user.export_requested_at.is_none();
+            let (entries, feedback, verified_boundary) = loop {
+                let (export_id, kind) = match pending_id.take() {
+                    Some(id) => (id, ExportKind::Existing),
+                    None => {
+                        self.set_phase(user_id, Phase::Requesting);
+                        self.db.begin_export_request(user_id).await?;
+                        let reuse_since = if reuse_existing { Some(0) } else { user.export_requested_at };
+                        let (id, kind) = tokio::time::timeout_at(export_deadline, self.lb.export(&token, reuse_since))
+                            .await.context("export lookup or creation exceeded its deadline")??;
+                        self.db.set_export_id(user_id, Some(id)).await?;
+                        (id, kind)
+                    }
+                };
+                let reused_completed = reuse_existing && kind == ExportKind::Reused;
+                reuse_existing = false;
+                let fetch_kind = match (reused_completed, kind) {
+                    (true, _) => ExportKind::Reused,
+                    (false, ExportKind::Created) => ExportKind::Created,
+                    (false, ExportKind::Existing | ExportKind::Reused) => ExportKind::Existing,
+                };
+                match self.fetch_and_verify_export(
+                    &user, &token, export_id, fetch_kind, export_deadline, verification_budget,
+                ).await {
+                    Ok(data) => break data,
+                    Err(error) if reused_completed && !export_failed(&error)
+                        && self.db.user(user_id).await.ok().is_some_and(|u| u.export_id.is_none()) =>
+                    {
+                        tracing::info!(user_id, export_id, error = %crate::bot::redacted(error.as_ref()),
+                            "reused export unusable, requesting a fresh export");
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
+            let write_span = tracing::info_span!("phase", label = "import_db_write", entries = entries.len());
+            let total = tracing::Instrument::instrument(async {
+                let mut tx = self.db.begin_import(user_id).await?;
+                let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
+                Db::write_feedback(&mut tx, user_id, &feedback).await?;
+                Db::complete_import(&mut tx, user_id, verified_boundary, crate::db::HISTORY_VERSION).await?;
+                tx.commit().await?;
+                Ok::<i32, anyhow::Error>(total)
+            }, write_span).await?;
+            Ok(Some(total))
         };
-        // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
-        let mut tx = self.db.begin_import(user_id).await?;
-        let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
-        Db::write_feedback(&mut tx, user_id, &feedback).await?;
-        Db::complete_import(&mut tx, user_id, verified_boundary, crate::db::HISTORY_VERSION).await?;
-        tx.commit().await?;
-        Ok(Some(total))
+        tracing::Instrument::instrument(run, span).await
     }
 
     async fn fetch_and_verify_export(
@@ -426,14 +461,22 @@ impl Ingest {
         export_deadline: tokio::time::Instant, verification_budget: Duration,
     ) -> Result<(Vec<Entry>, Vec<ExportFeedback>, bool)> {
         self.set_phase(user.id, Phase::Preparing);
-        self.wait_export(token, export_id, user.id, kind == ExportKind::Created, export_deadline).await?;
+        tracing::Instrument::instrument(
+            self.wait_export(token, export_id, user.id, kind == ExportKind::Created, export_deadline),
+            tracing::info_span!("phase", label = "import_wait_export"),
+        ).await?;
         self.set_phase(user.id, Phase::Queued);
-        let _permit = self.heavy.acquire().await?;
+        let _permit = self.heavy_waits.acquire(&self.heavy).await?;
         self.set_phase(user.id, Phase::Downloading);
-        let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(token, export_id, user.id))
-            .await.context("export download exceeded its time budget")??;
+        let archive = tracing::Instrument::instrument(
+            tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(token, export_id, user.id)),
+            tracing::info_span!("phase", label = "import_download"),
+        ).await.context("export download exceeded its time budget")??;
         self.set_phase(user.id, Phase::Reading);
-        let (mut entries, feedback) = match self.import_archive(archive).await {
+        let (mut entries, feedback) = match tracing::Instrument::instrument(
+            self.import_archive(archive),
+            tracing::info_span!("phase", label = "import_parse"),
+        ).await {
             Ok(data) => data,
             Err(error) if error.is::<InvalidExport>() => {
                 self.db.set_export_id(user.id, None).await?;
@@ -442,8 +485,11 @@ impl Ingest {
             Err(error) => return Err(error),
         };
         self.set_phase(user.id, Phase::Verifying);
-        let verification = tokio::time::timeout(
-            verification_budget, self.verify_import(user, &mut entries, kind == ExportKind::Reused),
+        let verification = tracing::Instrument::instrument(
+            tokio::time::timeout(
+                verification_budget, self.verify_import(user, &mut entries, kind == ExportKind::Reused),
+            ),
+            tracing::info_span!("phase", label = "import_verify"),
         ).await.context("export verification exceeded its time budget")?;
         let verified_boundary = match verification {
             Ok(Some(verified_boundary)) => verified_boundary,
@@ -469,46 +515,54 @@ impl Ingest {
             return Ok(None);
         }
         self.set_phase(user.id, Phase::Queued);
-        let _permit = self.heavy.acquire().await?;
-        let deadline = tokio::time::Instant::now() + budget;
-        self.set_phase(user.id, Phase::Downloading);
-        let mut entries = if count == 0 {
-            Vec::new()
-        } else {
-            let (entries, complete) = self.read_pages(
-                &user.lb_name, 0, false, Prio::Background, Some(deadline), &mut None, DIRECT_IMPORT_MAX_PAGES,
-            ).await;
-            match complete {
-                Ok(true) => entries,
-                Ok(false) => return Ok(None),
-                Err(e) if e.is::<PagingLimit>() => return Ok(None),
-                Err(e) => return Err(e),
-            }
-        };
-        entries.sort_by_key(|e| e.ts);
-        let feedback = match tokio::time::timeout_at(deadline, self.lb.all_feedback(&user.lb_name, Prio::Background)).await {
-            Ok(res) => res?,
-            Err(_) => return Ok(None),
-        };
-        self.set_phase(user.id, Phase::Verifying);
-        let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-        let verified_boundary = if after == count && entries.len() >= usize::try_from(after)? {
-            false
-        } else {
-            match tokio::time::timeout_at(deadline, self.verify_import(user, &mut entries, false)).await {
-                Ok(Ok(Some(verified))) => verified,
-                Ok(Ok(None)) => return Ok(None),
-                Ok(Err(e)) if e.is::<PagingLimit>() => return Ok(None),
-                Ok(Err(e)) => return Err(e),
+        let _permit = self.heavy_waits.acquire(&self.heavy).await?;
+        let direct_span = tracing::info_span!("ingest", label = "direct_import");
+        let run = async {
+            let deadline = tokio::time::Instant::now() + budget;
+            self.set_phase(user.id, Phase::Downloading);
+            let mut entries = if count == 0 {
+                Vec::new()
+            } else {
+                let (entries, complete) = self.read_pages(
+                    &user.lb_name, 0, false, Prio::Background, Some(deadline), &mut None, DIRECT_IMPORT_MAX_PAGES,
+                ).await;
+                match complete {
+                    Ok(true) => entries,
+                    Ok(false) => return Ok(None),
+                    Err(e) if e.is::<PagingLimit>() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            };
+            entries.sort_by_key(|e| e.ts);
+            let feedback = match tokio::time::timeout_at(deadline, self.lb.all_feedback(&user.lb_name, Prio::Background)).await {
+                Ok(res) => res?,
                 Err(_) => return Ok(None),
-            }
+            };
+            self.set_phase(user.id, Phase::Verifying);
+            let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            let verified_boundary = if after == count && entries.len() >= usize::try_from(after)? {
+                false
+            } else {
+                match tokio::time::timeout_at(deadline, self.verify_import(user, &mut entries, false)).await {
+                    Ok(Ok(Some(verified))) => verified,
+                    Ok(Ok(None)) => return Ok(None),
+                    Ok(Err(e)) if e.is::<PagingLimit>() => return Ok(None),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+            };
+            let write_span = tracing::info_span!("phase", label = "import_db_write", entries = entries.len());
+            let total = tracing::Instrument::instrument(async {
+                let mut tx = self.db.begin_import(user.id).await?;
+                let total = i32::try_from(Db::write_listens(&mut tx, user.id, entries, false).await?)?;
+                Db::write_feedback(&mut tx, user.id, &feedback).await?;
+                Db::complete_import(&mut tx, user.id, verified_boundary, crate::db::HISTORY_VERSION).await?;
+                tx.commit().await?;
+                Ok::<i32, anyhow::Error>(total)
+            }, write_span).await?;
+            Ok(Some(total))
         };
-        let mut tx = self.db.begin_import(user.id).await?;
-        let total = i32::try_from(Db::write_listens(&mut tx, user.id, entries, false).await?)?;
-        Db::write_feedback(&mut tx, user.id, &feedback).await?;
-        Db::complete_import(&mut tx, user.id, verified_boundary, crate::db::HISTORY_VERSION).await?;
-        tx.commit().await?;
-        Ok(Some(total))
+        tracing::Instrument::instrument(run, direct_span).await
     }
 
     async fn verify_import(&self, user: &User, entries: &mut Vec<Entry>, reused: bool) -> Result<Option<bool>> {
@@ -651,7 +705,7 @@ impl Ingest {
         if prefix_len + recent.len() as i64 != count {
             return Ok(Some(SyncStatus::Unverified));
         }
-        let _permit = self.heavy.acquire().await?;
+        let _permit = self.heavy_waits.acquire(&self.heavy).await?;
         let mut entries = if from == 0 { Vec::new() } else {
             let mut prefix = self.db.raw_since(user.id, 0).await?;
             prefix.retain(|e| e.ts < from);
@@ -680,7 +734,7 @@ impl Ingest {
             return Ok(Refresh::Skipped);
         }
         let Some(_guard) = self.claim(user.discord_hash) else { return Ok(Refresh::Busy) };
-        if self.recent.contains_key(&user.id) {
+        if self.is_recent(user.id) {
             return Ok(Refresh::Skipped);
         }
         let Some(fresh) = self.db.indexed_account(user).await? else { return Ok(Refresh::Skipped) };
@@ -722,35 +776,40 @@ impl Ingest {
     /// Wait briefly for fresh counts and let an already-started refresh finish in the background.
     pub async fn refresh_for_command(self: &Arc<Self>, user: &User) -> Result<Option<usize>> {
         if self.recent.contains_key(&user.id) {
+            self.recent_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(0));
         }
         // A full import holds the claim for as long as ListenBrainz prepares the export, up to hours: don't wait for it.
         if self.is_importing(user.id) && self.is_busy(user.discord_hash) {
             return Ok(None);
         }
-        let ingest = self.clone();
-        let user = user.clone();
-        let mut task = tokio::spawn(async move {
-            let result = match ingest.update(&user, Prio::Command).await {
-                Ok(Refresh::Failed { error, .. }) | Err(error) => Err(error),
-                Ok(Refresh::Complete(added)) => Ok(Some(added)),
-                Ok(Refresh::Skipped) => Ok(ingest.recent.contains_key(&user.id).then_some(0)),
-                // Another refresh (warm's, say) is storing these listens and won't say how many: wait for it.
-                Ok(Refresh::Busy) => {
-                    ingest.wait_until_idle(user.discord_hash).await;
-                    Ok(None)
+        use tracing::Instrument as _;
+        let span = tracing::info_span!("phase", label = "refresh");
+        async {
+            let ingest = self.clone();
+            let user = user.clone();
+            let mut task = tokio::spawn(async move {
+                let result = match ingest.update(&user, Prio::Command).await {
+                    Ok(Refresh::Failed { error, .. }) | Err(error) => Err(error),
+                    Ok(Refresh::Complete(added)) => Ok(Some(added)),
+                    Ok(Refresh::Skipped) => Ok(ingest.recent.contains_key(&user.id).then_some(0)),
+                    // Another refresh (warm's, say) is storing these listens and won't say how many: wait for it.
+                    Ok(Refresh::Busy) => {
+                        ingest.wait_until_idle(user.discord_hash).await;
+                        Ok(None)
+                    }
+                    Ok(Refresh::TimedOut { .. }) => Ok(None),
+                };
+                if let Err(error) = &result {
+                    tracing::warn!(user_id = user.id, error = %crate::bot::redacted(error.as_ref()), "command refresh failed");
                 }
-                Ok(Refresh::TimedOut { .. }) => Ok(None),
-            };
-            if let Err(error) = &result {
-                tracing::warn!(user_id = user.id, error = %crate::bot::redacted(error.as_ref()), "command refresh failed");
+                result
+            }.instrument(tracing::info_span!("phase", label = "refresh_bg")));
+            match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+                Ok(result) => result?,
+                Err(_) => Ok(None),
             }
-            result
-        });
-        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
-            Ok(result) => result?,
-            Err(_) => Ok(None),
-        }
+        }.instrument(span).await
     }
 
     /// A background refresh (`warm`), so the next command finds the counts already stored.
@@ -1028,25 +1087,57 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
             }
         };
         let total = users.len();
-        let (completed, added) = ingest.refresh_users(users, morning).await;
-        tracing::info!(users = total, completed, added, "refreshed listens");
+        let label = if morning { "refresh_morning" } else { "refresh_evening" };
+        let span = tracing::info_span!(
+            "ingest",
+            label,
+            users = total,
+            completed = tracing::field::Empty,
+            added = tracing::field::Empty,
+            reconciled = tracing::field::Empty,
+            drifted = tracing::field::Empty,
+        );
+        tracing::Instrument::instrument(async {
+            let (completed, added, reconciled, drifted) = ingest.refresh_users_with_stats(users, morning).await;
+            tracing::Span::current().record("completed", completed);
+            tracing::Span::current().record("added", added);
+            tracing::Span::current().record("reconciled", reconciled);
+            tracing::Span::current().record("drifted", drifted);
+            tracing::info!(users = total, completed, added, reconciled, drifted, "refreshed listens");
+        }, span).await;
     }
 }
 
 impl Ingest {
+    #[cfg(test)]
     async fn refresh_users(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize) {
+        let (completed, added, _, _) = self.refresh_users_with_stats(users, check_edits).await;
+        (completed, added)
+    }
+
+    async fn refresh_users_with_stats(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize, u64, u64) {
         let verified = Mutex::new(HashMap::new());
+        let reconciled = AtomicU64::new(0);
+        let drifted = AtomicU64::new(0);
         let updates = stream::iter(users).map(|user: User| {
             let verified = &verified;
+            let reconciled = &reconciled;
+            let drifted = &drifted;
             let ingest = self;
             async move {
                 let result = if check_edits {
                     match ingest.sync_with_priority(&user, Prio::Background).await {
-                        Ok((added, SyncStatus::Current | SyncStatus::Reconciled)) => {
+                        Ok((added, SyncStatus::Current)) => {
+                            verified.lock().unwrap().insert(user.id, user.lb_name);
+                            Ok(Refresh::Complete(added))
+                        }
+                        Ok((added, SyncStatus::Reconciled)) => {
+                            reconciled.fetch_add(1, Ordering::Relaxed);
                             verified.lock().unwrap().insert(user.id, user.lb_name);
                             Ok(Refresh::Complete(added))
                         }
                         Ok((added, status)) => {
+                            drifted.fetch_add(1, Ordering::Relaxed);
                             tracing::debug!(user_id = user.id, ?status, "daily history check incomplete");
                             Ok(Refresh::TimedOut { added, last_failure: None })
                         }
@@ -1058,11 +1149,11 @@ impl Ingest {
                 (user.id, result)
             }
         }).buffer_unordered(3);
-        let totals = finish_refreshes(updates).await;
+        let (completed, added) = finish_refreshes(updates).await;
         if check_edits && let Err(error) = self.db.refresh_crowns(&verified.into_inner().unwrap()).await {
             tracing::warn!(error = %crate::bot::redacted(error.as_ref()), "daily crown check failed");
         }
-        totals
+        (completed, added, reconciled.load(Ordering::Relaxed), drifted.load(Ordering::Relaxed))
     }
 }
 

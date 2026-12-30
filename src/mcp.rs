@@ -55,14 +55,27 @@ fn since(minutes: Option<u64>) -> Timestamp {
     Timestamp::now().checked_sub(jiff::SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MIN)
 }
 
-/// Resident and peak memory from /proc (Linux), to judge allocator and cache changes against real use.
+/// Resident, peak, anonymous/file RSS, swap and thread count from /proc (Linux), to judge allocator and cache
+/// changes against real use.
 fn memory_kb() -> Option<serde_json::Value> {
     memory_from(&std::fs::read_to_string("/proc/self/status").ok()?)
 }
 
 fn memory_from(status: &str) -> Option<serde_json::Value> {
-    let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
-    Some(json!({ "resident": field("VmRSS:")?, "peak": field("VmHWM:")? }))
+    let kb = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
+    let num = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)?.trim().parse::<u64>().ok());
+    let mut map = serde_json::Map::new();
+    map.insert("resident".into(), json!(kb("VmRSS:")?));
+    map.insert("peak".into(), json!(kb("VmHWM:")?));
+    if let Some(v) = kb("RssAnon:") { map.insert("anon".into(), json!(v)); }
+    if let Some(v) = kb("RssFile:") { map.insert("file".into(), json!(v)); }
+    if let Some(v) = kb("VmSwap:") { map.insert("swap".into(), json!(v)); }
+    if let Some(v) = num("Threads:") { map.insert("threads".into(), json!(v)); }
+    Some(Value::Object(map))
+}
+
+fn open_fds() -> Option<usize> {
+    Some(std::fs::read_dir("/proc/self/fd").ok()?.count())
 }
 
 fn level_rank(level: &str) -> u8 {
@@ -105,7 +118,7 @@ struct LogsArgs {
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 struct TimingArgs {
-    /// Span name: command, request (Discord REST, from twilight-http), http (ListenBrainz, MusicBrainz, covers), db. Default all.
+    /// Span name: command, phase, history, ingest, request (Discord REST), http, http_body, render, quota_wait, db, db_pool. Default all.
     name: Option<String>,
     /// Case-insensitive part of the label: command name, route or query summary.
     label: Option<String>,
@@ -113,6 +126,13 @@ struct TimingArgs {
     minutes: Option<u64>,
     /// At most N groups. Default 40.
     limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct DbStatsArgs {
+    /// Also count dictionary rows in artists, albums, tracks and track_credits not referenced by active user counters (heavier scan). Default false.
+    include_orphans: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -163,21 +183,27 @@ struct CommandArgs {
 
 #[tool_router(server_handler)]
 impl Dev {
-    #[tool(description = "Bot status: uptime, version, servers, gateway shards with heartbeat latency, gateway event counts, telemetry buffer use, and warnings/errors in the last hour.")]
+    #[tool(description = "Bot status: uptime, version, servers, gateway shards with heartbeat latency, gateway event counts, telemetry buffer use and snapshot stats, detailed memory/fd stats, contention and roster queue stats, and warnings/errors in the last hour.")]
     async fn status(&self) -> Result<String, String> {
         let r = recorder();
         let hour = since(Some(60));
         let recent = r.logs(|l| l.at >= hour && level_rank(&l.level) <= 1, usize::MAX);
-        let (logs, spans) = r.buffered();
         json_text(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_secs": r.uptime().as_secs(),
             "servers": self.bot.guild_names.read().unwrap().len(),
             "chart_slots_free": self.bot.chart_slots.available_permits(),
+            "contention": {
+                "chart_slots": self.bot.chart_slot_waits.stats(self.bot.chart_slots.available_permits()),
+                "ingest_heavy": self.bot.ingest.heavy_stats(),
+                "roster": self.bot.roster_gate.lock().unwrap().stats(),
+            },
+            "db_pool": self.bot.db().pool_stats(),
             "shards": r.shards(),
             "gateway_events": r.gateway_events(),
-            "buffered": { "logs": logs, "spans": spans },
+            "buffered": r.buffer_stats(),
             "memory_kb": memory_kb(),
+            "open_fds": open_fds(),
             "last_hour": {
                 "errors": recent.iter().filter(|l| l.level == "ERROR").count(),
                 "warnings": recent.iter().filter(|l| l.level == "WARN").count(),
@@ -238,6 +264,34 @@ impl Dev {
         json_text(json!({ "spans": rows, "logs": logs }))
     }
 
+    #[tool(description = "PostgreSQL storage and query-performance stats: PgPool state and acquire latency, database/table/index/TOAST sizes, dead tuples and autovacuum, seq vs index scans, buffer cache hit ratios, history chunk size/format/tail distribution, WAL/checkpointer/activity lock summary, optional orphan dictionary counts, and top pg_stat_statements queries.")]
+    async fn db_stats(&self, Parameters(a): Parameters<DbStatsArgs>) -> Result<String, String> {
+        let stats = self.bot.db().db_stats(a.include_orphans.unwrap_or(false)).await.map_err(|e| format!("{e:#}"))?;
+        json_text(stats)
+    }
+
+    #[tool(description = "In-memory cache utilization (hits, misses, hit rate, entries, byte budgets), CoverCache raw vs decoded tile breakdown, and ListenBrainz/MusicBrainz quota wait and retry counters.")]
+    async fn cache_stats(&self) -> Result<String, String> {
+        let (suggest, profiles) = tokio::join!(
+            self.bot.suggest_cache.stats(),
+            self.bot.ingest.lb.profiles_cache_stats(),
+        );
+        json_text(json!({
+            "caches": {
+                "art": self.bot.art_cache.stats(),
+                "links": self.bot.links_cache.stats(),
+                "np_overflow": self.bot.np_overflow_cache.stats(),
+                "popularity": self.bot.popularity_cache.stats(),
+                "chart": self.bot.chart_cache.stats(),
+                "suggest": suggest,
+                "profiles": profiles,
+                "ingest_recent": self.bot.ingest.recent_cache_stats(),
+                "font_fallbacks": crate::draw::fallback_cache_stats(),
+            },
+            "quota": self.bot.ingest.lb.quota_stats(),
+        }))
+    }
+
     #[tool(description = "Post a card to a Discord channel to see how it renders: an embed drawn the way the bot draws its replies, or a raw Components V2 array.")]
     async fn send_card(&self, Parameters(a): Parameters<CardArgs>) -> Result<String, String> {
         let channel = channel(&a.channel_id)?;
@@ -285,8 +339,15 @@ mod tests {
 
     #[test]
     fn memory_comes_from_proc_status() {
-        let status = "Name:\tlbbot\nVmHWM:\t  188304 kB\nVmRSS:\t    5488 kB\nThreads:\t5\n";
-        assert_eq!(memory_from(status), Some(json!({ "resident": 5488, "peak": 188304 })));
+        let status = "Name:\tlbbot\nVmHWM:\t  188304 kB\nVmRSS:\t    5488 kB\nRssAnon:\t  3200 kB\nRssFile:\t  2288 kB\nVmSwap:\t     0 kB\nThreads:\t5\n";
+        assert_eq!(memory_from(status), Some(json!({
+            "resident": 5488,
+            "peak": 188304,
+            "anon": 3200,
+            "file": 2288,
+            "swap": 0,
+            "threads": 5,
+        })));
         assert_eq!(memory_from("Name:\tlbbot\n"), None);
     }
 
@@ -345,7 +406,7 @@ mod tests {
             list = list.header("mcp-session-id", s);
         }
         let body = list.send().await?.text().await?;
-        for tool in ["status", "logs", "timings", "spans", "trace", "send_card", "run_command"] {
+        for tool in ["status", "logs", "timings", "spans", "trace", "db_stats", "cache_stats", "send_card", "run_command"] {
             assert!(body.contains(&format!("\"name\":\"{tool}\"")), "{tool} missing from {body}");
         }
         Ok(())

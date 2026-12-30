@@ -732,8 +732,12 @@ impl Bot {
         let drawn = c.clone();
         let render_started = Instant::now();
         // Drawing is quick next to the downloads behind it, so a busy slot is worth waiting for.
-        let _render_slot = self.chart_slots.acquire().await?;
-        let jpeg = tokio::task::spawn_blocking(move || crate::draw::encode_jpeg(&render(&drawn, tiles)?)).await??;
+        let _render_slot = self.chart_slot_waits.acquire(&self.chart_slots).await?;
+        let parent = tracing::Span::current();
+        let jpeg = tokio::task::spawn_blocking(move || {
+            let _span = tracing::info_span!(parent: &parent, "phase", label = "render").entered();
+            crate::draw::encode_jpeg(&render(&drawn, tiles)?)
+        }).await??;
         tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = shown, missing, "chart completed");
 
         let mut settings = Vec::new();
@@ -801,7 +805,7 @@ pub(crate) struct ChartCache {
     /// Release group id → its record.
     groups: Answers<String>,
     /// Fallback cover lookups (Spotify oEmbed / iTunes Search), shared by charts and cards.
-    pub(crate) fallback_covers: moka::sync::Cache<String, Option<String>>,
+    pub(crate) fallback_covers: crate::art::TtlCache<String, Option<String>>,
 }
 
 /// Per answer cache, as JSON text (the parsed form takes a few times more). LB's answers run from a few hundred
@@ -815,10 +819,7 @@ impl Default for ChartCache {
             lookups: Answers::json(ANSWER_BYTES),
             releases: Answers::json(ANSWER_BYTES),
             groups: Answers::json(ANSWER_BYTES),
-            fallback_covers: moka::sync::Cache::builder()
-                .max_capacity(10_000)
-                .time_to_live(Duration::from_secs(6 * 3600))
-                .build(),
+            fallback_covers: crate::art::TtlCache::with_ttl(10_000, Duration::from_secs(6 * 3600)),
         }
     }
 }
@@ -828,7 +829,7 @@ impl Default for ChartCache {
 /// When `itunes_budget` is `Some`, uncached iTunes calls decrement it atomically (0 disables iTunes).
 pub(crate) async fn resolve_fallback_cover(
     ingest: &crate::ingest::Ingest,
-    cache: &moka::sync::Cache<String, Option<String>>,
+    cache: &crate::art::TtlCache<String, Option<String>>,
     album_id: Option<i32>,
     spotify_album: Option<&str>,
     artist: &str,
@@ -902,6 +903,16 @@ impl ChartCache {
     /// Charts hold covers under their thumbnail URL (`thumb`): a Cover Art Archive cover is under its 250 or 500px copy.
     pub(crate) fn cached_accent(&self, url: &str) -> Option<u32> {
         [url.to_owned(), thumb(url, 250), thumb(url, 500)].iter().find_map(|u| self.covers.cached_color(u)).and_then(accent_rgb)
+    }
+
+    pub(crate) fn stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "covers": self.covers.stats(),
+            "lookups": self.lookups.stats(),
+            "releases": self.releases.stats(),
+            "groups": self.groups.stats(),
+            "fallback_covers": self.fallback_covers.stats(),
+        })
     }
 }
 

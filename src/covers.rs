@@ -4,7 +4,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -119,17 +119,76 @@ pub(crate) struct CoverEntry {
 
 pub(crate) type Cover = Arc<CoverEntry>;
 
+#[derive(Default)]
+pub(crate) struct CoverStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    tile_redecodes: AtomicU64,
+    tile_evictions: AtomicU64,
+    entry_evictions: AtomicU64,
+    timeouts: AtomicU64,
+    decode_waits: crate::telemetry::WaitCounter,
+}
+
 #[derive(Clone)]
-pub(crate) struct CoverCache(pub(crate) Arc<Mutex<HashMap<String, Cover>>>, Arc<tokio::sync::Semaphore>);
+pub(crate) struct CoverCache(
+    pub(crate) Arc<Mutex<HashMap<String, Cover>>>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<CoverStats>,
+);
 
 impl Default for CoverCache {
     fn default() -> Self {
         let decode_slots = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        Self(Default::default(), Arc::new(tokio::sync::Semaphore::new(decode_slots)))
+        Self(Default::default(), Arc::new(tokio::sync::Semaphore::new(decode_slots)), Default::default())
     }
 }
 
 impl CoverCache {
+    pub(crate) fn stats(&self) -> serde_json::Value {
+        let (entries, ready_images, missing, in_flight, compressed_bytes, decoded_tile_bytes, decoded_tiles) = {
+            let cache = self.0.lock().unwrap();
+            let (mut ready, mut miss, mut inflight, mut raw, mut tile_b, mut tiles) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            for cell in cache.values() {
+                match cell.result.get() {
+                    Some((_, CoverResult::Image(source))) => {
+                        ready += 1;
+                        raw += source.bytes.len();
+                        let tb = source.tile_bytes();
+                        if tb > 0 {
+                            tiles += 1;
+                            tile_b += tb;
+                        }
+                    }
+                    Some((_, CoverResult::Missing)) => miss += 1,
+                    Some((_, CoverResult::Unavailable)) | None => inflight += 1,
+                }
+            }
+            (cache.len(), ready, miss, inflight, raw, tile_b, tiles)
+        };
+        let hits = self.2.hits.load(Ordering::Relaxed);
+        let misses = self.2.misses.load(Ordering::Relaxed);
+        serde_json::json!({
+            "entries": entries,
+            "ready_images": ready_images,
+            "missing_entries": missing,
+            "in_flight": in_flight,
+            "max_entries": COVER_ENTRIES,
+            "compressed_bytes": compressed_bytes,
+            "decoded_tile_bytes": decoded_tile_bytes,
+            "decoded_tiles": decoded_tiles,
+            "total_bytes": compressed_bytes + decoded_tile_bytes,
+            "max_bytes": COVER_CACHE_BYTES,
+            "decode_waits": self.2.decode_waits.stats(self.1.available_permits()),
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": crate::telemetry::hit_rate(hits, misses),
+            "tile_redecodes": self.2.tile_redecodes.load(Ordering::Relaxed),
+            "tile_evictions": self.2.tile_evictions.load(Ordering::Relaxed),
+            "entry_evictions": self.2.entry_evictions.load(Ordering::Relaxed),
+            "timeouts": self.2.timeouts.load(Ordering::Relaxed),
+        })
+    }
     /// The average colour of `url` when its image is already held; never downloads (cards embed cover URLs and
     /// Discord fetches them).
     pub(crate) fn cached_color(&self, url: &str) -> Option<[f32; 3]> {
@@ -158,7 +217,9 @@ impl CoverCache {
             }
             cell.clone()
         };
-        if cell.result.get().is_none() {
+        let cold = cell.result.get().is_none();
+        if cold {
+            self.2.misses.fetch_add(1, Ordering::Relaxed);
             let (cache, cell, url, fetch) = (self.clone(), cell.clone(), url.clone(), lb.image_bytes(&url, COVER_BYTES));
             let load = async move {
                 let guard = cell.load.clone().lock_owned().await;
@@ -167,10 +228,12 @@ impl CoverCache {
                 }
                 match fetch.await {
                     Ok((kind, bytes)) => {
-                        if let Ok(permit) = cache.1.clone().acquire_owned().await {
+                        if let Ok(permit) = cache.2.decode_waits.acquire_owned(cache.1.clone()).await {
                             let entry = cell.clone();
+                            let parent = tracing::Span::current();
                             let _ = tokio::task::spawn_blocking(move || {
                                 let (_guard, _permit) = (guard, permit);
+                                let _span = tracing::info_span!(parent: &parent, "render", label = "cover_decode_resize", px, input_bytes = bytes.len()).entered();
                                 let image = crate::draw::decode_cover(&kind, &bytes)
                                     .map(|image| Arc::new(CoverSource {
                                         kind, bytes, tile: Mutex::new(Some((px, CoverImage::new(image, px)))), resize: Default::default(),
@@ -189,10 +252,14 @@ impl CoverCache {
             // command counting as busy while it finishes.
             let span = tracing::info_span!("cover");
             if tokio::time::timeout(COVER_TIMEOUT, tokio::spawn(tracing::Instrument::instrument(load, span))).await.is_err() {
+                self.2.timeouts.fetch_add(1, Ordering::Relaxed);
                 return CoverResult::Unavailable;
             }
         }
         let Some((_, image)) = cell.result.get() else { return CoverResult::Unavailable };
+        if !cold && !matches!(image, CoverResult::Unavailable) {
+            self.2.hits.fetch_add(1, Ordering::Relaxed);
+        }
         let source = match image {
             CoverResult::Image(source) => source,
             CoverResult::Missing => return CoverResult::Missing,
@@ -206,23 +273,36 @@ impl CoverCache {
             if let Some(tile) = source.prepared_tile(px) {
                 return Ok(tile);
             }
-            let permit = self.1.clone().acquire_owned().await?;
+            self.2.tile_redecodes.fetch_add(1, Ordering::Relaxed);
+            let permit = self.2.decode_waits.acquire_owned(self.1.clone()).await?;
             let source = source.clone();
             let cache = self.clone();
+            let parent = tracing::Span::current();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 // The resize and its result survive a caller timing out or canceling.
                 let (_guard, _permit) = (guard, permit);
+                let _span = tracing::info_span!(parent: &parent, "render", label = "cover_decode_resize", px, input_bytes = source.bytes.len(), redecode = true).entered();
                 let image = crate::draw::decode_cover(&source.kind, &source.bytes)?;
                 let tile = CoverImage::new(image, px);
                 let mut entries = cache.0.lock().unwrap();
                 *source.tile.lock().unwrap() = Some((px, tile.clone()));
-                Self::prune(&mut entries);
+                let (tile_ev, entry_ev) = Self::prune(&mut entries);
+                if tile_ev > 0 {
+                    cache.2.tile_evictions.fetch_add(tile_ev, Ordering::Relaxed);
+                }
+                if entry_ev > 0 {
+                    cache.2.entry_evictions.fetch_add(entry_ev, Ordering::Relaxed);
+                }
                 Ok(tile)
             }).await?
         };
         match tokio::time::timeout(COVER_TIMEOUT, resize).await {
             Ok(Ok(tile)) => CoverResult::Image(tile),
-            _ => CoverResult::Unavailable,
+            Ok(Err(_)) => CoverResult::Unavailable,
+            Err(_) => {
+                self.2.timeouts.fetch_add(1, Ordering::Relaxed);
+                CoverResult::Unavailable
+            }
         }
     }
 
@@ -245,17 +325,24 @@ impl CoverCache {
         if unavailable && cache.get(url).is_some_and(|cached| Arc::ptr_eq(cached, cell)) {
             cache.remove(url);
         }
-        Self::prune(&mut cache);
+        let (tile_ev, entry_ev) = Self::prune(&mut cache);
+        if tile_ev > 0 {
+            self.2.tile_evictions.fetch_add(tile_ev, Ordering::Relaxed);
+        }
+        if entry_ev > 0 {
+            self.2.entry_evictions.fetch_add(entry_ev, Ordering::Relaxed);
+        }
     }
 
-    pub(crate) fn prune(cache: &mut HashMap<String, Cover>) {
+    pub(crate) fn prune(cache: &mut HashMap<String, Cover>) -> (u64, u64) {
         let mut bytes = cache.values().filter_map(|cell| match &cell.result.get()?.1 {
             CoverResult::Image(source) => Some(source.stored_bytes()),
             _ => None,
         }).sum::<usize>();
         if bytes <= COVER_CACHE_BYTES && cache.len() <= COVER_ENTRIES {
-            return;
+            return (0, 0);
         }
+        let (mut tile_evictions, mut entry_evictions) = (0u64, 0u64);
         let source = |cell: &Cover| match &cell.result.get()?.1 {
             CoverResult::Image(source) => Some(source.clone()),
             _ => None,
@@ -267,6 +354,7 @@ impl CoverCache {
         while bytes > COVER_CACHE_BYTES && let Some((_, source)) = tiles.pop() {
             bytes -= source.tile_bytes();
             *source.tile.lock().unwrap() = None;
+            tile_evictions += 1;
         }
         if bytes > COVER_CACHE_BYTES || cache.len() > COVER_ENTRIES {
             let mut entries: Vec<_> = cache
@@ -277,13 +365,15 @@ impl CoverCache {
             while (bytes > COVER_CACHE_BYTES || cache.len() > COVER_ENTRIES)
                 && let Some((_, oldest)) = entries.pop()
             {
-                if let Some(old) = cache.remove(&oldest)
-                    && let Some((_, CoverResult::Image(source))) = old.result.get()
-                {
-                    bytes = bytes.saturating_sub(source.stored_bytes());
+                if let Some(old) = cache.remove(&oldest) {
+                    entry_evictions += 1;
+                    if let Some((_, CoverResult::Image(source))) = old.result.get() {
+                        bytes = bytes.saturating_sub(source.stored_bytes());
+                    }
                 }
             }
         }
+        (tile_evictions, entry_evictions)
     }
 }
 
@@ -507,7 +597,7 @@ mod tests {
             CoverCandidate::new(Tile { lines: vec!["B".into()], plays: 1, image: None }, std::future::ready(None), [Some(missing_url)], 16)
                 .with_fallback(Some(Box::pin(async move { Some(fb2) }))),
             // 3. Primary URL succeeds -> fallback must NOT be polled.
-            CoverCandidate::new(Tile { lines: vec!["C".into()], plays: 1, image: None }, std::future::ready(None), [Some(ok_url)], 16)
+            CoverCandidate::new(Tile { lines: vec!["C".into()], plays: 1, image: None }, std::future::ready(None), [Some(ok_url.clone())], 16)
                 .with_fallback(Some(Box::pin(async move {
                     skipped_calls_clone.fetch_add(1, Ordering::Relaxed);
                     None
@@ -525,6 +615,14 @@ mod tests {
         assert_eq!(tiles.len(), 3);
         assert!(tiles.iter().all(|t| t.image.is_some()), "all 3 tiles must have covers");
         assert_eq!(skipped_calls.load(Ordering::Relaxed), 0, "fallback must not run when primary cover succeeded");
+        let stats = cache.stats();
+        assert!(stats["compressed_bytes"].as_u64().unwrap() > 0);
+        assert!(stats["decoded_tile_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(stats["decoded_tiles"], 2);
+        assert!(stats["misses"].as_u64().unwrap() >= 3);
+        // Second fetch of an already-cached tile at the same size records a cache hit.
+        assert!(matches!(cache.get(&lb, ok_url.clone(), 16).await, CoverResult::Image(_)));
+        assert!(cache.stats()["hits"].as_u64().unwrap() >= 1);
         Ok(())
     }
 }

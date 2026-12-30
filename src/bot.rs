@@ -76,6 +76,7 @@ pub struct Bot {
     pub members: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<MemberState>>>>,
     pub chart_cache: crate::chart::ChartCache,
     pub chart_slots: tokio::sync::Semaphore,
+    pub chart_slot_waits: crate::telemetry::WaitCounter,
     pub roster_gate: std::sync::Mutex<RosterGate>,
     pub index_notifications: Arc<std::sync::Mutex<HashSet<i64>>>,
     /// Registered global slash command IDs by top-level name, for clickable `</name:id>` mentions.
@@ -1268,11 +1269,12 @@ impl Bot {
         use tracing::Instrument as _;
         async {
             let out = self.run_text(&ctx, &prefix, cmd).await;
+            let bytes: usize = out.files.iter().map(|f| f.file.len()).sum();
             let sent = crate::card::send_with_overflow::<twilight_model::channel::Message>(
                 &self.http,
                 self.http.create_message(channel).flags(V2).components(&out.card()).attachments(&out.files),
                 out.overflow.as_ref(),
-            ).await;
+            ).instrument(tracing::info_span!("phase", label = "discord_send", files = out.files.len(), bytes)).await;
             // Logged inside the span, so telemetry counts the failure against the command.
             sent.inspect_err(|e| tracing::error!(error = %redacted(e), "command reply failed"))?;
             anyhow::Ok(())
@@ -1295,6 +1297,8 @@ impl Bot {
             _ = typing => response.await,
         };
         let sending = Instant::now();
+        let bytes: usize = out.files.iter().map(|f| f.file.len()).sum();
+        use tracing::Instrument as _;
         crate::card::send_with_overflow::<twilight_model::channel::Message>(
             &self.http,
             self.http
@@ -1305,6 +1309,7 @@ impl Bot {
                 .reply(msg.id),
             out.overflow.as_ref(),
         )
+        .instrument(tracing::info_span!("phase", label = "discord_send", files = out.files.len(), bytes))
         .await?;
         tracing::debug!(cmd = name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "text reply delivered");
         Ok(())
@@ -1790,11 +1795,14 @@ impl Bot {
                 // the card (a track called "<@id>") must not ping anyone.
                 let none = twilight_model::channel::message::AllowedMentions::default();
                 let resp = ChannelMessageBuilder::new().components(out.card()).flags(flags).allowed_mentions(none).build();
+                use tracing::Instrument as _;
                 crate::card::send_with_overflow::<twilight_http::response::marker::EmptyBody>(
                     &self.http,
                     client.create_response(id, token, &resp),
                     out.overflow.as_ref(),
-                ).await?;
+                )
+                .instrument(tracing::info_span!("phase", label = "discord_send", files = 0usize, bytes = 0usize))
+                .await?;
             }
             ready => {
                 self.defer(id, token, ephemeral).await?;
@@ -1803,11 +1811,15 @@ impl Bot {
                     None => run.await,
                 };
                 let out = out.unwrap_or_else(failed);
+                let bytes: usize = out.files.iter().map(|f| f.file.len()).sum();
+                use tracing::Instrument as _;
                 crate::card::send_with_overflow::<twilight_model::channel::Message>(
                     &self.http,
                     client.update_response(token).flags(V2).components(Some(&out.card())).attachments(&out.files),
                     out.overflow.as_ref(),
-                ).await?;
+                )
+                .instrument(tracing::info_span!("phase", label = "discord_send", files = out.files.len(), bytes))
+                .await?;
             }
         }
         Ok(())

@@ -801,36 +801,40 @@ impl Bot {
     }
 
     async fn history_stats(&self, user: &User, entries: Vec<Entry>, listens: i32, need_artists: bool) -> Result<Hist> {
-        let mut recording_set = foldhash::HashSet::default();
-        let mut track_set = foldhash::HashSet::default();
-        let mut artist_set = foldhash::HashSet::default();
-        for e in &entries {
-            if e.recording != 0 {
-                recording_set.insert(e.recording);
-            }
-            if need_artists {
-                track_set.insert(e.track);
-                if e.artist != 0 {
-                    artist_set.insert(e.artist);
+        use tracing::Instrument as _;
+        let span = tracing::info_span!("phase", label = "stats_compute", entries = entries.len(), need_artists);
+        async {
+            let mut recording_set = foldhash::HashSet::default();
+            let mut track_set = foldhash::HashSet::default();
+            let mut artist_set = foldhash::HashSet::default();
+            for e in &entries {
+                if e.recording != 0 {
+                    recording_set.insert(e.recording);
+                }
+                if need_artists {
+                    track_set.insert(e.track);
+                    if e.artist != 0 {
+                        artist_set.insert(e.artist);
+                    }
                 }
             }
-        }
-        let recordings: Vec<i32> = recording_set.into_iter().collect();
-        let (artist, credits, artist_keys, recording_keys) = if need_artists {
-            let tracks: Vec<i32> = track_set.into_iter().collect();
-            let (artist, credits, recording_keys) = tokio::try_join!(
-                self.db().track_artists(&tracks),
-                self.db().track_credits(&recordings),
-                self.db().history_identities(Kind::Track, &recordings),
-            )?;
-            artist_set.extend(credits.values().flatten().map(|c| c.1));
-            let artists: Vec<i32> = artist_set.into_iter().collect();
-            let artist_keys = self.db().history_identities(Kind::Artist, &artists).await?;
-            (artist, credits, artist_keys, recording_keys)
-        } else {
-            (HashMap::new(), HashMap::new(), HashMap::new(), self.db().history_identities(Kind::Track, &recordings).await?)
-        };
-        Ok(Hist { artist, credits, artist_keys, recording_keys, entries, listens, tz: Tz::new(user.tz.as_deref()) })
+            let recordings: Vec<i32> = recording_set.into_iter().collect();
+            let (artist, credits, artist_keys, recording_keys) = if need_artists {
+                let tracks: Vec<i32> = track_set.into_iter().collect();
+                let (artist, credits, recording_keys) = tokio::try_join!(
+                    self.db().track_artists(&tracks),
+                    self.db().track_credits(&recordings),
+                    self.db().history_identities(Kind::Track, &recordings),
+                )?;
+                artist_set.extend(credits.values().flatten().map(|c| c.1));
+                let artists: Vec<i32> = artist_set.into_iter().collect();
+                let artist_keys = self.db().history_identities(Kind::Artist, &artists).await?;
+                (artist, credits, artist_keys, recording_keys)
+            } else {
+                (HashMap::new(), HashMap::new(), HashMap::new(), self.db().history_identities(Kind::Track, &recordings).await?)
+            };
+            Ok(Hist { artist, credits, artist_keys, recording_keys, entries, listens, tz: Tz::new(user.tz.as_deref()) })
+        }.instrument(span).await
     }
 
     /// Escaped display names; an id without one shows as "?".
@@ -1194,7 +1198,8 @@ impl Bot {
         }
         let shown: usize = tiers.iter().map(|names| names.len().min(crate::iceberg::PER_TIER)).sum();
         let (title, label) = (title.to_owned(), label.to_owned());
-        let png = tokio::task::spawn_blocking(move || crate::iceberg::render(&title, &label, &tiers)).await??;
+        let parent = tracing::Span::current();
+        let png = tokio::task::spawn_blocking(move || parent.in_scope(|| crate::iceberg::render(&title, &label, &tiers))).await??;
         let mut footer = format!("{what} · {shown} shown · deeper = fewer ListenBrainz listeners");
         if unknown > 0 {
             footer.push_str(&format!(" · {unknown} not found on ListenBrainz"));

@@ -34,6 +34,8 @@ type Suggestions = Vec<(String, String, u32)>;
 pub(crate) struct Cache {
     inner: moka::future::Cache<(i32, String, Kind), Arc<Suggestions>>,
     generation: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl Default for Cache {
@@ -45,7 +47,24 @@ impl Default for Cache {
                 .support_invalidation_closures()
                 .build(),
             generation: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
+    }
+}
+
+impl Cache {
+    pub(crate) async fn stats(&self) -> serde_json::Value {
+        self.inner.run_pending_tasks().await;
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
+        serde_json::json!({
+            "entries": self.inner.entry_count(),
+            "max_capacity": 512,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": crate::telemetry::hit_rate(hits, misses),
+        })
     }
 }
 
@@ -237,10 +256,12 @@ impl Bot {
     async fn suggestions(&self, user: &crate::db::User, kind: Kind) -> Result<Arc<Suggestions>> {
         let key = (user.id, user.lb_name.to_lowercase(), kind);
         let gen_before = self.suggest_cache.generation.load(Ordering::Acquire);
-        let out = self
+        let mut missed = false;
+        let res = self
             .suggest_cache
             .inner
             .try_get_with(key.clone(), async {
+                missed = true;
                 let rows = self.db().top_names(user, kind, KEEP as i64).await?;
                 let list = rows.into_iter().map(|(n, p)| {
                     let lower = n.to_lowercase();
@@ -248,8 +269,13 @@ impl Bot {
                 }).collect();
                 anyhow::Ok(Arc::new(list))
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await;
+        if missed {
+            self.suggest_cache.misses.fetch_add(1, Ordering::Relaxed);
+        } else if res.is_ok() {
+            self.suggest_cache.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        let out = res.map_err(|e| anyhow::anyhow!("{e}"))?;
         if self.suggest_cache.generation.load(Ordering::Acquire) != gen_before {
             self.suggest_cache.inner.invalidate(&key).await;
         }

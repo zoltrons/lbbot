@@ -481,6 +481,7 @@ pub(crate) mod tests {
             members: Default::default(),
             chart_cache: Default::default(),
             chart_slots: tokio::sync::Semaphore::new(2),
+            chart_slot_waits: Default::default(),
             roster_gate: Default::default(),
             index_notifications: Default::default(),
             slash_ids: Default::default(),

@@ -39,6 +39,11 @@ pub(crate) struct RosterGate {
     repairs: HashMap<i64, (Instant, Repair)>,
     cleanup: HashSet<i64>,
     recovery_lifecycle: HashMap<i64, Instant>,
+    enqueued: u64,
+    coalesced: u64,
+    overflows: u64,
+    repairs_started: u64,
+    max_pending: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,12 +64,38 @@ impl Repair {
 impl RosterGate {
     pub(crate) fn enqueue(&mut self, guild: i64, invalidate: bool) {
         *self.pending.entry(guild).or_default() += 1;
+        self.enqueued += 1;
+        let total_pending: usize = self.pending.values().sum();
+        self.max_pending = self.max_pending.max(total_pending);
         self.revision += 1;
         if invalidate {
             self.ready.remove(&guild);
         } else if let Some(revision) = self.ready.get_mut(&guild) {
             *revision = self.revision;
         }
+    }
+
+    pub(crate) fn record_coalesced(&mut self) {
+        self.coalesced += 1;
+    }
+
+    pub(crate) fn record_overflow(&mut self) {
+        self.overflows += 1;
+    }
+
+    pub(crate) fn stats(&self) -> serde_json::Value {
+        let pending_events: usize = self.pending.values().sum();
+        serde_json::json!({
+            "pending_events": pending_events,
+            "pending_guilds": self.pending.len(),
+            "max_pending": self.max_pending,
+            "queued_repairs": self.repairs.len(),
+            "ready_guilds": self.ready.len(),
+            "enqueued": self.enqueued,
+            "coalesced": self.coalesced,
+            "overflows": self.overflows,
+            "repairs_started": self.repairs_started,
+        })
     }
 
     pub(crate) fn complete(&mut self, guild: i64) {
@@ -136,6 +167,7 @@ impl RosterGate {
         }).min_by_key(|(_, (due, _))| *due)?;
         let (_, repair) = self.repairs.remove(&guild)?;
         self.recovery_lifecycle.remove(&guild);
+        self.repairs_started += 1;
         Some((guild, repair, self.cleanup.remove(&guild)))
     }
 
@@ -566,5 +598,25 @@ mod tests {
         assert!(!refresh.complete(1, 2, [(12, "Duplicate chunk".into())]));
         assert!(refresh.complete(0, 2, [(11, "Old name".into()), (13, "Present".into())]));
         assert_eq!(refresh.members, HashMap::from([(11, "Renamed".into()), (13, "Present".into())]));
+    }
+
+    #[test]
+    fn roster_gate_stats_track_queue_coalesce_overflow_and_repairs() {
+        let mut gate = RosterGate::default();
+        gate.enqueue(1, false);
+        gate.enqueue(1, false);
+        gate.enqueue(2, false);
+        gate.record_coalesced();
+        gate.record_overflow();
+        gate.complete(1);
+        gate.repairs.insert(3, (Instant::now() - Duration::from_secs(1), Repair::Overflow));
+        assert!(gate.next_repair(0, 1, &HashSet::new()).is_some());
+        let stats = gate.stats();
+        assert_eq!(stats["enqueued"], 3);
+        assert_eq!(stats["pending_events"], 2);
+        assert_eq!(stats["max_pending"], 3);
+        assert_eq!(stats["coalesced"], 1);
+        assert_eq!(stats["overflows"], 1);
+        assert_eq!(stats["repairs_started"], 1);
     }
 }

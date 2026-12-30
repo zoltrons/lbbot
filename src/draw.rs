@@ -1,6 +1,6 @@
 //! Shared by the pictures (`.iceberg`, charts): bundled fonts and SVG → PNG with resvg.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}};
 
 use anyhow::{Context, Result};
 use moka::sync::Cache;
@@ -31,10 +31,30 @@ pub(crate) fn fonts() -> &'static Arc<usvg::fontdb::Database> {
     })
 }
 
+type FontId = usvg::fontdb::ID;
+type FallbackCache = Cache<(char, Vec<FontId>), Option<FontId>>;
+static FALLBACKS: OnceLock<FallbackCache> = OnceLock::new();
+static FALLBACK_HITS: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_MISSES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn fallback_cache_stats() -> serde_json::Value {
+    let entries = FALLBACKS.get().map_or(0, |c| {
+        c.run_pending_tasks();
+        c.entry_count()
+    });
+    let hits = FALLBACK_HITS.load(Ordering::Relaxed);
+    let misses = FALLBACK_MISSES.load(Ordering::Relaxed);
+    serde_json::json!({
+        "entries": entries,
+        "max_capacity": 4096,
+        "hits": hits,
+        "misses": misses,
+        "hit_rate": crate::telemetry::hit_rate(hits, misses),
+    })
+}
+
 fn svg_tree(svg: &str) -> Result<usvg::Tree> {
-    type FontId = usvg::fontdb::ID;
-    type FallbackCache = Cache<(char, Vec<FontId>), Option<FontId>>;
-    static FALLBACKS: OnceLock<FallbackCache> = OnceLock::new();
+    let _span = tracing::info_span!("render", label = "svg_tree", svg_bytes = svg.len()).entered();
     let cache = FALLBACKS.get_or_init(|| Cache::new(4096));
     let fallback = usvg::FontResolver::default_fallback_selector();
     let opt = usvg::Options {
@@ -44,7 +64,14 @@ fn svg_tree(svg: &str) -> Result<usvg::Tree> {
             select_font: usvg::FontResolver::default_font_selector(),
             select_fallback: Box::new(move |ch, used, db| {
                 let key = (ch, used.to_vec());
-                cache.get_with(key, || fallback(ch, used, db))
+                let mut missed = false;
+                let out = cache.get_with(key, || {
+                    missed = true;
+                    fallback(ch, used, db)
+                });
+                let counter = if missed { &FALLBACK_MISSES } else { &FALLBACK_HITS };
+                counter.fetch_add(1, Ordering::Relaxed);
+                out
             }),
         },
         ..Default::default()
@@ -53,7 +80,9 @@ fn svg_tree(svg: &str) -> Result<usvg::Tree> {
 }
 
 pub fn paint(svg: &str, pixmap: &mut tiny_skia::PixmapMut<'_>) -> Result<()> {
-    resvg::render(&svg_tree(svg)?, tiny_skia::Transform::default(), pixmap);
+    let tree = svg_tree(svg)?;
+    let _span = tracing::info_span!("render", label = "resvg").entered();
+    resvg::render(&tree, tiny_skia::Transform::default(), pixmap);
     Ok(())
 }
 
@@ -61,6 +90,7 @@ pub fn pixmap(svg: &str) -> Result<tiny_skia::Pixmap> {
     let tree = svg_tree(svg)?;
     let size = tree.size().to_int_size();
     let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).context("empty image")?;
+    let _span = tracing::info_span!("render", label = "resvg").entered();
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
     Ok(pixmap)
 }
@@ -70,6 +100,8 @@ pub fn png(svg: &str) -> Result<Vec<u8>> {
 }
 
 pub fn encode_opaque_png(canvas: tiny_skia::Pixmap) -> Result<Vec<u8>> {
+    let span = tracing::info_span!("render", label = "encode_png", bytes = tracing::field::Empty);
+    let _entered = span.enter();
     let (width, height) = (canvas.width(), canvas.height());
     // Charts, graphs, and icebergs have opaque backgrounds; emit RGB without copying or unpremultiplying.
     let mut pixels = canvas.take();
@@ -90,16 +122,20 @@ pub fn encode_opaque_png(canvas: tiny_skia::Pixmap) -> Result<Vec<u8>> {
     let mut writer = encoder.write_header()?;
     writer.write_image_data(&pixels)?;
     writer.finish()?;
+    span.record("bytes", output.len() as u64);
     Ok(output)
 }
 
 /// Charts are mostly cover photos: JPEG at quality 90 is 4-5x smaller than PNG with no visible change
 /// (measured Dec 2026: 5x5 chart 4.0 MB -> 0.86 MB, 38.5 dB PSNR), and Discord's upload time follows the size.
 pub fn encode_jpeg(canvas: &tiny_skia::Pixmap) -> Result<Vec<u8>> {
+    let span = tracing::info_span!("render", label = "encode_jpeg", bytes = tracing::field::Empty);
+    let _entered = span.enter();
     let (width, height) = (u16::try_from(canvas.width())?, u16::try_from(canvas.height())?);
     let mut output = Vec::new();
     // The canvas is opaque, so its premultiplied RGBA is plain RGBA; the encoder ignores alpha.
     jpeg_encoder::Encoder::new(&mut output, 90).encode(canvas.data(), width, height, jpeg_encoder::ColorType::Rgba)?;
+    span.record("bytes", output.len() as u64);
     Ok(output)
 }
 

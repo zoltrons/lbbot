@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex as SyncMutex, atomic::{AtomicUsize, Ordering}},
+    sync::{Mutex as SyncMutex, atomic::{AtomicU64, AtomicUsize, Ordering}},
     time::Duration,
 };
 
@@ -57,15 +57,32 @@ pub(crate) struct TasteProfile {
     pub countries: HashMap<String, i64>,
 }
 
+#[derive(Default)]
+struct QuotaStats {
+    lb_waits: AtomicU64,
+    lb_wait_ms_total: AtomicU64,
+    lb_commands_waiting_peak: AtomicUsize,
+    lb_rate_limited_429: AtomicU64,
+    lb_retries: AtomicU64,
+    lb_user_token_requests: AtomicU64,
+    lb_user_token_401_fallbacks: AtomicU64,
+    mb_waits: AtomicU64,
+    mb_wait_ms_total: AtomicU64,
+    mb_queue_full: AtomicU64,
+}
+
 pub struct Lb {
     pub(crate) profile_batches: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) profiles: moka::future::Cache<String, std::sync::Arc<TasteProfile>>,
+    profiles_hits: AtomicU64,
+    profiles_misses: AtomicU64,
     http: reqwest::Client,
     base: Url,
     /// Requests left in the current window, and when the window ends.
     gate: SyncMutex<Quota>,
     quota_changed: Notify,
     commands_waiting: AtomicUsize,
+    quota_stats: QuotaStats,
     /// The operator's own LB token (`LB_TOKEN`), for metadata endpoints that require one. Users' tokens
     /// are only used for their own export.
     service_token: String,
@@ -499,20 +516,24 @@ fn is_public_url(url: &Url) -> bool {
     lower != "localhost" && !lower.ends_with(".localhost") && !lower.ends_with(".local") && !lower.ends_with(".internal")
 }
 
+fn route_for(url: &Url) -> String {
+    // Image and page URLs differ per item; grouping them by host keeps their timings comparable.
+    let host = url.host_str().unwrap_or_default();
+    match host {
+        "api.listenbrainz.org" | "musicbrainz.org" | "itunes.apple.com" | "open.spotify.com" => {
+            format!("{host}{}", crate::telemetry::route(url.path()))
+        }
+        _ => host.to_owned(),
+    }
+}
+
 /// Sends with an `http` span (host, route, status) so telemetry times every outside request.
-/// The span ends with the response headers; reading the body is not included.
+/// The span ends with the response headers; body reads are timed separately in `http_body`.
 async fn timed(req: RequestBuilder) -> reqwest::Result<Response> {
     use tracing::Instrument as _;
     let (client, req) = req.build_split();
     let req = req?;
-    // Image and page URLs differ per item; grouping them by host keeps their timings comparable.
-    let host = req.url().host_str().unwrap_or_default();
-    let route = match host {
-        "api.listenbrainz.org" | "musicbrainz.org" | "itunes.apple.com" | "open.spotify.com" => {
-            format!("{host}{}", crate::telemetry::route(req.url().path()))
-        }
-        _ => host.to_owned(),
-    };
+    let route = route_for(req.url());
     let span = tracing::info_span!("http", route, status = tracing::field::Empty);
     async {
         // Without the URL: it can hold what a user typed (a search term) and ends up in the logs with the error.
@@ -533,13 +554,19 @@ async fn timed(req: RequestBuilder) -> reqwest::Result<Response> {
 }
 
 async fn read_body(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>> {
-    anyhow::ensure!(resp.content_length().unwrap_or(0) <= max_bytes as u64, "response exceeds {max_bytes} bytes");
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        anyhow::ensure!(chunk.len() <= max_bytes - bytes.len(), "response exceeds {max_bytes} bytes");
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    use tracing::Instrument as _;
+    let route = route_for(resp.url());
+    let span = tracing::info_span!("http_body", route, bytes = tracing::field::Empty);
+    async {
+        anyhow::ensure!(resp.content_length().unwrap_or(0) <= max_bytes as u64, "response exceeds {max_bytes} bytes");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            anyhow::ensure!(chunk.len() <= max_bytes - bytes.len(), "response exceeds {max_bytes} bytes");
+            bytes.extend_from_slice(&chunk);
+        }
+        tracing::Span::current().record("bytes", bytes.len() as u64);
+        Ok(bytes)
+    }.instrument(span).await
 }
 
 impl Lb {
@@ -571,7 +598,44 @@ impl Lb {
             .expect("reqwest client");
         let base = Url::parse(base).expect("valid base url");
         let profiles = moka::future::Cache::builder().max_capacity(4096).time_to_live(Duration::from_secs(6 * 3600)).build();
-        Self { profile_batches: std::sync::Arc::new(tokio::sync::Semaphore::new(2)), profiles, http, base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
+        Self { profile_batches: std::sync::Arc::new(tokio::sync::Semaphore::new(2)), profiles, profiles_hits: AtomicU64::new(0), profiles_misses: AtomicU64::new(0), http, base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), quota_stats: QuotaStats::default(), service_token, mb_next: Mutex::new(Instant::now()) }
+    }
+
+    pub(crate) async fn profiles_cache_stats(&self) -> serde_json::Value {
+        self.profiles.run_pending_tasks().await;
+        let hits = self.profiles_hits.load(Ordering::Relaxed);
+        let misses = self.profiles_misses.load(Ordering::Relaxed);
+        serde_json::json!({
+            "entries": self.profiles.entry_count(),
+            "max_capacity": 4096,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": crate::telemetry::hit_rate(hits, misses),
+        })
+    }
+
+    pub(crate) fn quota_stats(&self) -> serde_json::Value {
+        let user_reqs = self.quota_stats.lb_user_token_requests.load(Ordering::Relaxed);
+        let fallbacks = self.quota_stats.lb_user_token_401_fallbacks.load(Ordering::Relaxed);
+        let fallback_rate = crate::telemetry::ratio(fallbacks, user_reqs);
+        serde_json::json!({
+            "listenbrainz": {
+                "waits": self.quota_stats.lb_waits.load(Ordering::Relaxed),
+                "wait_ms_total": self.quota_stats.lb_wait_ms_total.load(Ordering::Relaxed),
+                "commands_waiting_now": self.commands_waiting.load(Ordering::Relaxed),
+                "commands_waiting_peak": self.quota_stats.lb_commands_waiting_peak.load(Ordering::Relaxed),
+                "rate_limited_429": self.quota_stats.lb_rate_limited_429.load(Ordering::Relaxed),
+                "retries": self.quota_stats.lb_retries.load(Ordering::Relaxed),
+                "user_token_requests": user_reqs,
+                "user_token_401_fallbacks": fallbacks,
+                "user_token_401_fallback_rate": fallback_rate,
+            },
+            "musicbrainz": {
+                "waits": self.quota_stats.mb_waits.load(Ordering::Relaxed),
+                "wait_ms_total": self.quota_stats.mb_wait_ms_total.load(Ordering::Relaxed),
+                "queue_full": self.quota_stats.mb_queue_full.load(Ordering::Relaxed),
+            },
+        })
     }
 
     /// Path segments are encoded one by one: MusicBrainz usernames can contain `/`, `?` and `#`.
@@ -597,6 +661,7 @@ impl Lb {
                 .then(|| format!("Token {}", s.token.as_str()))
         }) && let Some(val) = header
         {
+            self.quota_stats.lb_user_token_requests.fetch_add(1, Ordering::Relaxed);
             return r.header("Authorization", val);
         }
         if !self.service_token.is_empty() {
@@ -618,30 +683,50 @@ impl Lb {
     async fn send_with_attempts(
         &self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>, attempts: u32,
     ) -> Result<Response> {
+        use tracing::Instrument as _;
         let prio = if BACKGROUND.try_with(|_| ()).is_ok() { Prio::Background } else { prio };
         for attempt in 0..attempts {
             let waiting = (prio == Prio::Command).then(|| {
-                self.commands_waiting.fetch_add(1, Ordering::AcqRel);
+                let prev = self.commands_waiting.fetch_add(1, Ordering::AcqRel);
+                self.quota_stats.lb_commands_waiting_peak.fetch_max(prev + 1, Ordering::Relaxed);
                 Waiting(&self.commands_waiting, &self.quota_changed)
             });
-            let (window, is_probe) = loop {
-                let changed = self.quota_changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if prio == Prio::Background && self.commands_waiting.load(Ordering::Acquire) > 0 {
-                    changed.await;
-                    continue;
-                }
-                let step = {
-                    let mut gate = self.gate.lock().unwrap();
-                    gate.reserve(Instant::now(), prio).ok_or(gate.reset)
-                };
-                match step {
-                    Ok(slot) => break slot,
-                    Err(until) => tokio::select! {
-                        _ = &mut changed => {}
-                        _ = tokio::time::sleep_until(until) => {}
-                    },
+            let fast = if prio == Prio::Background && self.commands_waiting.load(Ordering::Acquire) > 0 {
+                None
+            } else {
+                self.gate.lock().unwrap().reserve(Instant::now(), prio)
+            };
+            let (window, is_probe) = match fast {
+                Some(slot) => slot,
+                None => {
+                    let started = Instant::now();
+                    let prio_str = if prio == Prio::Command { "command" } else { "background" };
+                    let span = tracing::info_span!("quota_wait", label = "listenbrainz", prio = prio_str);
+                    let slot = async {
+                        loop {
+                            let changed = self.quota_changed.notified();
+                            tokio::pin!(changed);
+                            changed.as_mut().enable();
+                            if prio == Prio::Background && self.commands_waiting.load(Ordering::Acquire) > 0 {
+                                changed.await;
+                                continue;
+                            }
+                            let step = {
+                                let mut gate = self.gate.lock().unwrap();
+                                gate.reserve(Instant::now(), prio).ok_or(gate.reset)
+                            };
+                            match step {
+                                Ok(slot) => break slot,
+                                Err(until) => tokio::select! {
+                                    _ = &mut changed => {}
+                                    _ = tokio::time::sleep_until(until) => {}
+                                },
+                            }
+                        }
+                    }.instrument(span).await;
+                    self.quota_stats.lb_waits.fetch_add(1, Ordering::Relaxed);
+                    self.quota_stats.lb_wait_ms_total.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    slot
                 }
             };
             drop(waiting);
@@ -667,6 +752,7 @@ impl Lb {
                     if attempt + 1 == attempts {
                         return Err(e.into());
                     }
+                    self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(timeout = e.is_timeout(), connect = e.is_connect(), "listenbrainz request failed, retrying");
                     tokio::time::sleep(retry_backoff(attempt)).await;
                     continue;
@@ -682,11 +768,13 @@ impl Lb {
             }).unwrap_or(10);
             let reset = Instant::now() + Duration::from_secs(reset_in.clamp(1, 60));
             if status == StatusCode::TOO_MANY_REQUESTS {
+                self.quota_stats.lb_rate_limited_429.fetch_add(1, Ordering::Relaxed);
                 self.gate.lock().unwrap().rate_limited(reset);
                 self.quota_changed.notify_waiters();
                 if attempt + 1 == attempts {
                     return Ok(resp);
                 }
+                self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let remaining = header("x-ratelimit-remaining")
@@ -696,6 +784,7 @@ impl Lb {
             self.quota_changed.notify_waiters();
             match status {
                 s if s.is_server_error() && attempt + 1 < attempts => {
+                    self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
                     continue;
                 }
@@ -736,6 +825,7 @@ impl Lb {
                 && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Token {}", self.service_token))
             {
                 fell_back = true;
+                self.quota_stats.lb_user_token_401_fallbacks.fetch_add(1, Ordering::Relaxed);
                 let _ = USER_TOKEN.try_with(|s| s.rejected.store(true, std::sync::atomic::Ordering::Relaxed));
                 tracing::debug!("stored user token returned 401; falling back to service token for this request");
                 built.headers_mut().insert(reqwest::header::AUTHORIZATION, val);
@@ -759,6 +849,7 @@ impl Lb {
                 // HTML with an error status (502 etc.) was already retried in `send`, so it isn't retried here.
                 Err(_) if status.is_success() && attempt < 3 => {
                     *last_failure = Some(RequestFailure::Transport);
+                    self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(%status, content_type, attempt, "listenbrainz returned non-json (bot check page?), retrying");
                     self.gate.lock().unwrap().bot_check_cooldown(Instant::now() + cooldown(2));
                     self.quota_changed.notify_waiters();
@@ -908,8 +999,17 @@ impl Lb {
     }
 
     async fn wait_for_musicbrainz_slot(&self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        tokio::time::timeout_at(deadline, async {
+        use tracing::Instrument as _;
+        let now = Instant::now();
+        if let Ok(mut next) = self.mb_next.try_lock()
+            && *next <= now
+        {
+            *next = now + Duration::from_secs(1);
+            return Ok(());
+        }
+        let deadline = now + Duration::from_secs(2);
+        let span = tracing::info_span!("quota_wait", label = "musicbrainz");
+        let result = tokio::time::timeout_at(deadline, async {
             let mut next = self.mb_next.lock().await;
             if *next > deadline {
                 bail!("musicbrainz queue full");
@@ -918,7 +1018,22 @@ impl Lb {
             // A caller canceled while waiting never reserves a slot.
             *next = Instant::now() + Duration::from_secs(1);
             Ok(())
-        }).await.context("musicbrainz queue full")?
+        }.instrument(span)).await;
+        match result {
+            Ok(Ok(())) => {
+                self.quota_stats.mb_waits.fetch_add(1, Ordering::Relaxed);
+                self.quota_stats.mb_wait_ms_total.fetch_add(now.elapsed().as_millis() as u64, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.quota_stats.mb_queue_full.fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+            Err(_) => {
+                self.quota_stats.mb_queue_full.fetch_add(1, Ordering::Relaxed);
+                bail!("musicbrainz queue full")
+            }
+        }
     }
 
     async fn mb_get_once(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Value> {
@@ -1279,7 +1394,9 @@ impl Lb {
 
     /// Reuse public aggregates across servers. Missing dimensions never count as zero similarity.
     pub(crate) async fn taste_profile(&self, user: &str) -> Option<std::sync::Arc<TasteProfile>> {
-        self.profiles.optionally_get_with(user.to_owned(), async {
+        let mut missed = false;
+        let out = self.profiles.optionally_get_with(user.to_owned(), async {
+            missed = true;
             let (genres, countries) = tokio::join!(self.genre_activity(user, "all_time"), self.artist_map(user, "all_time"));
             if genres.as_ref().is_err_and(|e| !not_found(e)) || countries.as_ref().is_err_and(|e| !not_found(e)) {
                 tracing::debug!("ListenBrainz taste statistics unavailable");
@@ -1290,7 +1407,10 @@ impl Lb {
                 countries: countries.unwrap_or_default().into_iter()
                     .map(|r| (r.country, r.artist_count)).collect(),
             }))
-        }).await
+        }).await;
+        let counter = if missed || out.is_none() { &self.profiles_misses } else { &self.profiles_hits };
+        counter.fetch_add(1, Ordering::Relaxed);
+        out
     }
 
     /// Countries of artists listened to by a user (`/1/stats/user/{u}/artist-map`).
@@ -1605,14 +1725,19 @@ impl Lb {
         }
         const MAX_EXPORT_BYTES: u64 = 512 << 20;
         anyhow::ensure!(resp.content_length().unwrap_or(0) <= MAX_EXPORT_BYTES, "export exceeds 512 MiB");
-        let mut bytes = 0;
-        while let Some(chunk) = resp.chunk().await? {
-            bytes += chunk.len() as u64;
-            anyhow::ensure!(bytes <= MAX_EXPORT_BYTES, "export exceeds 512 MiB");
-            file.write_all(&chunk).await?;
-        }
-        file.flush().await?;
-        Ok(())
+        use tracing::Instrument as _;
+        let span = tracing::info_span!("http_body", route = route_for(resp.url()), bytes = tracing::field::Empty);
+        async {
+            let mut bytes = 0;
+            while let Some(chunk) = resp.chunk().await? {
+                bytes += chunk.len() as u64;
+                anyhow::ensure!(bytes <= MAX_EXPORT_BYTES, "export exceeds 512 MiB");
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            tracing::Span::current().record("bytes", bytes);
+            Ok(())
+        }.instrument(span).await
     }
 }
 
@@ -1785,13 +1910,19 @@ async fn image_bytes(http: reqwest::Client, url: &str, max_bytes: usize) -> Resu
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return Err(too_large());
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if chunk.len() > max_bytes - bytes.len() {
-            return Err(too_large());
+    use tracing::Instrument as _;
+    let span = tracing::info_span!("http_body", route = route_for(resp.url()), bytes = tracing::field::Empty);
+    let bytes = async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if chunk.len() > max_bytes - bytes.len() {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        bytes.extend_from_slice(&chunk);
-    }
+        tracing::Span::current().record("bytes", bytes.len() as u64);
+        Ok(bytes)
+    }.instrument(span).await?;
     Ok((kind, bytes))
 }
 

@@ -32,23 +32,27 @@ impl Bot {
         let mut art = match cached {
             Some(art) => art,
             None => {
+                use tracing::Instrument as _;
                 let (page, mbid, cover) = match kind {
                     Kind::Artist => ("artist", mapping_artist_id(&mapping), None),
                     Kind::Album => ("album", mapping["release_group_mbid"].as_str(), crate::lb::cover_url(&mapping)),
                     Kind::Track => ("track", mapping["recording_mbid"].as_str(), crate::lb::cover_url(&mapping)),
                 };
                 let fallback = Art { cover, tags: None, url: mbid.map(|id| crate::lb::page_url(page, id)) };
-                let found = if let Some(bot) = self.me.upgrade() {
-                    // MusicBrainz plus an Apple page often take more than the wait; the lookup still finishes and
-                    // fills the cache, so the next card has it instead of timing out again.
-                    let (artist, track, album) = (artist.to_owned(), track.map(str::to_owned), album.map(str::to_owned));
-                    let mut task = tokio::spawn(async move {
-                        bot.fetch_art_cached(kind, &artist, track.as_deref(), album.as_deref(), mapping, key, name_key).await
-                    });
-                    tokio::time::timeout(ART_WAIT, &mut task).await.ok().and_then(Result::ok)
-                } else {
-                    tokio::time::timeout(ART_WAIT, self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key)).await.ok()
-                };
+                let span = tracing::info_span!("phase", label = "art_enrich");
+                let found = async {
+                    if let Some(bot) = self.me.upgrade() {
+                        // MusicBrainz plus an Apple page often take more than the wait; the lookup still finishes and
+                        // fills the cache, so the next card has it instead of timing out again.
+                        let (artist, track, album) = (artist.to_owned(), track.map(str::to_owned), album.map(str::to_owned));
+                        let mut task = tokio::spawn(async move {
+                            bot.fetch_art_cached(kind, &artist, track.as_deref(), album.as_deref(), mapping, key, name_key).await
+                        }.instrument(tracing::info_span!("phase", label = "art_bg")));
+                        tokio::time::timeout(ART_WAIT, &mut task).await.ok().and_then(Result::ok)
+                    } else {
+                        tokio::time::timeout(ART_WAIT, self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key)).await.ok()
+                    }
+                }.instrument(span).await;
                 found.unwrap_or(fallback)
             }
         };
@@ -380,12 +384,63 @@ pub(crate) fn art_keys(kind: Kind, artist: &str, name: &str, mapping: &Value) ->
     (mbid.map_or_else(|| name_key.clone(), |m| (kind, m.to_owned(), "mbid".into())), name_key)
 }
 
+#[derive(Default)]
+struct CacheCounters {
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
 /// A size-capped map whose entries expire after [`ART_TTL`]: the card, popularity and chart answer caches.
-pub(crate) struct TtlCache<K, V>(moka::sync::Cache<K, V>);
+#[derive(Clone)]
+pub(crate) struct TtlCache<K, V> {
+    inner: moka::sync::Cache<K, V>,
+    counters: std::sync::Arc<CacheCounters>,
+    max_capacity: u64,
+    weighted: bool,
+}
 
 impl<K: std::hash::Hash + Eq + Send + Sync + 'static, V: Clone + Send + Sync + 'static> Default for TtlCache<K, V> {
     fn default() -> Self {
-        Self(moka::sync::Cache::builder().max_capacity(ART_CACHE_MAX as u64).time_to_live(ART_TTL).build())
+        Self::with_ttl(ART_CACHE_MAX as u64, ART_TTL)
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Send + Sync + 'static, V: Clone + Send + Sync + 'static> TtlCache<K, V> {
+    pub(crate) fn with_ttl(max_capacity: u64, ttl: Duration) -> Self {
+        Self {
+            inner: moka::sync::Cache::builder().max_capacity(max_capacity).time_to_live(ttl).build(),
+            counters: std::sync::Arc::default(),
+            max_capacity,
+            weighted: false,
+        }
+    }
+
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let out = self.inner.get(key);
+        let counter = if out.is_some() { &self.counters.hits } else { &self.counters.misses };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    pub(crate) fn stats(&self) -> serde_json::Value {
+        self.inner.run_pending_tasks();
+        let hits = self.counters.hits.load(std::sync::atomic::Ordering::Relaxed);
+        let misses = self.counters.misses.load(std::sync::atomic::Ordering::Relaxed);
+        let mut obj = serde_json::json!({
+            "entries": self.inner.entry_count(),
+            "max_capacity": self.max_capacity,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": crate::telemetry::hit_rate(hits, misses),
+        });
+        if self.weighted {
+            obj["weighted_bytes"] = serde_json::json!(self.inner.weighted_size());
+        }
+        obj
     }
 }
 
@@ -393,7 +448,12 @@ impl<K: std::hash::Hash + Eq + Send + Sync + 'static> TtlCache<K, Value> {
     /// Capped by the answers' JSON size rather than their count, so memory stays bounded whatever LB returns.
     pub(crate) fn json(max_bytes: u64) -> Self {
         let weight = |_: &K, v: &Value| u32::try_from(json_bytes(v)).unwrap_or(u32::MAX);
-        Self(moka::sync::Cache::builder().weigher(weight).max_capacity(max_bytes).time_to_live(ART_TTL).build())
+        Self {
+            inner: moka::sync::Cache::builder().weigher(weight).max_capacity(max_bytes).time_to_live(ART_TTL).build(),
+            counters: std::sync::Arc::default(),
+            max_capacity: max_bytes,
+            weighted: true,
+        }
     }
 }
 
@@ -416,7 +476,7 @@ impl<K, V> std::ops::Deref for TtlCache<K, V> {
     type Target = moka::sync::Cache<K, V>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
@@ -704,5 +764,14 @@ mod tests {
         cache.run_pending_tasks();
         assert!(cache.weighted_size() <= 1000, "{} bytes", cache.weighted_size());
         assert!(cache.entry_count() > 0);
+        let kept = *cache.iter().next().unwrap().0;
+        assert!(cache.get(&999).is_none());
+        assert!(cache.get(&kept).is_some());
+        let stats = cache.stats();
+        assert_eq!(stats["hits"], 1);
+        assert_eq!(stats["misses"], 1);
+        assert_eq!(stats["hit_rate"], 0.5);
+        assert!(stats["weighted_bytes"].as_u64().unwrap() <= 1000);
+        assert_eq!(stats["max_capacity"], 1000);
     }
 }

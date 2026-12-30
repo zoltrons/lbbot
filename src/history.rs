@@ -115,6 +115,10 @@ pub fn mark_repeats_against(stored: &[&[Entry]], new: &mut [Entry]) {
 }
 
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
+    encode_measured(entries).0
+}
+
+pub fn encode_measured(entries: &[Entry]) -> (Vec<u8>, usize) {
     let has_service = entries.iter().any(|e| e.service != 0);
     let timing = has_service || entries.iter().any(|e| e.started_before != 0 || e.half_length != 0 || e.heard != 0);
     let flagged = timing || entries.iter().any(|e| !e.counted());
@@ -153,8 +157,9 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
             }
             prev = e.ts;
         }
+        let raw_len = raw.len();
         let compressed = compressor.compress(raw).expect("zstd compress into Vec cannot fail");
-        if extended {
+        let out = if extended {
             let mut versioned = Vec::with_capacity(compressed.len() + 1);
             // Legacy chunks start with zstd's frame magic, not this format byte.
             versioned.push(if has_service { 4 } else if timing { 3 } else if flagged { 2 } else { 1 });
@@ -162,11 +167,16 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
             versioned
         } else {
             compressed
-        }
+        };
+        (out, raw_len)
     })
 }
 
 pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
+    decode_measured(data).map(|(entries, _)| entries)
+}
+
+pub fn decode_measured(data: &[u8]) -> Result<(Vec<Entry>, usize)> {
     let format = match data.first() {
         Some(&f @ 1..=4) => f,
         _ => 0,
@@ -218,7 +228,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
             }
             out.push(entry);
         }
-        Ok(out)
+        Ok((out, len))
     })
 }
 

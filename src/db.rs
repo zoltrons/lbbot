@@ -228,7 +228,11 @@ pub enum IdentityMatch {
 }
 
 pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
-    let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .acquire_time_level(tracing::log::LevelFilter::Debug)
+        .connect(url)
+        .await?;
     // Before migrating: a migration this release adds would stop 92c089e, the release that converts them, from starting.
     refuse_unconverted_ids(&pool).await?;
     sqlx::migrate!().run(&pool).await?;
@@ -1393,8 +1397,25 @@ impl Db {
         pending.extend_from_slice(&entries);
         let newest = pending.last().map_or(i64::MIN, |e| e.ts);
         trim_sources(&mut pending, newest);
+        let parent = tracing::Span::current();
         let encoded: Vec<(Vec<u8>, Option<i64>)> = tokio::task::spawn_blocking(move || {
-            pending.chunks(CHUNK).map(|c| (history::encode(c), c.last().map(|e| e.ts))).collect()
+            let chunks = pending.len().div_ceil(CHUNK);
+            let span = tracing::info_span!(
+                parent: &parent, "history", label = "encode",
+                chunks, entries = pending.len(),
+                raw_bytes = tracing::field::Empty, compressed_bytes = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+            let (mut raw_bytes, mut compressed_bytes) = (0usize, 0usize);
+            let out: Vec<_> = pending.chunks(CHUNK).map(|c| {
+                let (data, raw) = history::encode_measured(c);
+                raw_bytes += raw;
+                compressed_bytes += data.len();
+                (data, c.last().map(|e| e.ts))
+            }).collect();
+            span.record("raw_bytes", raw_bytes as u64);
+            span.record("compressed_bytes", compressed_bytes as u64);
+            out
         }).await?;
         for (batch, chunks) in encoded.chunks(32).enumerate() {
             let start = seq + (batch * 32) as i32;
@@ -1875,59 +1896,94 @@ impl Db {
 
     /// The selected listens and the account's total in the same database snapshot.
     pub async fn history_since(&self, user: &User, guild: Option<i64>, from: i64) -> Result<Option<(Vec<Entry>, i32)>> {
-        let guild = guild.map(|id| self.1.id(id));
-        if from == i64::MIN {
-            let rows = Self::history_chunks(&self.0, user, guild, None, None, None).await?;
-            let Some(&(total, _, _)) = rows.first() else { return Ok(None) };
-            let entries = tokio::task::spawn_blocking(move || -> Result<Vec<Entry>> {
-                let mut entries = Vec::with_capacity(rows.len() * CHUNK);
-                for (_, _, data) in rows.into_iter().rev() {
-                    if let Some(data) = data {
-                        entries.extend(history::decode(&data)?.into_iter().filter(Entry::counted));
+        use tracing::Instrument as _;
+        let span = tracing::info_span!("phase", label = "history_load", windowed = from != i64::MIN);
+        async {
+            let guild = guild.map(|id| self.1.id(id));
+            if from == i64::MIN {
+                let rows = Self::history_chunks(&self.0, user, guild, None, None, None).await?;
+                let Some(&(total, _, _)) = rows.first() else { return Ok(None) };
+                let parent = tracing::Span::current();
+                let entries = tokio::task::spawn_blocking(move || -> Result<Vec<Entry>> {
+                    let span = tracing::info_span!(
+                        parent: &parent, "history", label = "decode",
+                        chunks = tracing::field::Empty, entries = tracing::field::Empty,
+                        compressed_bytes = tracing::field::Empty, raw_bytes = tracing::field::Empty,
+                    );
+                    let _entered = span.enter();
+                    let (mut chunks, mut compressed_bytes, mut raw_bytes) = (0usize, 0usize, 0usize);
+                    let mut entries = Vec::with_capacity(rows.len() * CHUNK);
+                    for (_, _, data) in rows.into_iter().rev() {
+                        if let Some(data) = data {
+                            chunks += 1;
+                            compressed_bytes += data.len();
+                            let (decoded, raw) = history::decode_measured(&data)?;
+                            raw_bytes += raw;
+                            entries.extend(decoded.into_iter().filter(Entry::counted));
+                        }
                     }
-                }
-                Ok(entries)
-            }).await??;
-            return Ok(Some((entries, total)));
-        }
+                    span.record("chunks", chunks as u64);
+                    span.record("entries", entries.len() as u64);
+                    span.record("compressed_bytes", compressed_bytes as u64);
+                    span.record("raw_bytes", raw_bytes as u64);
+                    Ok(entries)
+                }).await??;
+                return Ok(Some((entries, total)));
+            }
 
-        const BATCH: i64 = 16;
-        let mut tx = self.0.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
-        let (mut total, mut before) = (None, None);
-        let mut entries = Vec::new();
-        loop {
-            let rows = Self::history_chunks(&mut *tx, user, guild, before, Some(BATCH), Some(from)).await?;
-            let count = rows.len();
-            let (batch_total, batch_entries, next_before, done) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let (mut t, mut b, mut done) = (None, None, false);
-                let mut out = Vec::new();
-                for (listens, seq, data) in rows {
-                    t = Some(listens);
-                    let (Some(seq), Some(data)) = (seq, data) else { done = true; break };
-                    let chunk = history::decode(&data)?;
-                    let first = chunk.partition_point(|entry| entry.ts < from);
-                    out.extend(chunk[first..].iter().rev().filter(|e| e.counted()).copied());
-                    if first > 0 || seq == 0 {
-                        done = true;
-                        break;
+            const BATCH: i64 = 16;
+            let mut tx = self.0.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+            let (mut total, mut before) = (None, None);
+            let mut entries = Vec::new();
+            loop {
+                let rows = Self::history_chunks(&mut *tx, user, guild, before, Some(BATCH), Some(from)).await?;
+                let count = rows.len();
+                let parent = tracing::Span::current();
+                let (batch_total, batch_entries, next_before, done) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let span = tracing::info_span!(
+                        parent: &parent, "history", label = "decode",
+                        chunks = tracing::field::Empty, entries = tracing::field::Empty,
+                        compressed_bytes = tracing::field::Empty, raw_bytes = tracing::field::Empty,
+                    );
+                    let _entered = span.enter();
+                    let (mut chunks, mut compressed_bytes, mut raw_bytes) = (0usize, 0usize, 0usize);
+                    let (mut t, mut b, mut done) = (None, None, false);
+                    let mut out = Vec::new();
+                    for (listens, seq, data) in rows {
+                        t = Some(listens);
+                        let (Some(seq), Some(data)) = (seq, data) else { done = true; break };
+                        chunks += 1;
+                        compressed_bytes += data.len();
+                        let (chunk, raw) = history::decode_measured(&data)?;
+                        raw_bytes += raw;
+                        let first = chunk.partition_point(|entry| entry.ts < from);
+                        out.extend(chunk[first..].iter().rev().filter(|e| e.counted()).copied());
+                        if first > 0 || seq == 0 {
+                            done = true;
+                            break;
+                        }
+                        b = Some(seq);
                     }
-                    b = Some(seq);
+                    span.record("chunks", chunks as u64);
+                    span.record("entries", out.len() as u64);
+                    span.record("compressed_bytes", compressed_bytes as u64);
+                    span.record("raw_bytes", raw_bytes as u64);
+                    Ok((t, out, b, done))
+                }).await??;
+                if let Some(t) = batch_total {
+                    total = Some(t);
                 }
-                Ok((t, out, b, done))
-            }).await??;
-            if let Some(t) = batch_total {
-                total = Some(t);
+                entries.extend(batch_entries);
+                if done || count < BATCH as usize {
+                    break;
+                }
+                before = next_before;
             }
-            entries.extend(batch_entries);
-            if done || count < BATCH as usize {
-                break;
-            }
-            before = next_before;
-        }
-        tx.commit().await?;
-        entries.reverse();
-        Ok(total.map(|total| (entries, total)))
+            tx.commit().await?;
+            entries.reverse();
+            Ok(total.map(|total| (entries, total)))
+        }.instrument(span).await
     }
 
     async fn history_chunks<'e>(
@@ -1977,23 +2033,54 @@ impl Db {
             let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
                 .bind(user.id).bind((i / CHUNK) as i32).fetch_optional(&mut *tx).await?;
             match data {
-                Some(data) => history::decode(&data)?.get(i % CHUNK).copied(),
+                Some(data) => {
+                    let span = tracing::info_span!(
+                        "history", label = "decode",
+                        chunks = 1u64, entries = tracing::field::Empty,
+                        compressed_bytes = data.len() as u64, raw_bytes = tracing::field::Empty,
+                    );
+                    let _entered = span.enter();
+                    let (decoded, raw) = history::decode_measured(&data)?;
+                    span.record("entries", decoded.len() as u64);
+                    span.record("raw_bytes", raw as u64);
+                    decoded.get(i % CHUNK).copied()
+                }
                 None => None,
             }
         } else {
             use futures_util::TryStreamExt as _;
+            use tracing::Instrument as _;
             let mut blocks = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM history WHERE user_id = $1 ORDER BY seq")
                 .bind(user.id).fetch(&mut *tx);
             let mut left = n;
             let mut found = None;
-            while let Some(data) = blocks.try_next().await? {
-                let counted: Vec<Entry> = history::decode(&data)?.into_iter().filter(Entry::counted).collect();
-                if left <= counted.len() as i64 {
-                    found = Some(counted[(left - 1) as usize]);
-                    break;
+            let span = tracing::info_span!(
+                "phase", label = "history_load",
+                chunks = tracing::field::Empty, entries = tracing::field::Empty,
+                compressed_bytes = tracing::field::Empty, raw_bytes = tracing::field::Empty,
+            );
+            async {
+                let (mut chunks, mut entries_n, mut compressed_bytes, mut raw_bytes) = (0u64, 0u64, 0u64, 0u64);
+                while let Some(data) = blocks.try_next().await? {
+                    chunks += 1;
+                    compressed_bytes += data.len() as u64;
+                    let (decoded, raw) = history::decode_measured(&data)?;
+                    raw_bytes += raw as u64;
+                    let counted: Vec<Entry> = decoded.into_iter().filter(Entry::counted).collect();
+                    entries_n += counted.len() as u64;
+                    if left <= counted.len() as i64 {
+                        found = Some(counted[(left - 1) as usize]);
+                        break;
+                    }
+                    left -= counted.len() as i64;
                 }
-                left -= counted.len() as i64;
-            }
+                let current = tracing::Span::current();
+                current.record("chunks", chunks);
+                current.record("entries", entries_n);
+                current.record("compressed_bytes", compressed_bytes);
+                current.record("raw_bytes", raw_bytes);
+                anyhow::Ok(())
+            }.instrument(span).await?;
             found
         };
         tx.commit().await?;
@@ -2700,6 +2787,519 @@ async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("UPDATE users SET listens = 0, skipped = 0, duplicates = 0, last_ts = 0, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
+}
+
+fn hit_ratio(hit: i64, read: i64) -> Option<f64> {
+    crate::telemetry::hit_rate(u64::try_from(hit).unwrap_or(0), u64::try_from(read).unwrap_or(0))
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+#[derive(sqlx::FromRow)]
+struct DbOverviewRow {
+    size_bytes: i64,
+    numbackends: i32,
+    blks_hit: i64,
+    blks_read: i64,
+    xact_commit: i64,
+    xact_rollback: i64,
+    temp_files: i64,
+    temp_bytes: i64,
+    deadlocks: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct TableStatRow {
+    name: String,
+    total_bytes: i64,
+    table_bytes: i64,
+    index_bytes: i64,
+    toast_bytes: i64,
+    live_tuples: i64,
+    dead_tuples: i64,
+    hot_updates: i64,
+    updates: i64,
+    seq_scan: i64,
+    seq_tup_read: i64,
+    idx_scan: i64,
+    idx_tup_fetch: i64,
+    last_autovacuum: Option<String>,
+    autovacuum_count: i64,
+    blks_hit: i64,
+    blks_read: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct IndexStatRow {
+    table: String,
+    name: String,
+    bytes: i64,
+    idx_scan: i64,
+    idx_tup_read: i64,
+    idx_tup_fetch: i64,
+    blks_hit: i64,
+    blks_read: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct HistoryChunkRow {
+    chunks: i64,
+    total_bytes: i64,
+    avg_bytes: f64,
+    p95_bytes: f64,
+    max_bytes: i64,
+    small_chunks: i64,
+    null_max_ts: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct WalStatRow {
+    wal_records: i64,
+    wal_fpi: i64,
+    wal_bytes: i64,
+    wal_buffers_full: i64,
+    stats_reset: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct CheckpointerStatRow {
+    num_timed: i64,
+    num_requested: i64,
+    write_time: f64,
+    sync_time: f64,
+    buffers_written: i64,
+    stats_reset: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ActivityRow {
+    state: String,
+    wait_event_type: Option<String>,
+    wait_event: Option<String>,
+    count: i64,
+    max_xact_secs: f64,
+    max_query_secs: f64,
+}
+
+#[derive(sqlx::FromRow)]
+struct StatementRow {
+    query: String,
+    calls: i64,
+    total_exec_time: f64,
+    mean_exec_time: f64,
+    max_exec_time: f64,
+    rows: i64,
+    shared_blks_hit: i64,
+    shared_blks_read: i64,
+    temp_blks_written: i64,
+}
+
+impl Db {
+    /// Current PgPool usage and lifetime acquire stats, for MCP `status` and `db_stats`.
+    pub fn pool_stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "size": self.0.size(),
+            "idle": self.0.num_idle(),
+            "max_connections": self.0.options().get_max_connections(),
+            "acquire": crate::telemetry::recorder().pool_acquire_stats(),
+        })
+    }
+
+    /// On-demand PostgreSQL storage and query-performance snapshot for MCP `db_stats`.
+    /// Aggregate database metadata only; contains no per-user or Discord-identifying data.
+    pub async fn db_stats(&self, include_orphans: bool) -> Result<serde_json::Value> {
+        let overview: DbOverviewRow = sqlx::query_as(
+            "SELECT
+                 pg_database_size(current_database())::bigint AS size_bytes,
+                 numbackends,
+                 COALESCE(blks_hit, 0)::bigint AS blks_hit,
+                 COALESCE(blks_read, 0)::bigint AS blks_read,
+                 COALESCE(xact_commit, 0)::bigint AS xact_commit,
+                 COALESCE(xact_rollback, 0)::bigint AS xact_rollback,
+                 COALESCE(temp_files, 0)::bigint AS temp_files,
+                 COALESCE(temp_bytes, 0)::bigint AS temp_bytes,
+                 COALESCE(deadlocks, 0)::bigint AS deadlocks
+             FROM pg_stat_database
+             WHERE datname = current_database()",
+        ).fetch_one(&self.0).await?;
+
+        let tables: Vec<TableStatRow> = sqlx::query_as(
+            "SELECT
+                 t.relname::text AS name,
+                 pg_total_relation_size(t.relid)::bigint AS total_bytes,
+                 pg_relation_size(t.relid)::bigint AS table_bytes,
+                 pg_indexes_size(t.relid)::bigint AS index_bytes,
+                 COALESCE(pg_total_relation_size(c.reltoastrelid), 0)::bigint AS toast_bytes,
+                 COALESCE(t.n_live_tup, 0)::bigint AS live_tuples,
+                 COALESCE(t.n_dead_tup, 0)::bigint AS dead_tuples,
+                 COALESCE(t.n_tup_hot_upd, 0)::bigint AS hot_updates,
+                 COALESCE(t.n_tup_upd, 0)::bigint AS updates,
+                 COALESCE(t.seq_scan, 0)::bigint AS seq_scan,
+                 COALESCE(t.seq_tup_read, 0)::bigint AS seq_tup_read,
+                 COALESCE(t.idx_scan, 0)::bigint AS idx_scan,
+                 COALESCE(t.idx_tup_fetch, 0)::bigint AS idx_tup_fetch,
+                 t.last_autovacuum::text AS last_autovacuum,
+                 COALESCE(t.autovacuum_count, 0)::bigint AS autovacuum_count,
+                 (COALESCE(io.heap_blks_hit, 0) + COALESCE(io.idx_blks_hit, 0) + COALESCE(io.toast_blks_hit, 0))::bigint AS blks_hit,
+                 (COALESCE(io.heap_blks_read, 0) + COALESCE(io.idx_blks_read, 0) + COALESCE(io.toast_blks_read, 0))::bigint AS blks_read
+             FROM pg_stat_user_tables t
+             JOIN pg_statio_user_tables io ON io.relid = t.relid
+             JOIN pg_class c ON c.oid = t.relid
+             ORDER BY total_bytes DESC",
+        ).fetch_all(&self.0).await?;
+
+        let indexes: Vec<IndexStatRow> = sqlx::query_as(
+            "SELECT
+                 i.relname::text AS table,
+                 i.indexrelname::text AS name,
+                 pg_relation_size(i.indexrelid)::bigint AS bytes,
+                 COALESCE(i.idx_scan, 0)::bigint AS idx_scan,
+                 COALESCE(i.idx_tup_read, 0)::bigint AS idx_tup_read,
+                 COALESCE(i.idx_tup_fetch, 0)::bigint AS idx_tup_fetch,
+                 COALESCE(io.idx_blks_hit, 0)::bigint AS blks_hit,
+                 COALESCE(io.idx_blks_read, 0)::bigint AS blks_read
+             FROM pg_stat_user_indexes i
+             JOIN pg_statio_user_indexes io ON io.indexrelid = i.indexrelid
+             ORDER BY bytes DESC",
+        ).fetch_all(&self.0).await?;
+
+        let hist: HistoryChunkRow = sqlx::query_as(
+            "SELECT
+                 COUNT(*)::bigint AS chunks,
+                 COALESCE(SUM(octet_length(data)), 0)::bigint AS total_bytes,
+                 COALESCE(AVG(octet_length(data))::double precision, 0) AS avg_bytes,
+                 COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY octet_length(data)), 0)::double precision AS p95_bytes,
+                 COALESCE(MAX(octet_length(data)), 0)::bigint AS max_bytes,
+                 COUNT(*) FILTER (WHERE octet_length(data) < 4096)::bigint AS small_chunks,
+                 COUNT(*) FILTER (WHERE max_ts IS NULL)::bigint AS null_max_ts
+             FROM history",
+        ).fetch_one(&self.0).await?;
+
+        // Slice only byte 0 (`substring(data FROM 1 FOR 1)`) so Postgres doesn't detoast entire 10-40 KiB chunks.
+        let formats: Vec<(i32, i64, i64)> = sqlx::query_as(
+            "SELECT
+                 CASE WHEN b BETWEEN 1 AND 4 THEN b ELSE 0 END AS fmt,
+                 COUNT(*)::bigint AS chunks,
+                 COALESCE(SUM(len), 0)::bigint AS bytes
+             FROM (
+                 SELECT
+                     octet_length(data) AS len,
+                     CASE WHEN octet_length(data) > 0
+                          THEN get_byte(substring(data FROM 1 FOR 1), 0) ELSE 0 END AS b
+                 FROM history
+             ) h
+             GROUP BY 1 ORDER BY 1",
+        ).fetch_all(&self.0).await?;
+
+        let (users, listens, skipped, duplicates): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                 COUNT(*)::bigint,
+                 COALESCE(SUM(listens), 0)::bigint,
+                 COALESCE(SUM(skipped), 0)::bigint,
+                 COALESCE(SUM(duplicates), 0)::bigint
+             FROM users",
+        ).fetch_one(&self.0).await?;
+
+        let stored_rows = listens + skipped + duplicates;
+        let bytes_per_stored_row = (stored_rows > 0).then(|| ((hist.total_bytes as f64 / stored_rows as f64) * 100.0).round() / 100.0);
+        let uncounted_pct = (stored_rows > 0).then(|| round1((skipped + duplicates) as f64 * 100.0 / stored_rows as f64));
+        let avg_rows_per_chunk = (hist.chunks > 0).then(|| round1(stored_rows as f64 / hist.chunks as f64));
+        let small_chunks_pct = (hist.chunks > 0).then(|| round1(hist.small_chunks as f64 * 100.0 / hist.chunks as f64));
+
+        let wal = self.pg_stat_wal().await;
+        let checkpointer = self.pg_stat_checkpointer().await;
+        let activity = self.pg_stat_activity().await;
+        let orphans = if include_orphans { Some(self.orphan_dictionary_stats().await?) } else { None };
+        let statements = self.pg_stat_statements().await;
+
+        let tables_json: Vec<serde_json::Value> = tables.into_iter().map(|t| {
+            let total_tup = t.live_tuples.saturating_add(t.dead_tuples);
+            let dead_pct = (total_tup > 0).then(|| round1(t.dead_tuples as f64 * 100.0 / total_tup as f64));
+            let hot_pct = (t.updates > 0).then(|| round1(t.hot_updates as f64 * 100.0 / t.updates as f64));
+            serde_json::json!({
+                "name": t.name,
+                "total_bytes": t.total_bytes,
+                "table_bytes": t.table_bytes,
+                "index_bytes": t.index_bytes,
+                "toast_bytes": t.toast_bytes,
+                "live_tuples": t.live_tuples,
+                "dead_tuples": t.dead_tuples,
+                "dead_pct": dead_pct,
+                "hot_updates": t.hot_updates,
+                "updates": t.updates,
+                "hot_pct": hot_pct,
+                "seq_scan": t.seq_scan,
+                "seq_tup_read": t.seq_tup_read,
+                "idx_scan": t.idx_scan,
+                "idx_tup_fetch": t.idx_tup_fetch,
+                "cache_hit_ratio": hit_ratio(t.blks_hit, t.blks_read),
+                "last_autovacuum": t.last_autovacuum,
+                "autovacuum_count": t.autovacuum_count,
+            })
+        }).collect();
+
+        let indexes_json: Vec<serde_json::Value> = indexes.into_iter().map(|i| {
+            serde_json::json!({
+                "table": i.table,
+                "name": i.name,
+                "bytes": i.bytes,
+                "idx_scan": i.idx_scan,
+                "idx_tup_read": i.idx_tup_read,
+                "idx_tup_fetch": i.idx_tup_fetch,
+                "cache_hit_ratio": hit_ratio(i.blks_hit, i.blks_read),
+            })
+        }).collect();
+
+        let formats_json: serde_json::Map<String, serde_json::Value> = formats.into_iter().map(|(fmt, chunks, bytes)| {
+            (format!("v{fmt}"), serde_json::json!({ "chunks": chunks, "bytes": bytes }))
+        }).collect();
+
+        Ok(serde_json::json!({
+            "pool": self.pool_stats(),
+            "database": {
+                "size_bytes": overview.size_bytes,
+                "numbackends": overview.numbackends,
+                "blks_hit": overview.blks_hit,
+                "blks_read": overview.blks_read,
+                "cache_hit_ratio": hit_ratio(overview.blks_hit, overview.blks_read),
+                "xact_commit": overview.xact_commit,
+                "xact_rollback": overview.xact_rollback,
+                "temp_files": overview.temp_files,
+                "temp_bytes": overview.temp_bytes,
+                "deadlocks": overview.deadlocks,
+            },
+            "tables": tables_json,
+            "indexes": indexes_json,
+            "history": {
+                "chunks": hist.chunks,
+                "total_bytes": hist.total_bytes,
+                "avg_bytes": round1(hist.avg_bytes),
+                "p95_bytes": round1(hist.p95_bytes),
+                "max_bytes": hist.max_bytes,
+                "small_chunks": hist.small_chunks,
+                "small_chunks_pct": small_chunks_pct,
+                "null_max_ts": hist.null_max_ts,
+                "users": users,
+                "counted_listens": listens,
+                "skipped": skipped,
+                "duplicates": duplicates,
+                "stored_rows": stored_rows,
+                "uncounted_pct": uncounted_pct,
+                "avg_rows_per_chunk": avg_rows_per_chunk,
+                "bytes_per_stored_row": bytes_per_stored_row,
+                "formats": formats_json,
+            },
+            "wal": wal,
+            "checkpointer": checkpointer,
+            "activity": activity,
+            "orphans": orphans,
+            "statements": statements,
+        }))
+    }
+
+    async fn pg_stat_wal(&self) -> serde_json::Value {
+        let row: Result<WalStatRow, _> = sqlx::query_as(
+            "SELECT
+                 COALESCE(wal_records, 0)::bigint AS wal_records,
+                 COALESCE(wal_fpi, 0)::bigint AS wal_fpi,
+                 COALESCE(wal_bytes, 0)::bigint AS wal_bytes,
+                 COALESCE(wal_buffers_full, 0)::bigint AS wal_buffers_full,
+                 stats_reset::text AS stats_reset
+             FROM pg_stat_wal",
+        ).fetch_one(&self.0).await;
+        match row {
+            Ok(w) => serde_json::json!({
+                "available": true,
+                "wal_records": w.wal_records,
+                "wal_fpi": w.wal_fpi,
+                "wal_bytes": w.wal_bytes,
+                "wal_buffers_full": w.wal_buffers_full,
+                "stats_reset": w.stats_reset,
+            }),
+            Err(e) => serde_json::json!({ "available": false, "reason": e.to_string() }),
+        }
+    }
+
+    async fn pg_stat_checkpointer(&self) -> serde_json::Value {
+        let row: Result<CheckpointerStatRow, _> = sqlx::query_as(
+            "SELECT
+                 COALESCE(num_timed, 0)::bigint AS num_timed,
+                 COALESCE(num_requested, 0)::bigint AS num_requested,
+                 COALESCE(write_time, 0)::double precision AS write_time,
+                 COALESCE(sync_time, 0)::double precision AS sync_time,
+                 COALESCE(buffers_written, 0)::bigint AS buffers_written,
+                 stats_reset::text AS stats_reset
+             FROM pg_stat_checkpointer",
+        ).fetch_one(&self.0).await;
+        match row {
+            Ok(c) => serde_json::json!({
+                "available": true,
+                "num_timed": c.num_timed,
+                "num_requested": c.num_requested,
+                "write_time_ms": round1(c.write_time),
+                "sync_time_ms": round1(c.sync_time),
+                "buffers_written": c.buffers_written,
+                "stats_reset": c.stats_reset,
+            }),
+            Err(e) => serde_json::json!({ "available": false, "reason": e.to_string() }),
+        }
+    }
+
+    async fn pg_stat_activity(&self) -> serde_json::Value {
+        let rows: Result<Vec<ActivityRow>, _> = sqlx::query_as(
+            "SELECT
+                 COALESCE(state, 'unknown')::text AS state,
+                 wait_event_type::text AS wait_event_type,
+                 wait_event::text AS wait_event,
+                 COUNT(*)::bigint AS count,
+                 COALESCE(MAX(EXTRACT(EPOCH FROM (now() - xact_start))), 0)::double precision AS max_xact_secs,
+                 COALESCE(MAX(EXTRACT(EPOCH FROM (now() - query_start))) FILTER (WHERE state <> 'idle'), 0)::double precision AS max_query_secs
+             FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()
+             GROUP BY 1, 2, 3
+             ORDER BY count DESC",
+        ).fetch_all(&self.0).await;
+        match rows {
+            Ok(rows) => {
+                let longest_xact_secs = rows.iter().map(|r| r.max_xact_secs).fold(0.0_f64, f64::max);
+                let lock_waits: i64 = rows.iter()
+                    .filter(|r| r.wait_event_type.as_deref() == Some("Lock"))
+                    .map(|r| r.count)
+                    .sum();
+                let states: Vec<serde_json::Value> = rows.into_iter().map(|r| serde_json::json!({
+                    "state": r.state,
+                    "wait_event_type": r.wait_event_type,
+                    "wait_event": r.wait_event,
+                    "count": r.count,
+                    "max_xact_secs": round1(r.max_xact_secs),
+                    "max_query_secs": round1(r.max_query_secs),
+                })).collect();
+                serde_json::json!({
+                    "available": true,
+                    "lock_waits": lock_waits,
+                    "longest_xact_secs": round1(longest_xact_secs),
+                    "states": states,
+                })
+            }
+            Err(e) => serde_json::json!({ "available": false, "reason": e.to_string() }),
+        }
+    }
+
+    async fn orphan_dictionary_stats(&self) -> Result<serde_json::Value> {
+        let ratio = |total: i64, orphans: i64| serde_json::json!({
+            "total": total,
+            "orphans": orphans,
+            "orphan_pct": (total > 0).then(|| round1(orphans as f64 * 100.0 / total as f64)),
+        });
+        let (artists_total, artists_orphans): (i64, i64) = sqlx::query_as(
+            "SELECT
+                 COUNT(*)::bigint,
+                 COUNT(*) FILTER (WHERE
+                     NOT EXISTS (SELECT 1 FROM user_artists ua WHERE ua.artist_id = a.id)
+                     AND NOT EXISTS (SELECT 1 FROM user_artist_identities uai WHERE uai.artist_id = a.id)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM artists child
+                         JOIN user_artist_identities uai ON uai.artist_id = child.id
+                         WHERE child.base_id = a.id
+                     )
+                     AND NOT EXISTS (SELECT 1 FROM guild_crowns gc WHERE gc.artist_id = a.id)
+                     AND NOT EXISTS (SELECT 1 FROM track_credits tc WHERE tc.artist_id = a.id)
+                     AND NOT EXISTS (SELECT 1 FROM track_credits tc WHERE tc.identity_id = a.id)
+                 )::bigint
+             FROM artists a",
+        ).fetch_one(&self.0).await?;
+        let (albums_total, albums_orphans): (i64, i64) = sqlx::query_as(
+            "SELECT
+                 COUNT(*)::bigint,
+                 COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM user_albums ua WHERE ua.album_id = a.id))::bigint
+             FROM albums a",
+        ).fetch_one(&self.0).await?;
+        let (tracks_total, tracks_orphans): (i64, i64) = sqlx::query_as(
+            "SELECT
+                 COUNT(*)::bigint,
+                 COUNT(*) FILTER (WHERE
+                     NOT EXISTS (SELECT 1 FROM user_tracks ut WHERE ut.track_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM user_recording_identities uri WHERE uri.track_id = t.id)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM tracks child
+                         JOIN user_recording_identities uri ON uri.track_id = child.id
+                         WHERE child.base_id = t.id
+                     )
+                 )::bigint
+             FROM tracks t",
+        ).fetch_one(&self.0).await?;
+        let (credits_total, credits_orphans): (i64, i64) = sqlx::query_as(
+            "SELECT
+                 COUNT(*)::bigint,
+                 COUNT(*) FILTER (WHERE NOT EXISTS (
+                     SELECT 1 FROM tracks r
+                     JOIN user_recording_identities uri ON uri.track_id = r.id
+                     WHERE r.mbid = tc.recording AND r.base_id IS NOT NULL
+                 ))::bigint
+             FROM track_credits tc",
+        ).fetch_one(&self.0).await?;
+        Ok(serde_json::json!({
+            "artists": ratio(artists_total, artists_orphans),
+            "albums": ratio(albums_total, albums_orphans),
+            "tracks": ratio(tracks_total, tracks_orphans),
+            "track_credits": ratio(credits_total, credits_orphans),
+        }))
+    }
+
+    async fn pg_stat_statements(&self) -> serde_json::Value {
+        let preload: String = sqlx::query_scalar("SHOW shared_preload_libraries")
+            .fetch_one(&self.0).await.unwrap_or_default();
+        if !preload.split(',').any(|s| s.trim() == "pg_stat_statements") {
+            return serde_json::json!({
+                "available": false,
+                "reason": "pg_stat_statements is not in shared_preload_libraries (restart Postgres with updated docker-compose.yml)",
+            });
+        }
+        // Best-effort extension creation once preloaded; harmless if already installed or non-superuser.
+        let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass('pg_stat_statements')::text")
+            .fetch_one(&self.0).await.ok().flatten();
+        if exists.is_none() {
+            let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").execute(&self.0).await;
+        }
+        let rows: Result<Vec<StatementRow>, _> = sqlx::query_as(
+            "SELECT
+                 query,
+                 calls,
+                 total_exec_time,
+                 mean_exec_time,
+                 max_exec_time,
+                 rows,
+                 shared_blks_hit,
+                 shared_blks_read,
+                 temp_blks_written
+             FROM pg_stat_statements
+             WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+             ORDER BY total_exec_time DESC
+             LIMIT 25",
+        ).fetch_all(&self.0).await;
+        match rows {
+            Ok(rows) => {
+                let items: Vec<serde_json::Value> = rows.into_iter().map(|r| {
+                    serde_json::json!({
+                        "query": r.query,
+                        "calls": r.calls,
+                        "total_ms": round1(r.total_exec_time),
+                        "mean_ms": round1(r.mean_exec_time),
+                        "max_ms": round1(r.max_exec_time),
+                        "rows": r.rows,
+                        "shared_blks_hit": r.shared_blks_hit,
+                        "shared_blks_read": r.shared_blks_read,
+                        "cache_hit_ratio": hit_ratio(r.shared_blks_hit, r.shared_blks_read),
+                        "temp_blks_written": r.temp_blks_written,
+                    })
+                }).collect();
+                serde_json::json!({ "available": true, "top": items })
+            }
+            Err(e) => serde_json::json!({ "available": false, "reason": e.to_string() }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3940,6 +4540,24 @@ mod tests {
         for u in [u_3v4, u_2v4, u_mix, u_empty] {
             db.delete_user(u).await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn db_stats_queries_succeed_and_report_history_formats() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let stats = db.db_stats(true).await?;
+        assert!(stats["database"]["size_bytes"].as_i64().unwrap() > 0);
+        assert!(stats["tables"].as_array().unwrap().iter().any(|t| t["name"] == "history"));
+        assert!(stats["indexes"].as_array().unwrap().iter().any(|i| i["table"] == "history"));
+        assert_eq!(stats["pool"]["max_connections"], 8);
+        assert!(stats["history"]["chunks"].is_i64());
+        assert!(stats["wal"]["available"].is_boolean());
+        assert!(stats["checkpointer"]["available"].is_boolean());
+        assert!(stats["activity"]["available"].is_boolean());
+        assert!(stats["orphans"]["artists"]["total"].is_i64());
+        assert!(stats["statements"]["available"].is_boolean());
         Ok(())
     }
 }

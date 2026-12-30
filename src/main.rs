@@ -124,6 +124,7 @@ async fn main() -> Result<()> {
         members: Default::default(),
         chart_cache: Default::default(),
         chart_slots: tokio::sync::Semaphore::new(2),
+        chart_slot_waits: Default::default(),
         roster_gate: Default::default(),
         index_notifications: Default::default(),
         slash_ids: std::sync::RwLock::new(slash_ids),
@@ -212,7 +213,7 @@ async fn telemetry_loop(path: Option<std::path::PathBuf>) {
         every.tick().await;
         telemetry::prune();
         let Some(path) = path.clone() else { continue };
-        match tokio::task::spawn_blocking(move || telemetry::save(&path)).await {
+        match tokio::task::spawn_blocking(move || telemetry::save_if_dirty(&path)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't save telemetry"),
             Err(e) => tracing::warn!(error = %crate::bot::redacted(&e), "telemetry save task failed"),
@@ -285,10 +286,12 @@ fn send_roster_event(
 ) -> Result<()> {
     let mut gate = bot.roster_gate.lock().unwrap();
     if gate.coalescing(guild) {
+        gate.record_coalesced();
         gate.recover_event(guild, &event, received);
         return Ok(());
     }
     let Ok(permit) = capacity.clone().try_acquire_owned() else {
+        gate.record_overflow();
         gate.recover_event(guild, &event, received);
         return Ok(());
     };

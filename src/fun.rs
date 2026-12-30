@@ -213,7 +213,8 @@ impl Bot {
         label.extend(name);
         label.push(crate::bot::count(total, "play"));
         let (title, label) = (ctx.name.clone(), label.join(" · "));
-        let png = tokio::task::spawn_blocking(move || crate::graph::bars(&Heading { kicker, title: &title, label: &label }, &bars)).await??;
+        let parent = tracing::Span::current();
+        let png = tokio::task::spawn_blocking(move || parent.in_scope(|| crate::graph::bars(&Heading { kicker, title: &title, label: &label }, &bars))).await??;
         Ok(picture("growth.png", png, h.tz_note(), note))
     }
 
@@ -403,8 +404,9 @@ impl Bot {
         let bars: Vec<(String, u64)> = (first..=last).step_by(10).map(|d| (format!("{d}s"), u64::from(by_decade.get(&d).copied().unwrap_or(0)))).collect();
         let covered: u32 = rows.iter().map(|r| r.1).sum();
         let (title, label_text) = (ctx.name.clone(), format!("{label} · average year {mean:.0}"));
+        let parent = tracing::Span::current();
         let png = tokio::task::spawn_blocking(move || {
-            crate::graph::bars(&Heading { kicker: "When your music came out", title: &title, label: &label_text }, &bars)
+            parent.in_scope(|| crate::graph::bars(&Heading { kicker: "When your music came out", title: &title, label: &label_text }, &bars))
         })
         .await??;
         let text = format!(
@@ -456,7 +458,8 @@ impl Bot {
         let grid = stats::clock(slice, |t| h.tz.local(t));
         let (day, hour) = (0..7).flat_map(|d| (0..24).map(move |hr| (d, hr))).max_by_key(|&(d, hr)| (grid[d][hr], std::cmp::Reverse((d, hr)))).unwrap_or((0, 0));
         let (title, label) = (ctx.name.clone(), format!("{label} · {} · busiest: {} {hour:02}:00", h.tz.name(), WEEKDAYS[day]));
-        let png = tokio::task::spawn_blocking(move || crate::graph::heatmap(&Heading { kicker: "When you listen", title: &title, label: &label }, &grid)).await??;
+        let parent = tracing::Span::current();
+        let png = tokio::task::spawn_blocking(move || parent.in_scope(|| crate::graph::heatmap(&Heading { kicker: "When you listen", title: &title, label: &label }, &grid))).await??;
         let peak = grid[day][hour];
         let footer = format!("{} · {} at the weekly peak ({:.1}%) · {}", crate::bot::count(slice.len(), "play"),
             crate::bot::count(peak, "play"), percent(peak as f64, slice.len() as f64), h.tz_note());
