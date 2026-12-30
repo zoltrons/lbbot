@@ -61,7 +61,7 @@
     <ul>
       <li>LBbot copies your public ListenBrainz history so it can count plays and make charts.</li>
       <li>The database uses a keyed hash in place of your Discord ID. The bot doesn't save your messages.</li>
-      <li>The bot deletes your ListenBrainz token once it verifies the import.</li>
+      <li>By default, the bot keeps your ListenBrainz token encrypted (bound to your live Discord ID). You can uncheck <strong>Keep token saved</strong> in <code>/login</code> to delete it right after import, or delete it anytime via <code>/privacy</code> (<code>,deletetoken</code>).</li>
       <li><code>/privacy</code> hides you from global rankings, and running it again shows you.</li>
       <li>Run <code>/remove confirm:True</code> or <code>,remove confirm</code> to erase your bot account and its data.</li>
     </ul>
@@ -84,14 +84,15 @@
   <ul>
     <li>A keyed hash of your Discord user ID. The database never holds the ID itself. Without the bot's secret key, someone with a copy of the database can't use the hash to look up your Discord ID.</li>
     <li>Your username on ListenBrainz.</li>
-    <li>Your encrypted ListenBrainz token (see <a href="https://github.com/zoltrons/lbbot/blob/main/SECURITY.md">SECURITY.md</a>) and the pending export ID. The bot deletes both once it verifies the import. If the import fails, it keeps the encrypted token so you can retry with <code>,update</code>. Deleting your account clears the token too.</li>
+    <li>Your encrypted ListenBrainz token (see <a href="https://github.com/zoltrons/lbbot/blob/main/SECURITY.md">SECURITY.md</a>) and the pending export ID. By default the bot keeps your token encrypted (bound to your live Discord ID, which is never stored in Postgres) so <code>,update full</code> and ❤️/💔 feedback work in one click and your commands use your own ListenBrainz rate-limit bucket. During <code>/login</code> you can uncheck <strong>Keep token saved</strong> so the token is deleted right after the initial import verifies; you can also delete your stored token anytime without losing your history via <code>/privacy</code> (or <code>,deletetoken</code>), delete your whole account with <code>/remove</code>, or revoke the token on ListenBrainz. If an import fails, the encrypted token is kept for a retry with <code>,update</code> unless you deleted it while the import ran.</li>
   </ul>
   <p>The bot reports the result in a reply to <code>/login</code>. After 15 minutes it uses a direct message. It keeps your Discord ID in memory just long enough to send that message.</p>
 
   <h3>Your imported history and settings</h3>
   <p>After login, the bot downloads your ListenBrainz history. It saves the following in your account.</p>
   <ul>
-    <li>The time, track and album for each listen. To recognize duplicate plays, the bot also saves playback timing and fingerprints of the submitted artist and title and the latest recording identifiers. The bot uses internal IDs for the track and album and compresses the listens in chunks.</li>
+    <li>The time, track, album and music service (as an internal ID for <code>/sources</code> and Now Playing) for each listen. To recognize duplicate plays, the bot also saves playback timing and fingerprints of the submitted artist and title and the latest recording identifiers. The bot uses internal IDs for the track and album and compresses the listens in chunks.</li>
+    <li>Imported ListenBrainz feedback with the recording ID, score and time.</li>
     <li>How many times you've played each artist, album and track.</li>
     <li>The time of your latest listen and the number of listens stored. The bot also records whether the download finished.</li>
     <li>Your <code>/privacy</code> setting.</li>
@@ -116,14 +117,14 @@
 
   <h2 id="sends">Data sent to other services</h2>
   <ul>
-    <li>The bot sends ListenBrainz your username to read your listens and stats. It uses your token to validate your account and to request, check and download your export. For track metadata it sends track and artist names or MusicBrainz IDs with the operator's token. Popularity lookups send only MusicBrainz IDs.</li>
+    <li>The bot sends ListenBrainz your username to read your listens and stats, and your token to validate your account and to request, check and download your export. Unless you unchecked <strong>Keep token saved</strong> during <code>/login</code>, ListenBrainz API requests during your commands use your own token (falling back to the operator's token if you revoke it); otherwise track metadata lookups use the operator's token. Popularity lookups send only MusicBrainz IDs.</li>
     <li>For covers, artist photos and tags, the bot sends artist, album and track names to MusicBrainz, the Cover Art Archive, Apple Music (including iTunes search) and Tidal. Those requests contain no information about you.</li>
     <li>The bot sends Discord its replies and avatar.</li>
   </ul>
 
   <h2 id="logs">Logs and command timings</h2>
   <p>The bot writes logs to standard output. Whoever runs it decides how long to keep them. For a text command, a log entry has the command name and a short keyed hash of your Discord user ID. It omits the text you typed and the bot's reply. Background jobs log your internal user number. When the avatar changes, the bot logs the selected album and ListenBrainz username. Both are public on ListenBrainz.</p>
-  <p>The operator can use the optional MCP server to read recent log lines and see how long recent commands and requests took. The in-memory records include the same information as the logs, plus command names, request routes and the first words of database queries. The routes use placeholders for IDs, usernames and tokens. A restart clears these records.</p>
+  <p>The operator can use the optional MCP server to read recent log lines and see how long recent commands and requests took. These records include the same information as the logs, plus command names, request routes and the first words of database queries. The routes use placeholders for IDs, usernames and tokens. They are kept for up to 30 days. When the operator sets <code>TELEMETRY_FILE</code>, as the default <code>docker-compose.yml</code> does, they are saved to disk every 5 minutes so a restart keeps them; otherwise a restart clears them.</p>
 
   <h2 id="kept">How long the bot keeps data</h2>
   <p>The bot keeps your account data until you delete it, even if you stop using it. When a server removes the bot, the bot deletes that server's member list and prefix.</p>
@@ -133,7 +134,7 @@
   <p>Run <code>/remove confirm:True</code> or <code>,remove confirm</code>. The bot immediately deletes your account, listening history, play counts and server memberships. It also deletes your token if it still has it. If the bot is linking your account or updating your history, it asks you to try again once that finishes.</p>
   <p>If you log in with another ListenBrainz account, the bot clears the old account's history, crowns and <code>,obscurity</code> score.</p>
   <p><code>/remove</code> leaves the logs in place. Ask the person running the bot to delete them.</p>
-  <p>You can revoke or regenerate your token at <a href="https://listenbrainz.org/settings/">listenbrainz.org/settings</a> to stop the old token working anywhere. Once the bot has verified the import, it deletes its copy of the token and reads only your public listens.</p>
+  <p>You can revoke or regenerate your token at <a href="https://listenbrainz.org/settings/">listenbrainz.org/settings</a> to stop the old token working anywhere. If you unchecked <strong>Keep token saved</strong> during <code>/login</code>, the bot already deleted its copy once your import verified; otherwise revoking it on ListenBrainz immediately stops the bot from using it and falls back to reading your public listens.</p>
   <p>If you add older listens to ListenBrainz and want the bot to download your history again, run <code>/login</code>.</p>
 </article>
 </main>

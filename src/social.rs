@@ -2033,9 +2033,10 @@ mod tests {
         assert!(empty.embed.description.unwrap().contains("No source or player information"));
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn library_limits_and_missing_album_shares() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
@@ -2071,13 +2072,14 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn handlers_crowns_permissions_and_creative_smoke() -> Result<()> {
         use std::sync::Arc;
         use std::time::Instant;
         use crate::lb::{Listen, TrackMetadata};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();

@@ -420,7 +420,7 @@
     <h2>Your account and listening data</h2>
     <ul>
       <li>Open <code>/login</code> and enter your ListenBrainz token in the private form.</li>
-      <li>The bot encrypts your token and deletes it once it verifies the import.</li>
+      <li>By default, the bot keeps your token encrypted (bound to your live Discord ID) so refreshes and ❤️/💔 feedback work in one click. Uncheck <strong>Keep token saved</strong> in <code>/login</code> to delete it right after import, or remove it anytime with <code>/privacy</code> (<code>,deletetoken</code>).</li>
       <li>The database stores a keyed hash of each Discord ID.</li>
       <li>Skips and duplicate scrobbles stay in your history but don't count toward totals, following Last.fm's counting rules.</li>
       <li><code>,privacy</code> hides you from global rankings, and running it again shows you. To delete your bot account and the history it keeps, run <code>,remove confirm</code>.</li>

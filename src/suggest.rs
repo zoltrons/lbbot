@@ -287,9 +287,10 @@ impl Bot {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn autocomplete_answers_before_deadline_when_database_is_busy() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let mut held = Vec::new();

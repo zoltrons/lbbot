@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
+[features]
+db-tests = []
+
 [dependencies]
 anyhow = "1.0.105"
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }

@@ -351,9 +351,10 @@ mod tests {
         assert_eq!(memory_from("Name:\tlbbot\n"), None);
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn owner_commands_that_change_the_account_are_refused() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let mut bot = crate::meta::tests::bot(db, crate::lb::Lb::new(String::new()));
         bot.owner = Some(1);
@@ -365,9 +366,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn needs_the_token_and_lists_tools() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let bot = Arc::new(crate::meta::tests::bot(db, crate::lb::Lb::new(String::new())));

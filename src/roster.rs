@@ -486,9 +486,10 @@ mod tests {
         assert_eq!(gate.ready_snapshot(0, 2, HashSet::from([5])), None);
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn servers_left_while_offline_are_found_by_their_hash() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
         let (live, joined, left, left_member_only, rejoined) = (380, 381, 382, 383, 384);

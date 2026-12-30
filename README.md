@@ -90,10 +90,10 @@ You need Rust and a Postgres database. On macOS, `scripts/dev-db.sh` starts one 
 ```sh
 scripts/dev-db.sh
 DISCORD_TOKEN=... LB_TOKEN=... TOKEN_KEY=... DATABASE_URL=... cargo run
-TEST_DATABASE_URL=postgres://postgres:dev@127.0.0.1:55432/postgres cargo test
+TEST_DATABASE_URL=postgres://postgres:dev@127.0.0.1:55432/postgres cargo test --features db-tests
 ```
 
-The database test is skipped when `TEST_DATABASE_URL` is not set. Point it at a separate database, because the test writes sample data. Tests that call the real ListenBrainz API are ignored by default and run with `cargo test -- --ignored`.
+Database tests are gated behind `--features db-tests` and require `TEST_DATABASE_URL` to be set. Point it at a separate database, because the tests write sample data. Tests that call the real ListenBrainz API are ignored by default and run with `cargo test -- --ignored`.
 
 ### Telemetry and the MCP server
 

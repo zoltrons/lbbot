@@ -294,7 +294,10 @@ impl Ingest {
         let discord_hash = guard.1;
         // Read before `progress` marks the import as running: a token kept now and not at the end was deleted by its
         // owner meanwhile (`Bot::delete_stored_token`), which holds whether the import works or not.
-        let was_kept = self.db.user(user_id).await.is_ok_and(|u| u.keep_token);
+        let (was_kept, initial_encrypted) = match self.db.user(user_id).await {
+            Ok(u) => (u.keep_token, u.lb_token),
+            Err(_) => (false, None),
+        };
         self.progress.lock().unwrap().insert(user_id, (Phase::Requesting, crate::hist::now()));
         let mut retries = 0;
         let result = loop {
@@ -338,7 +341,8 @@ impl Ingest {
         }
         if force
             && matches!(&result, Err(e) if token_refused(e))
-            && let Err(e) = self.db.clear_stored_token(user_id, false).await
+            && let Some(expected_encrypted) = initial_encrypted.as_deref()
+            && let Err(e) = self.db.clear_stored_token_if_matches(user_id, expected_encrypted, false).await
         {
             tracing::warn!(user_id, error = %crate::bot::redacted(e.as_ref()), "couldn't clear revoked token after full rebuild");
         }
@@ -360,7 +364,7 @@ impl Ingest {
         self.progress.lock().unwrap().contains_key(&user_id)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub(crate) fn mark_importing_for_test(&self, user_id: i32, active: bool) {
         let mut p = self.progress.lock().unwrap();
         if active {
@@ -395,10 +399,21 @@ impl Ingest {
         }
         let span = tracing::info_span!("ingest", label = "full_import", mode = ?mode);
         let run = async {
-            if first_attempt && user.export_id.is_none() && user.export_requested_at.is_none()
-                && let Some(total) = self.try_direct_import(&user, verification_budget).await?
+            if !matches!(mode, IndexMode::FullFresh)
+                && first_attempt
+                && user.export_id.is_none()
+                && user.export_requested_at.is_none()
             {
-                return Ok(Some(total));
+                // Record pending import state before direct import so a restart marks it interrupted.
+                self.db.begin_export_request(user_id).await?;
+                match self.try_direct_import(&user, verification_budget).await {
+                    Ok(Some(total)) => return Ok(Some(total)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = self.db.set_export_id(user_id, None).await;
+                        return Err(e);
+                    }
+                }
             }
             let export_deadline = tokio::time::Instant::now() + export_budget;
             let mut pending_id = user.export_id;
@@ -408,7 +423,7 @@ impl Ingest {
                 && first_attempt
                 && user.export_id.is_none()
                 && user.export_requested_at.is_none();
-            let (entries, feedback, verified_boundary) = loop {
+            let (entries, feedback, verified_boundary, _permit) = loop {
                 let (export_id, kind) = match pending_id.take() {
                     Some(id) => (id, ExportKind::Existing),
                     None => {
@@ -441,32 +456,41 @@ impl Ingest {
                     Err(error) => return Err(error),
                 }
             };
-            // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
-            let write_span = tracing::info_span!("phase", label = "import_db_write", entries = entries.len());
-            let total = tracing::Instrument::instrument(async {
-                let mut tx = self.db.begin_import(user_id).await?;
-                let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
-                Db::write_feedback(&mut tx, user_id, &feedback).await?;
-                Db::complete_import(&mut tx, user_id, verified_boundary, crate::db::HISTORY_VERSION).await?;
-                tx.commit().await?;
-                Ok::<i32, anyhow::Error>(total)
-            }, write_span).await?;
+            // Hold the heavy semaphore permit until the final DB write commits.
+            let total = self.commit_import(user_id, entries, feedback.as_deref(), verified_boundary).await?;
+            drop(_permit);
             Ok(Some(total))
         };
         tracing::Instrument::instrument(run, span).await
     }
 
+    async fn commit_import(
+        &self, user_id: i32, entries: Vec<Entry>, feedback: Option<&[ExportFeedback]>, verified_boundary: bool,
+    ) -> Result<i32> {
+        let write_span = tracing::info_span!("phase", label = "import_db_write", entries = entries.len());
+        tracing::Instrument::instrument(async {
+            let mut tx = self.db.begin_import(user_id).await?;
+            let total = i32::try_from(Db::write_listens(&mut tx, user_id, entries, false).await?)?;
+            if let Some(feedback) = feedback {
+                Db::write_feedback(&mut tx, user_id, feedback).await?;
+            }
+            Db::complete_import(&mut tx, user_id, verified_boundary, crate::db::HISTORY_VERSION).await?;
+            tx.commit().await?;
+            Ok::<i32, anyhow::Error>(total)
+        }, write_span).await
+    }
+
     async fn fetch_and_verify_export(
         &self, user: &User, token: &str, export_id: i64, kind: ExportKind,
         export_deadline: tokio::time::Instant, verification_budget: Duration,
-    ) -> Result<(Vec<Entry>, Vec<ExportFeedback>, bool)> {
+    ) -> Result<(Vec<Entry>, Option<Vec<ExportFeedback>>, bool, tokio::sync::SemaphorePermit<'_>)> {
         self.set_phase(user.id, Phase::Preparing);
         tracing::Instrument::instrument(
             self.wait_export(token, export_id, user.id, kind == ExportKind::Created, export_deadline),
             tracing::info_span!("phase", label = "import_wait_export"),
         ).await?;
         self.set_phase(user.id, Phase::Queued);
-        let _permit = self.heavy_waits.acquire(&self.heavy).await?;
+        let permit = self.heavy_waits.acquire(&self.heavy).await?;
         self.set_phase(user.id, Phase::Downloading);
         let archive = tracing::Instrument::instrument(
             tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(token, export_id, user.id)),
@@ -503,7 +527,23 @@ impl Ingest {
             }
             Err(error) => return Err(error),
         };
-        Ok((entries, feedback, verified_boundary))
+        let feedback = if kind == ExportKind::Reused {
+            match tokio::time::timeout(verification_budget, self.lb.all_feedback(&user.lb_name, Prio::Background)).await {
+                Ok(Ok(fresh)) => Some(fresh),
+                Ok(Err(error)) => {
+                    // Clear export_id on any feedback-fetch failure so a retry cannot treat this stale reused export as Existing.
+                    self.db.set_export_id(user.id, None).await?;
+                    return Err(error);
+                }
+                Err(_) => {
+                    self.db.set_export_id(user.id, None).await?;
+                    anyhow::bail!("feedback refresh exceeded its time budget");
+                }
+            }
+        } else {
+            feedback
+        };
+        Ok((entries, feedback, verified_boundary, permit))
     }
 
     /// Imports small accounts (≤ `DIRECT_IMPORT_LIMIT` listens) directly via `/listens` + `/get-feedback` instead of
@@ -535,7 +575,9 @@ impl Ingest {
             };
             entries.sort_by_key(|e| e.ts);
             let feedback = match tokio::time::timeout_at(deadline, self.lb.all_feedback(&user.lb_name, Prio::Background)).await {
-                Ok(res) => res?,
+                Ok(Ok(fb)) => fb,
+                Ok(Err(e)) if e.is::<crate::lb::FeedbackIncomplete>() => return Ok(None),
+                Ok(Err(e)) => return Err(e),
                 Err(_) => return Ok(None),
             };
             self.set_phase(user.id, Phase::Verifying);
@@ -551,15 +593,7 @@ impl Ingest {
                     Err(_) => return Ok(None),
                 }
             };
-            let write_span = tracing::info_span!("phase", label = "import_db_write", entries = entries.len());
-            let total = tracing::Instrument::instrument(async {
-                let mut tx = self.db.begin_import(user.id).await?;
-                let total = i32::try_from(Db::write_listens(&mut tx, user.id, entries, false).await?)?;
-                Db::write_feedback(&mut tx, user.id, &feedback).await?;
-                Db::complete_import(&mut tx, user.id, verified_boundary, crate::db::HISTORY_VERSION).await?;
-                tx.commit().await?;
-                Ok::<i32, anyhow::Error>(total)
-            }, write_span).await?;
+            let total = self.commit_import(user.id, entries, Some(&feedback), verified_boundary).await?;
             Ok(Some(total))
         };
         tracing::Instrument::instrument(run, direct_span).await
@@ -691,7 +725,7 @@ impl Ingest {
         if from > 0 || user.stored_rows() == recent.len() as i64 {
             let mut stored = self.db.raw_since(user.id, from).await?;
             let key = |e: &Entry| (e.ts, e.track, e.album, e.artist, e.recording, e.started_before,
-                e.half_length, e.heard, e.uncounted == Some(crate::history::Uncounted::Skip));
+                e.half_length, e.heard, e.service, e.uncounted == Some(crate::history::Uncounted::Skip));
             stored.sort_by_key(key);
             recent.sort_by_key(key);
             if stored.iter().map(key).eq(recent.iter().map(key))
@@ -965,7 +999,7 @@ impl Ingest {
 
     async fn import_archive(
         &self, archive: std::fs::File,
-    ) -> Result<(Vec<Entry>, Vec<ExportFeedback>)> {
+    ) -> Result<(Vec<Entry>, Option<Vec<ExportFeedback>>)> {
         let (sender, mut receiver) = mpsc::channel::<Vec<Listen>>(2);
         let reader = tokio::task::spawn_blocking(move || read_export(archive, sender));
         let mut entries = Vec::new();
@@ -973,7 +1007,14 @@ impl Ingest {
             entries.extend(self.db.intern(&batch).await?);
         }
         let feedback = match reader.await? {
-            Ok(extras) => extras,
+            Ok(extras) => Some(extras),
+            Err(error) if error.is::<crate::lb::FeedbackIncomplete>() => {
+                tracing::warn!(
+                    error = %crate::bot::redacted(error.as_ref()),
+                    "export feedback.jsonl incomplete or malformed; preserving existing stored feedback"
+                );
+                None
+            }
             Err(error) => {
                 use std::io::{Error as IoError, ErrorKind};
                 use zip::result::ZipError;
@@ -1109,7 +1150,7 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
 }
 
 impl Ingest {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     async fn refresh_users(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize) {
         let (completed, added, _, _) = self.refresh_users_with_stats(users, check_edits).await;
         (completed, added)
@@ -1299,15 +1340,18 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
             let bytes = (&mut reader).take(65_537).read_until(b'\n', &mut line)?;
             if bytes == 0 { break; }
             extra_bytes += bytes as u64;
-            if bytes > 65_536 || extra_bytes > MAX_EXTRA_BYTES { break; }
+            if bytes > 65_536 || extra_bytes > MAX_EXTRA_BYTES {
+                return Err(anyhow::anyhow!("feedback.jsonl exceeds import limits").context(crate::lb::FeedbackIncomplete));
+            }
             if line.iter().all(u8::is_ascii_whitespace) { continue; }
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
-                let score = v["score"].as_i64().unwrap_or(0);
-                if (score == 1 || score == -1)
-                    && let Some(rec) = crate::names::uuid(&v["recording_mbid"])
-                {
-                    feedback.push((rec, score as i16, v["created"].as_i64().unwrap_or(0)));
-                }
+            let v: serde_json::Value = serde_json::from_slice(&line)
+                .with_context(|| "malformed JSON in feedback.jsonl")
+                .map_err(|e| e.context(crate::lb::FeedbackIncomplete))?;
+            let score = v["score"].as_i64().unwrap_or(0);
+            if (score == 1 || score == -1)
+                && let Some(rec) = crate::names::uuid(&v["recording_mbid"])
+            {
+                feedback.push((rec, score as i16, v["created"].as_i64().unwrap_or(0)));
             }
         }
     }
@@ -1403,10 +1447,11 @@ mod tests {
         assert_eq!(super::secs_until_refresh(day + 20 * 3600), 10 * 3600);
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn scheduled_refresh_can_finish_other_accounts_while_one_response_waits() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let one = db.upsert_user(354, "scheduled-one", "token").await?;
         let two = db.upsert_user(355, "scheduled-two", "token").await?;
@@ -1467,9 +1512,10 @@ mod tests {
         assert_eq!(super::finish_refreshes(updates).await, (7, 6_003));
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn scheduled_refresh_stops_on_persistent_http_503() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let (addr, server) = crate::lb::tests::fake_lb(&[(503, 25, r#"{"error":"unavailable"}"#); 30]).await;
         let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
         let result = outage_refresh(&url, lb, 370).await;
@@ -1478,9 +1524,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn scheduled_refresh_stops_on_persistent_bot_check_html() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let (addr, server) = crate::lb::tests::fake_lb(&[(200, 25, "<html>bot check</html>"); 30]).await;
         let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
         let result = outage_refresh(&url, lb, 901).await;
@@ -1489,9 +1536,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn scheduled_refresh_stops_on_cold_connection_refusals() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         drop(listener);
@@ -1499,11 +1547,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn scheduled_refresh_stops_on_cold_connections_closing_without_headers() -> anyhow::Result<()> {
         use tokio::io::AsyncReadExt;
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
@@ -1517,11 +1566,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn scheduled_refresh_stops_when_connections_close_without_a_response() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
@@ -1547,6 +1597,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     async fn outage_refresh(url: &str, lb: super::Lb, first_discord: i64) -> anyhow::Result<(usize, usize)> {
         let db = crate::db::connect(url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let mut users = Vec::new();
@@ -1563,9 +1614,10 @@ mod tests {
         Ok(result)
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_later_page_error_keeps_complete_seconds_and_reports_the_error() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(395, "failed-page-checkpoint", "token").await?;
         db.finish_index(id).await?;
@@ -1598,10 +1650,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn timed_out_refresh_saves_complete_seconds_and_resumes() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(367, "refresh-checkpoint", "token").await?;
         db.finish_index(id).await?;
@@ -1651,6 +1704,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn automatic_refreshes_release_the_account_after_a_slow_fetch() -> anyhow::Result<()> {
         let (command, scheduled) = tokio::join!(
@@ -1661,9 +1715,10 @@ mod tests {
         scheduled
     }
 
+    #[cfg(feature = "db-tests")]
     async fn slow_refresh_releases_account(discord: i64, prio: super::Prio) -> anyhow::Result<()> {
         use tokio::io::AsyncReadExt;
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let (lb_timeout, cmd_limit, bg_limit) = match prio {
             // Outside a quick pass, `refresh_for_command` waits 2s, so the command fetch must stay open past 2s.
@@ -1706,9 +1761,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn morning_refresh_replaces_a_deleted_listen_even_with_unchanged_total() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(91372, "morning-edit", "tok").await?;
         db.store(id, db.intern(&[listen(100, 1), listen(200, 2)]).await?, true).await?;
@@ -1737,10 +1793,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn kept_token_survives_import_and_powers_full_export_rebuild() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user_opt(91371, "full-export-user", "secret-tok", true).await?;
         db.store(id, db.intern(&[listen(50, 1)]).await?, true).await?;
@@ -1791,9 +1848,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_token_deleted_during_an_import_goes_even_when_the_import_fails() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user_opt(91374, "deleted-token", "tok", true).await?;
         for (indexed, keep, deleted) in [(true, true, true), (false, true, true), (true, true, false), (false, false, false)] {
@@ -1828,9 +1886,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn recent_edit_keeps_every_row_in_the_cut_second() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(91373, "cut-second", "tok").await?;
         let mut all = vec![listen(100, 1), listen(100, 2)];
@@ -1853,9 +1912,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn edited_recent_history_and_dormant_accounts() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(91370, "edited-recent", "tok").await?;
         db.store(id, db.intern(&[listen(100, 1), listen(200, 2)]).await?, true).await?;
@@ -1881,9 +1941,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn commands_do_not_wait_for_a_running_full_import() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(91375, "rebuild-wait", "tok").await?;
         db.finish_index(id).await?;
@@ -1898,9 +1959,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn repeated_refresh_reuses_recent_data_but_explicit_sync_checks_counts() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         const ZERO: &str = r#"{"payload":{"count":0}}"#;
         const EMPTY: &str = r#"{"payload":{"listens":[]}}"#;
         let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, EMPTY), (200, 19, ZERO), (200, 18, EMPTY), (200, 17, ZERO)]).await;
@@ -1928,7 +1990,9 @@ mod tests {
         let (entries, feedback) = ingest.import_archive(std::fs::File::open(zip)?).await?;
         let mut tx = db.begin_import(id).await?;
         crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
-        crate::db::Db::write_feedback(&mut tx, id, &feedback).await?;
+        if let Some(feedback) = feedback {
+            crate::db::Db::write_feedback(&mut tx, id, &feedback).await?;
+        }
         tx.commit().await?;
         let user = db.user(id).await?;
         println!("rows {} counted {} skipped {} duplicates {}", user.stored_rows(), user.listens, user.skipped, user.duplicates);
@@ -1936,10 +2000,13 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     type Server = tokio::task::JoinHandle<Vec<(tokio::time::Instant, String)>>;
+    #[cfg(feature = "db-tests")]
     type Task = tokio::task::JoinHandle<anyhow::Result<Option<i32>>>;
 
     /// An account waiting on export 42, its import running with retries `delay` apart, against a fake ListenBrainz.
+    #[cfg(feature = "db-tests")]
     async fn retrying_import(
         url: &str, responses: &'static [(u16, u32, &'static str)], discord_id: i64, delay: std::time::Duration,
     ) -> anyhow::Result<(crate::db::Db, std::sync::Arc<super::Ingest>, i32, i64, Server, Task)> {
@@ -1959,6 +2026,7 @@ mod tests {
     }
 
     /// The claim the first failed attempt frees for its wait, as `/login` or `/remove` would take it.
+    #[cfg(feature = "db-tests")]
     async fn take_freed_claim(ingest: &std::sync::Arc<super::Ingest>, hash: i64) -> super::BusyGuard {
         let take = async {
             loop {
@@ -1970,12 +2038,14 @@ mod tests {
     }
 
     /// The export expired (worth another try); the retry finds the token revoked (not worth one).
+    #[cfg(feature = "db-tests")]
     const EXPIRED_THEN_REVOKED: &[(u16, u32, &str)] =
         &[(200, 20, r#"{"export_id":42,"status":"completed","available_until":"2000-01-01T00:00:00Z"}"#), (401, 20, r#"{"error":"invalid token"}"#)];
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn failed_export_stops_without_creating_another_export() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let failed = &[(200, 20, r#"{"export_id":42,"status":"failed"}"#)];
         let (db, ingest, id, _, server, task) = retrying_import(&url, failed, 91381, std::time::Duration::ZERO).await?;
         let error = task.await?.unwrap_err();
@@ -1987,9 +2057,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn failed_import_is_retried_until_listenbrainz_refuses_the_token() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let (db, ingest, id, _, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 91382, std::time::Duration::ZERO).await?;
         let error = task.await?.unwrap_err();
         assert!(super::failure_reason(&error).unwrap().contains("accept your token"));
@@ -2000,9 +2071,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn retry_waits_for_whoever_holds_the_claim() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         // A wait long enough that the test surely takes the claim first, even on a loaded machine.
         let (db, ingest, id, hash, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 91383, std::time::Duration::from_millis(200)).await?;
         let held = take_freed_claim(&ingest, hash).await;
@@ -2018,9 +2090,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn deleting_the_account_ends_the_retry_wait() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let expired = &[(200, 20, r#"{"export_id":42,"status":"completed","available_until":"2000-01-01T00:00:00Z"}"#)];
         let (db, ingest, id, hash, server, task) = retrying_import(&url, expired, 91384, std::time::Duration::from_secs(600)).await?;
         // `/remove` during the 10-minute wait: the claim is free, and the import stops without telling anyone.
@@ -2041,9 +2114,10 @@ mod tests {
         assert!(super::failure_reason(&anyhow::anyhow!("bug")).is_none());
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn index_does_not_page_when_export_fails() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let (addr, server) = crate::lb::tests::fake_lb(&[
             (200, 20, r#"{"payload":{"count":20000}}"#),
             (404, 20, "{}"),
@@ -2060,9 +2134,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn small_account_imports_directly_without_queuing_export() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let rec = "5da64f24-f9a1-4800-aaee-000000000911";
         let listens: &'static str = Box::leak(serde_json::json!({
             "payload": {"listens": [
@@ -2094,9 +2169,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn broken_reused_export_requests_a_fresh_export_on_retry() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let created = jiff::Timestamp::now().to_string();
         let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let list: &'static str = Box::leak(serde_json::json!([{
@@ -2137,11 +2213,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn stale_reused_export_skips_paging_and_requests_fresh_export_immediately() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(112, "stale-reuse", "token").await?;
         let created = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 10)).to_string();
@@ -2194,11 +2271,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn older_reused_export_catches_up_without_creating_new_export() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(113, "older-reuse-ok", "token").await?;
         let created = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 10)).to_string();
@@ -2228,6 +2306,7 @@ mod tests {
                 ("GET /1/user/older-reuse-ok/listen-count ", "application/json", br#"{"payload":{"count":10002}}"#.to_vec()),
                 ("GET /1/user/older-reuse-ok/listens?count=1000&min_ts=600059 ", "application/json", catchup),
                 ("GET /1/user/older-reuse-ok/listen-count ", "application/json", br#"{"payload":{"count":10002}}"#.to_vec()),
+                ("GET /1/feedback/user/older-reuse-ok/get-feedback?count=100&offset=0 ", "application/json", br#"{"feedback":[],"total_count":0}"#.to_vec()),
             ];
             for (expected, mime, body) in replies {
                 let (mut socket, _) = listener.accept().await?;
@@ -2254,11 +2333,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn full_update_reuses_unexpired_export_while_fresh_requests_new_export() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user_opt(114, "full-vs-fresh", "token", true).await?;
         db.finish_index(id).await?;
@@ -2290,8 +2370,8 @@ mod tests {
                 ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/user/full-vs-fresh/listens?count=1000&min_ts=600059 ", 200, "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
                 ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
-                // 2) index_full(..., fresh = true): skips completed export #55 and calls POST /1/export/.
-                ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                ("GET /1/feedback/user/full-vs-fresh/get-feedback?count=100&offset=0 ", 200, "application/json", br#"{"feedback":[],"total_count":0}"#.to_vec()),
+                // 2) index_full(..., fresh = true): bypasses direct import and completed export #55, calling POST /1/export/.
                 ("GET /1/export/list ", 200, "application/json", list),
                 ("POST /1/export/ ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
                 ("GET /1/export/list ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
@@ -2328,11 +2408,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn reused_export_with_drastic_excess_falls_back_to_fresh_export() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user_opt(115, "excess-reuse", "token", true).await?;
         db.finish_index(id).await?;
@@ -2392,9 +2473,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn direct_import_falls_back_to_export_on_paging_limit() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let saturated: &'static str = Box::leak(serde_json::json!({
             "payload": {"listens": (0..crate::lb::PAGE).map(|i| serde_json::json!({
                 "listened_at": 100, "recording_msid": format!("m{i}"),
@@ -2424,11 +2506,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn export_lookup_timeout_keeps_the_request_timestamp() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(412, "export-lookup-deadline", "token").await?;
@@ -2459,11 +2542,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn export_status_wait_respects_the_deadline_and_keeps_the_saved_job() -> anyhow::Result<()> {
         use tokio::io::AsyncReadExt;
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(413, "poll-deadline", "token").await?;
@@ -2490,11 +2574,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_corrupt_export_is_forgotten_without_losing_the_token() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(414, "corrupt-export", "token").await?;
         db.set_export_id(id, Some(42)).await?;
@@ -2526,11 +2611,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn verification_timeout_rolls_back_then_the_same_export_resumes() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let database = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = database.upsert_user(401, "resumed-export", "token").await?;
         database.store(id, Vec::new(), true).await?;
@@ -2607,9 +2693,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn verified_export_boundary_does_not_block_newer_listens() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(403, "verified-edge", "token").await?;
         let saved = vec![listen(100, 1); PAGE];
@@ -2641,9 +2728,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_completed_job_with_a_missing_archive_is_retried_then_forgotten() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(404, "missing-archive", "token").await?;
         db.set_export_id(id, Some(42)).await?;
@@ -2741,6 +2829,62 @@ mod tests {
     }
 
     #[test]
+    fn read_export_rejects_malformed_or_oversized_feedback() {
+        let make_zip = |fb: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file("listens/2025/01.jsonl", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(br#"{"listened_at":100.0,"track_metadata":{"artist_name":"A","track_name":"T"}}"#).unwrap();
+            zip.start_file("feedback.jsonl", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(fb.as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let malformed = make_zip("{\"recording_mbid\":\"5da64f24-f9a1-4800-aaee-000000000901\",\"score\":1}\n{not json\n");
+        let err = super::read_export(std::io::Cursor::new(malformed), tx).unwrap_err();
+        assert!(err.is::<crate::lb::FeedbackIncomplete>(), "malformed feedback must return FeedbackIncomplete: {err:#}");
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let oversized = make_zip(&"a".repeat(70_000));
+        let err = super::read_export(std::io::Cursor::new(oversized), tx).unwrap_err();
+        assert!(err.is::<crate::lb::FeedbackIncomplete>(), "oversized feedback line must return FeedbackIncomplete: {err:#}");
+    }
+
+    #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn check_recent_detects_music_service_change() -> anyhow::Result<()> {
+        let url = crate::db::test_database_url();
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(91401, "service-sync-user", "tok").await?;
+        let make = |svc: &'static str| Listen {
+            listened_at: 1_700_000_000.0,
+            recording_msid: Some("m-svc".into()),
+            track_metadata: TrackMetadata {
+                artist_name: "A".into(),
+                track_name: "T".into(),
+                service: Some(std::borrow::Cow::Borrowed(svc)),
+                ..Default::default()
+            },
+        };
+        let entries = db.intern(&[make("spotify")]).await?;
+        let initial_service = entries[0].service;
+        let mut tx = db.begin_import(id).await?;
+        crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
+        crate::db::Db::complete_import(&mut tx, id, false, crate::db::HISTORY_VERSION).await?;
+        tx.commit().await?;
+
+        let user = db.user(id).await?;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
+        let status = ingest.check_recent(&user, 1, vec![make("navidrome")]).await?;
+        assert_eq!(status, Some(super::SyncStatus::Reconciled));
+        let updated = db.raw_since(id, 0).await?;
+        assert_eq!(updated.len(), 1);
+        assert_ne!(updated[0].service, initial_service);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[test]
     fn drastic_drift_detects_major_history_changes_without_tripping_on_counter_lag() {
         assert_eq!(super::drastic_drift(1000, 1005), None);
         assert_eq!(super::drastic_drift(1000, 990), None);
@@ -2752,9 +2896,10 @@ mod tests {
         assert_eq!(super::drastic_drift(100_000, 98_500), Some(1_500), "1.5% downward drift on a 100k account");
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn drastic_drift_flags_reexport_and_warns_tokenless_users() -> anyhow::Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(91399, "drifted-user", "tok").await?;
         db.finish_index(id).await?;

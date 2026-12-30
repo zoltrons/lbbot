@@ -1331,7 +1331,7 @@ impl Bot {
         let prefix = self.prefix(guild);
         use tracing::Instrument as _;
         async {
-            let out = self.run_text(&ctx, &prefix, cmd).await;
+            let out = self.run_text_with_member_tracking(&ctx, &prefix, cmd, false).await;
             let bytes: usize = out.files.iter().map(|f| f.file.len()).sum();
             let sent = crate::card::send_with_overflow::<twilight_model::channel::Message>(
                 &self.http,
@@ -1379,6 +1379,10 @@ impl Bot {
     }
 
     async fn run_text(&self, ctx: &Ctx, prefix: &str, cmd: Cmd) -> Out {
+        self.run_text_with_member_tracking(ctx, prefix, cmd, true).await
+    }
+
+    async fn run_text_with_member_tracking(&self, ctx: &Ctx, prefix: &str, cmd: Cmd, remember_member: bool) -> Out {
         match cmd {
             Cmd::Login => match self.db().user_by_discord(ctx.discord_id).await {
                 Ok(user) => login_card(ctx.discord_id, user.as_ref()),
@@ -1391,11 +1395,11 @@ impl Bot {
             Cmd::CrownSettings { .. } if ctx.guild.is_none() => reply("This command only works in servers.").into(),
             Cmd::CrownSettings { .. } => reply(format!("Use {} to view or change crown settings (needs Manage Server).", self.cmd_mention("admin crownsettings"))).into(),
             Cmd::FeaturedBlock => self.featured_block(ctx).await.unwrap_or_else(error_reply).into(),
-            cmd => self.run(ctx, cmd).await.unwrap_or_else(failed),
+            cmd => self.run_with_member_tracking(ctx, cmd, remember_member).await.unwrap_or_else(failed),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     async fn on_interaction(&self, i: &Interaction, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
         self.on_interaction_with_colors(i, sender, received, login_guard, &HashMap::new()).await
     }
@@ -1684,21 +1688,22 @@ impl Bot {
                 Ok::<_, anyhow::Error>(())
             }
         };
+        let expected_encrypted = user.lb_token.as_deref().unwrap_or_default();
         match self.ingest.lb.submit_feedback(&token, recording, new_score).await {
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(user_id = user.id, "clearing revoked ListenBrainz user token after 401 on feedback");
                 let defer = self.ingest.is_importing(user.id);
-                if let Err(e) = self.db().clear_stored_token(user.id, defer).await {
+                if let Err(e) = self.db().clear_stored_token_if_matches(user.id, expected_encrypted, defer).await {
                     tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't clear revoked user token");
                 } else if defer && !self.ingest.is_importing(user.id) {
-                    let _ = self.db().clear_stored_token(user.id, false).await;
+                    let _ = self.db().clear_stored_token_if_matches(user.id, expected_encrypted, false).await;
                 }
                 return send_ephemeral(&token_needed_for_feedback(true)).await;
             }
             Err(e) => return send_ephemeral(&failed(e)).await,
         }
-        if let Err(e) = self.db().set_feedback(user.id, recording, i16::from(new_score), crate::hist::now()).await {
+        if let Err(e) = self.db().set_feedback(user.id, &user.lb_name, recording, i16::from(new_score), crate::hist::now()).await {
             tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't cache submitted feedback");
         }
         if is_own_card {
@@ -2194,8 +2199,13 @@ impl Bot {
     }
 
     async fn run(&self, ctx: &Ctx, cmd: Cmd) -> Result<Out> {
+        self.run_with_member_tracking(ctx, cmd, true).await
+    }
+
+    async fn run_with_member_tracking(&self, ctx: &Ctx, cmd: Cmd, remember_member: bool) -> Result<Out> {
         let caller = self.db().user_by_discord(ctx.discord_id).await?;
-        if let (Some(_), Some(g)) = (&caller, ctx.guild)
+        if remember_member
+            && let (Some(_), Some(g)) = (&caller, ctx.guild)
             && !matches!(cmd, Cmd::Remove { .. })
         {
             self.remember_member(ctx, g).await?;
@@ -2207,29 +2217,31 @@ impl Bot {
             self.resume_import(ctx, user);
         }
         let user_token = match caller.as_ref() {
-            Some(user) if user.keep_token && user.lb_token.is_some() => {
-                match self.db().token_for_discord(user, ctx.discord_id) {
-                    Ok(tok) => tok,
+            Some(user) if user.keep_token => match user.lb_token.as_deref() {
+                Some(enc) => match self.db().token_for_discord(user, ctx.discord_id) {
+                    Ok(Some(tok)) => Some((tok, enc.to_owned())),
+                    Ok(None) => None,
                     Err(e) => {
                         tracing::warn!(user_id = user.id, error = %redacted(e.as_ref()), "couldn't decrypt stored user token");
                         None
                     }
-                }
-            }
+                },
+                None => None,
+            },
             _ => None,
         };
         let caller_id = caller.as_ref().map(|u| u.id);
         let fut = Box::pin(self.run_inner(ctx, caller, cmd));
         match user_token {
-            Some(tok) => {
+            Some((tok, expected_encrypted)) => {
                 let (out, rejected) = crate::lb::with_user_token(tok, fut).await;
                 if rejected && let Some(uid) = caller_id {
                     tracing::info!(user_id = uid, "clearing revoked ListenBrainz user token after 401");
                     let defer = self.ingest.is_importing(uid);
-                    if let Err(e) = self.db().clear_stored_token(uid, defer).await {
+                    if let Err(e) = self.db().clear_stored_token_if_matches(uid, &expected_encrypted, defer).await {
                         tracing::warn!(user_id = uid, error = %redacted(e.as_ref()), "couldn't clear revoked user token");
                     } else if defer && !self.ingest.is_importing(uid) {
-                        let _ = self.db().clear_stored_token(uid, false).await;
+                        let _ = self.db().clear_stored_token_if_matches(uid, &expected_encrypted, false).await;
                     }
                 }
                 out
@@ -2719,12 +2731,17 @@ impl Bot {
                 return ReexportPlan::AlreadyRunning(format!("Still downloading your history. We'll message you when it's ready.{status}"));
             };
             let guard = self.ingest.claim(user.discord_hash);
+            let mode = if fresh { IndexMode::FullFresh } else { IndexMode::Initial };
             let message = if guard.is_some() {
-                format!("Restarted your download! You'll get a {delivery} when it's ready.")
+                if fresh {
+                    format!("Asked ListenBrainz for a fresh copy of your history. You'll get a {delivery} when it's ready.")
+                } else {
+                    format!("Restarted your download! You'll get a {delivery} when it's ready.")
+                }
             } else {
                 format!("Downloading your history now. You'll get a {delivery} when it's ready.{status}")
             };
-            return ReexportPlan::Ready { message, guard, notification, mode: IndexMode::Initial };
+            return ReexportPlan::Ready { message, guard, notification, mode };
         }
         if user.lb_token.is_none() {
             return ReexportPlan::NeedsToken;
@@ -3881,15 +3898,17 @@ fn update_np_card_feedback(components: &mut [Component], owner: i64, recording: 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(feature = "db-tests")]
     use std::time::Duration;
 
     use super::*;
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn slash_reply_uses_one_callback_when_quick_and_defers_when_slow() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         // Each case: whether the card is late, and the requests Discord must see (path, interaction response type).
@@ -3952,11 +3971,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn update_during_login_keeps_the_original_notification() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4000,12 +4020,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn update_import_notifies_the_caller_on_success_and_failure() -> Result<()> {
         use std::io::Write;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         for (success, already_running, delivery_allowed) in [(true, false, true), (false, false, true), (true, true, true), (false, true, true), (true, false, false)] {
@@ -4093,9 +4114,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn mapped_current_listen_does_not_hide_unresolved_legacy_counts() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(9012, "legacy-counts-regression", "token").await?;
@@ -4124,9 +4146,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn playing_now_resolves_multi_recording_tracks_and_ambiguous_namesakes() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();
@@ -4290,9 +4313,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn artistpace_prefers_the_complete_numeric_artist_name() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(409, "numeric-artist-pace", "token").await?;
@@ -4311,12 +4335,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn small_filtered_chart_does_not_fetch_a_second_metadata_batch() -> Result<()> {
         use crate::lb::{Listen, TrackMetadata};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 376, guild: None, name: "Filtered chart".into() };
         let id = db.upsert_user(ctx.discord_id, "filtered-chart-test", "token").await?;
@@ -4349,11 +4374,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn filtered_chart_renders_when_only_rank_201_matches() -> Result<()> {
         use crate::lb::{Listen, TrackMetadata};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 92376, guild: None, name: "Deep chart".into() };
         let id = db.upsert_user(ctx.discord_id, "deep-chart-test", "token").await?;
@@ -4383,11 +4409,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn empty_weekly_chart_waits_for_the_current_refresh() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 397, guild: None, name: "Weekly chart".into() };
@@ -4424,12 +4451,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn chart_labels_saved_history_when_refresh_is_pending() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use crate::lb::{Listen, TrackMetadata};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 91377, guild: None, name: "Saved chart".into() };
         let id = db.upsert_user(ctx.discord_id, "saved-chart", "token").await?;
@@ -4472,12 +4500,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_short_chart_renders_even_when_recording_metadata_times_out() -> Result<()> {
         use anyhow::Context as _;
         use crate::lb::{Listen, TrackMetadata};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 396, guild: None, name: "Short chart".into() };
@@ -4521,6 +4550,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     pub(crate) async fn reply_after(
         listener: tokio::net::TcpListener,
         action: impl std::future::Future<Output = Result<()>>,
@@ -4540,9 +4570,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn an_import_cut_off_by_a_restart_goes_on_at_the_next_command() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4576,9 +4607,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn removal_cannot_succeed_after_gateway_reserves_login() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4627,11 +4659,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn save_token_updates_in_place_without_resetting_indexed_history() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let owner_id = 9157_i64;
@@ -4679,11 +4712,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn server_ranking_reads_members_after_artwork() -> Result<()> {
         use crate::lb::{Listen, TrackMetadata};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -5104,10 +5138,11 @@ pub(crate) mod tests {
     }
 
     /// Presses go through `on_interaction` against a fake Discord.
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn only_the_person_who_ran_a_command_can_press_its_buttons() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let mut bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -5304,9 +5339,10 @@ pub(crate) mod tests {
         assert!(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: None }.requires_account());
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn dm_text_commands_reply_appropriately() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let bot = crate::meta::tests::bot(db, crate::lb::Lb::new(String::new()));
@@ -5470,11 +5506,12 @@ pub(crate) mod tests {
         assert_eq!(Out::from(reply("hi")).with_reexport(42, true, &unindexed).reexport_owner, None);
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn reexport_buttons_handle_tokenless_modal_and_direct_reexport() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let owner_id = 9155_i64;
@@ -5626,12 +5663,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn normal_update_auto_backfills_from_existing_export_when_history_version_is_old() -> Result<()> {
         use std::io::Write;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let owner_id = 9156_i64;
@@ -5775,10 +5813,11 @@ pub(crate) mod tests {
     /// Real cards for the preview: stores `LB_USER`'s public listens of the last `LB_DAYS` days (default rob, 120)
     /// and runs the text commands against them. Writes target/cards-live.json and the attached pictures to
     /// target/card-live/, which `card_preview` draws. `TEST_DATABASE_URL=… cargo test -- --ignored live_cards`
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     #[ignore = "real ListenBrainz data"]
     async fn live_cards() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         crate::draw::fonts();
         let name = std::env::var("LB_USER").unwrap_or_else(|_| "rob".into());
@@ -5919,9 +5958,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn recording_links_falls_back_to_musicbrainz_when_listenbrainz_returns_empty() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;

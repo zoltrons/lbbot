@@ -502,12 +502,15 @@ mod tests {
         assert!(!out.contains("SENTINEL"), "{out}");
         assert!(out.contains("path=webhooks/{id}/{token}") && out.contains("permitted"), "{out}");
     }
+    #[cfg(feature = "db-tests")]
     use std::time::{Duration, Instant};
+    #[cfg(feature = "db-tests")]
     use twilight_model::{gateway::payload::incoming::GuildDelete, id::Id};
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn slow_roster_write_does_not_hold_another_guild() -> Result<()> {
-        let Ok(url) = env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = db::connect(&url, Arc::new(crypto::test_crypto())).await?;
         let bot = Arc::new(meta::tests::bot(db.clone(), lb::Lb::new(String::new())));
         let slow = 356;
@@ -557,9 +560,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn pending_repair_claims_the_next_free_worker() -> Result<()> {
-        let Ok(url) = env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = db::connect(&url, Arc::new(crypto::test_crypto())).await?;
         let bot = Arc::new(meta::tests::bot(db.clone(), lb::Lb::new(String::new())));
         let running = [370, 371, 372, 373];

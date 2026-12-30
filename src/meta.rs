@@ -487,6 +487,7 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    #[cfg(feature = "db-tests")]
     use crate::lb::{Listen, TrackMetadata};
 
     #[test]
@@ -498,6 +499,7 @@ pub(crate) mod tests {
         assert!(matches_artist(&serde_json::json!({"artist_mbids": [id.to_ascii_uppercase()]}), Some(id)));
     }
 
+    #[cfg(feature = "db-tests")]
     fn leak(s: String) -> &'static str {
         Box::leak(s.into_boxed_str())
     }
@@ -533,9 +535,10 @@ pub(crate) mod tests {
 
     /// Two artists can share a name (and so a stored id). A card for a playing track finds its artist by that
     /// track first; the id stored for the name is for a typed name, or when the track doesn't match.
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn card_prefers_the_playing_track_over_the_name() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let artist = format!("Namesake {}", std::process::id());
@@ -615,10 +618,11 @@ pub(crate) mod tests {
 
     /// Needs Postgres. The first call looks names up and fetches facts once; after that everything comes from the
     /// database or the cache, with no requests.
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn invalid_artist_lookup_names_do_not_consume_the_budget() -> Result<()> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let user = db.upsert_user(408, "artist-lookup-budget", "token").await?;
         let prefix = format!("Artist Lookup {}", std::process::id());
@@ -653,9 +657,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn long_names_and_rejected_matches_do_not_starve_valid_tracks() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let artist = format!("Lookup budget {}", std::process::id());
         let candidates: Vec<_> = (0..202).map(|i| Listen {
@@ -682,9 +687,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn rejected_artist_ids_leave_room_for_later_tracks() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let artist = format!("Rejected IDs {}", std::process::id());
@@ -718,9 +724,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn looks_up_once_then_reads_what_it_stored() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         // A new name on every run: the name tables keep what earlier runs stored.
@@ -786,9 +793,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn popularity_refresh_propagates_error_when_chunk_has_uncached_ids() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let (recheck_id, fresh_id) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
         let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
@@ -808,9 +816,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn save_found_deduplicates_shared_artists() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let artist = format!("DedupeArtist {}", std::process::id());
         let entries = db.intern(&[

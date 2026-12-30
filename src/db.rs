@@ -737,6 +737,19 @@ impl Db {
         Ok(rows > 0)
     }
 
+    /// Drops the user's stored LB token only if the stored ciphertext still equals `expected_encrypted`,
+    /// so a delayed 401 for an older token cannot wipe a newly saved or re-linked token.
+    pub async fn clear_stored_token_if_matches(&self, user_id: i32, expected_encrypted: &[u8], defer: bool) -> Result<bool> {
+        let rows = if defer {
+            sqlx::query("UPDATE users SET keep_token = FALSE WHERE id = $1 AND lb_token = $2 AND keep_token")
+                .bind(user_id).bind(expected_encrypted).execute(&self.0).await?.rows_affected()
+        } else {
+            sqlx::query("UPDATE users SET lb_token = NULL, keep_token = FALSE WHERE id = $1 AND lb_token = $2")
+                .bind(user_id).bind(expected_encrypted).execute(&self.0).await?.rows_affected()
+        };
+        Ok(rows > 0)
+    }
+
     /// Deletes a token whose `keep_token` was cleared while an import was using it.
     pub async fn drop_unkept_token(&self, user_id: i32) -> Result<()> {
         sqlx::query("UPDATE users SET lb_token = NULL WHERE id = $1 AND NOT keep_token AND lb_token IS NOT NULL")
@@ -1349,7 +1362,7 @@ impl Db {
         Ok(added)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub async fn store(&self, user_id: i32, entries: Vec<Entry>, replace: bool) -> Result<()> {
         if replace {
             let mut tx = self.begin_import(user_id).await?;
@@ -1564,31 +1577,37 @@ impl Db {
         ).bind(user_id).bind(recording_mbid).fetch_optional(&self.0).await?)
     }
 
-    /// Upserts (`1` = love, `-1` = hate) or removes (`0`) a single recording's feedback in the local cache.
-    pub async fn set_feedback(&self, user_id: i32, recording_mbid: &str, score: i16, created: i64) -> Result<()> {
+    /// Upserts (`1` = love, `-1` = hate) or removes (`0`) a single recording's feedback in the local cache,
+    /// only while the user is still linked to `lb_name` (so a delayed write after an account switch is dropped).
+    pub async fn set_feedback(&self, user_id: i32, lb_name: &str, recording_mbid: &str, score: i16, created: i64) -> Result<()> {
         if score == 0 {
-            sqlx::query("DELETE FROM user_feedback WHERE user_id = $1 AND recording = $2::uuid")
-                .bind(user_id)
-                .bind(recording_mbid)
-                .execute(&self.0)
-                .await?;
+            sqlx::query(
+                "DELETE FROM user_feedback WHERE user_id = $1 AND recording = $2::uuid
+                 AND EXISTS (SELECT 1 FROM users WHERE id = $1 AND lb_name = $3)",
+            )
+            .bind(user_id)
+            .bind(recording_mbid)
+            .bind(lb_name)
+            .execute(&self.0)
+            .await?;
         } else {
             sqlx::query(
                 "INSERT INTO user_feedback (user_id, recording, score, created)
-                 VALUES ($1, $2::uuid, $3, $4)
+                 SELECT $1, $2::uuid, $3, $4 FROM users WHERE id = $1 AND lb_name = $5
                  ON CONFLICT (user_id, recording) DO UPDATE SET score = EXCLUDED.score, created = EXCLUDED.created",
             )
             .bind(user_id)
             .bind(recording_mbid)
             .bind(score)
             .bind(created)
+            .bind(lb_name)
             .execute(&self.0)
             .await?;
         }
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub async fn finish_index(&self, user_id: i32) -> Result<()> {
         let mut tx = self.0.begin().await?;
         Self::complete_import(&mut tx, user_id, false, HISTORY_VERSION).await?;
@@ -1850,7 +1869,7 @@ impl Db {
     }
 
     /// Server WhoKnows when `guild` is given, otherwise bot-wide (private users excluded).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub async fn who_knows(&self, kind: Kind, id: i32, guild: Option<i64>) -> Result<Vec<WkRow>> {
         self.who_knows_page(kind, id, guild, 0, 15).await
     }
@@ -1908,7 +1927,7 @@ impl Db {
             .bind(id).bind(user_id).bind(global).fetch_optional(&self.0).await?.unwrap_or(0))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     async fn history(&self, user: &User, guild: Option<i64>) -> Result<Option<Vec<Entry>>> {
         Ok(self.history_since(user, guild, i64::MIN).await?.map(|(entries, _)| entries))
     }
@@ -2021,7 +2040,7 @@ impl Db {
     }
 
     /// Only the requested history block is decoded. The count and block share one snapshot.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub async fn milestone(&self, user: &User, requested: Option<i64>) -> Result<Option<(i64, i64, Option<Entry>)>> {
         self.milestone_in_guild(user, None, requested).await
     }
@@ -2537,7 +2556,7 @@ impl Db {
         Ok((rows, Some(CrownStatus { holder_id: winner_id, note })))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub async fn reconcile_crown(&self, guild: i64, artist_id: i32, rows: &[WkRow]) -> Result<Option<CrownStatus>> {
         let ids = rows.iter().map(|r| (r.user_id, r.lb_name.clone())).collect();
         Ok(self.who_knows_and_reconcile_crown(guild, artist_id, 15, &ids).await?.1)
@@ -3353,16 +3372,24 @@ impl Db {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "db-tests"))]
+pub(crate) fn test_database_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must be set when running with --features db-tests")
+}
+
+#[cfg(all(test, feature = "db-tests"))]
 mod tests {
     use super::*;
     use crate::lb::{Listen, TrackMetadata};
 
     /// Rows a minute apart: plays of one track any closer are repeats of one play (see `history::mark_repeats`).
+    #[cfg(feature = "db-tests")]
     fn spaced(entries: Vec<Entry>) -> Vec<Entry> {
         entries.into_iter().enumerate().map(|(i, e)| Entry { ts: e.ts + 60 * i as i64, ..e }).collect()
     }
 
+    #[cfg(feature = "db-tests")]
     fn listen(ts: i64, artist: &str, track: &str, album: Option<&str>) -> Listen {
         Listen {
             listened_at: ts as f64,
@@ -3376,9 +3403,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn history_grouping_preserves_exact_metadata_when_base_mapping_is_missing() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(9011, "exact-metadata-regression", "token").await?;
@@ -3407,9 +3435,10 @@ mod tests {
     }
 
     /// A listen counts for every credited artist: the release's credit the player's tags carry, too.
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn credited_artists_count_in_counters_and_history() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(9021, "credited-artists", "token").await?;
         let (hart, reid, band) = ("5da64f24-f9a1-4800-aaee-000000000201", "5da64f24-f9a1-4800-aaee-000000000202", "5da64f24-f9a1-4800-aaee-000000000203");
@@ -3486,9 +3515,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn recent_history_keeps_order_total_and_membership_across_chunks() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(351, "history-window", "token").await?;
         let first = db.intern(&[listen(100, "History Window", "Track", None)]).await?[0];
@@ -3513,9 +3543,10 @@ mod tests {
     }
 
     /// Needs a real Postgres: skipped when `TEST_DATABASE_URL` is not set.
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn store_who_knows_and_clear() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let a = db.upsert_user(1, "alice", "token-a").await?;
         let b = db.upsert_user(2, "bob", "token-b").await?;
@@ -3584,9 +3615,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn membership_write_finishes_during_an_import() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let discord_id = 108;
@@ -3603,9 +3635,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn concurrent_membership_write_cannot_survive_account_deletion() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let discord_id = 106;
@@ -3631,9 +3664,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn legacy_profile_links_count_once_per_scope() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let mut tx = db.0.begin().await?;
         // Isolate a pre-0021 installation from concurrent tests and the unique index.
@@ -3661,9 +3695,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn reindex_accounts_and_private_rows() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let discord_id = 101;
         let id = db.upsert_user(discord_id, "first", "token").await?;
@@ -3712,10 +3747,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn incomplete_recording_facts_retry_without_losing_known_fields() -> Result<()> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let entries = db.intern(&[listen(1, "Metadata Retry Audit", "Missing date", None),
             listen(1, "Metadata Retry Audit", "Missing duration", None)]).await?;
@@ -3747,10 +3783,11 @@ mod tests {
     }
 
     /// Ids and lengths that come with listens are kept; lookups and facts fill in the rest. Needs Postgres.
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn name_counters_and_exact_identities_survive_the_same_second() -> Result<()> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(402, "exact-identities", "token").await?;
         db.add_members(402, &[(402, "Exact".into())]).await?;
@@ -3808,9 +3845,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn artist_rankings_merge_legacy_and_exact_rows_before_limiting() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(405, "merged-ranking", "token").await?;
         db.add_members(405, &[(405, "Merged".into())]).await?;
@@ -3836,9 +3874,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn server_ranking_resolves_aliases_before_selecting_the_winner() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(406, "ranking-alias", "token").await?;
         db.add_members(406, &[(406, "Alias".into())]).await?;
@@ -3864,9 +3903,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn mapping_facts_and_settings() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         // Names are new on every run: the name tables are shared and keep what earlier runs found.
         let tag = std::process::id();
@@ -3919,9 +3959,10 @@ mod tests {
 
     /// Startup checks: counters are rebuilt once, a different `TOKEN_KEY` is refused, and so is a database whose
     /// rows predate hashed ids. Uses its own database, because it rewrites `app_state`.
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn startup_checks_key_ids_and_rebuilds_counters_once() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let name = format!("lbbot_migration_test_{}", std::process::id());
         let admin = PgPoolOptions::new().max_connections(1).connect(&url).await?;
         sqlx::query(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name}"))).execute(&admin).await?;
@@ -3965,9 +4006,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn single_exact_track_identity_does_not_conflict_with_null_base_and_is_excluded_from_artist_lookup() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let u = db.upsert_user(212, "single-identity", "token").await?;
         assert!(db.is_registered(212));
@@ -3998,9 +4040,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn only_the_newest_second_keeps_its_source() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let u = db.upsert_user(214, "trimmed-sources", "token").await?;
         let mut batch = vec![listen(100, "Trim Artist", "Old", None), listen(200, "Trim Artist", "New", None)];
@@ -4037,9 +4080,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn cross_chunk_same_second_overlap_reconciles() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let u = db.upsert_user(213, "chunk-edge", "token").await?;
         // Store CHUNK + 2 listens all at ts=500 so seq 0 and seq 1 both hold ts=500.
@@ -4060,9 +4104,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn skips_and_repeats_are_stored_but_never_counted() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(407, "uncounted-rows", "token").await?;
         let played = |ts: i64, track: &str, played_ms: Option<i32>| {
@@ -4103,9 +4148,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn album_hints_are_kept_and_one_lookup_claims_them() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let artist = format!("Hinted Artist {}", std::process::id());
         let mut tagged = listen(100, &artist, "Song", Some("Hinted Album"));
@@ -4130,9 +4176,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_repeat_right_after_a_chunk_boundary_is_found() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(410, "chunk-boundary-repeat", "token").await?;
         let artist = format!("Boundary Artist {}", std::process::id());
@@ -4150,9 +4197,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn crowns_blocks_and_wk_alias_merging() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();
         let guild = 880_000 + i64::from(tag);
@@ -4272,9 +4320,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn history_max_ts_skips_older_chunks_and_keeps_legacy_nulls() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();
         let discord = 9_990_018_000 + i64::from(tag);
@@ -4313,9 +4362,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn artist_canonical_ids_and_namesake_candidates_isolate_identities() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();
         let discord = 9_990_019_000 + i64::from(tag);
@@ -4369,9 +4419,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn multiple_recordings_of_one_artist_share_track_counts_and_keep_metadata() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();
         let u1 = db.upsert_user(9_990_020_000 + i64::from(tag), &format!("rec-u1-{tag}"), "tok").await?;
@@ -4475,9 +4526,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn fuzzy_mbid_is_superseded_by_authoritative_mapping() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
         let artist = format!("Fuzzy Artist {tag}");
@@ -4521,9 +4573,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn services_roundtrip_through_history_chunks() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();
         let discord = 885_000 + i64::from(tag);
@@ -4553,9 +4606,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn migration_0033_marks_only_all_v4_three_plus_chunk_accounts() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let tag = std::process::id();
         let base = 886_000 + i64::from(tag) * 10;
@@ -4594,9 +4648,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn db_stats_queries_succeed_and_report_history_formats() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let stats = db.db_stats(true).await?;
         assert!(stats["database"]["size_bytes"].as_i64().unwrap() > 0);
@@ -4609,6 +4664,49 @@ mod tests {
         assert!(stats["activity"]["available"].is_boolean());
         assert!(stats["orphans"]["artists"]["total"].is_i64());
         assert!(stats["statements"]["available"].is_boolean());
+        Ok(())
+    }
+
+    #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn clear_stored_token_if_matches_preserves_newer_token() -> Result<()> {
+        let url = crate::db::test_database_url();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user_opt(91402, "token-race-user", "token-a", true).await?;
+        let enc_a = db.user(id).await?.lb_token.expect("token A stored");
+        db.save_user_token(91402, "token-race-user", "token-b").await?;
+        let enc_b = db.user(id).await?.lb_token.expect("token B stored");
+        assert_ne!(enc_a, enc_b);
+
+        assert!(!db.clear_stored_token_if_matches(id, &enc_a, false).await?);
+        assert_eq!(db.user(id).await?.lb_token.as_deref(), Some(enc_b.as_slice()));
+
+        assert!(db.clear_stored_token_if_matches(id, &enc_b, false).await?);
+        assert!(db.user(id).await?.lb_token.is_none());
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn set_feedback_ignores_stale_account_name() -> Result<()> {
+        let url = crate::db::test_database_url();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let rec = "5da64f24-f9a1-4800-aaee-000000000955";
+        let id = db.upsert_user_opt(91403, "fb-account-a", "tok-a", true).await?;
+        db.upsert_user_opt(91403, "fb-account-b", "tok-b", true).await?;
+
+        // Delayed love from account A must not land in account B's history.
+        db.set_feedback(id, "fb-account-a", rec, 1, 100).await?;
+        assert_eq!(db.stored_feedback(id, rec).await?, None);
+
+        // Current account B write succeeds, and a delayed removal from account A must not delete it.
+        db.set_feedback(id, "fb-account-b", rec, 1, 101).await?;
+        assert_eq!(db.stored_feedback(id, rec).await?, Some(1));
+        db.set_feedback(id, "fb-account-a", rec, 0, 102).await?;
+        assert_eq!(db.stored_feedback(id, rec).await?, Some(1));
+
+        db.delete_user(id).await?;
         Ok(())
     }
 }

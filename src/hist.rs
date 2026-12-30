@@ -778,7 +778,7 @@ impl Bot {
         tags
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub(crate) async fn load(&self, user: &User) -> Result<Option<Hist>> {
         self.load_window(user, i64::MIN, true).await
     }

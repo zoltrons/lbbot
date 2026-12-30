@@ -612,14 +612,17 @@ pub(crate) fn with_art(embed: EmbedBuilder, art: Art) -> Embed {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "db-tests")]
     use std::sync::Arc;
 
     use super::*;
+    #[cfg(feature = "db-tests")]
     use crate::bot::tests::reply_after;
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn art_timeout_uses_the_known_cover_and_track_link() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -644,9 +647,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_slow_art_lookup_still_fills_the_cache() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -671,9 +675,10 @@ mod tests {
         panic!("the finished lookup was not cached");
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn warmed_art_serves_the_card_without_waiting() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -695,11 +700,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn an_album_card_takes_cover_and_tags_from_listenbrainz_for_its_own_group_only() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -738,9 +744,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn a_typed_album_without_a_group_is_not_cached_over_the_playing_card() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let lb = crate::lb::Lb::with_base("http://127.0.0.1:9", String::new());
@@ -754,9 +761,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn cards_show_the_spotify_album_played_before_listenbrainz_s_edition() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -792,9 +800,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn cards_show_the_release_the_player_played_before_spotify_and_the_track_page() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         // No LB server: the played release needs no request, a lookup would fail the card.
@@ -834,9 +843,10 @@ mod tests {
         assert_ne!(card_name(Kind::Track, Some("Song"), None, &with_track), card_name(Kind::Track, Some("Song"), None, &Value::Null));
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn track_cover_and_links_fall_back_to_musicbrainz_for_bootleg_played_release() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
@@ -883,9 +893,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn track_lookup_error_is_not_cached() -> Result<()> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(500, 10, "{}")]))).await;

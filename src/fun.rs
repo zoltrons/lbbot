@@ -553,12 +553,13 @@ mod tests {
         assert_eq!(top[1], (1, 40, None));
     }
 
+    #[cfg(feature = "db-tests")]
     #[tokio::test]
     async fn hidden_skips_low_ranked_lookups_and_rechecks_stale_counts() -> Result<()> {
         use crate::lb::{Listen, TrackMetadata};
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let url = crate::db::test_database_url();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let name = format!("Hidden shortlist {}", std::process::id());
         let recording = |i| format!("927e9f07-6f65-4d83-9772-{i:012x}");

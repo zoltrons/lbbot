@@ -51,10 +51,10 @@ Before you push:
 
 ```sh
 cargo clippy --all-targets
-TEST_DATABASE_URL=postgres://postgres:dev@127.0.0.1:55432/postgres cargo test
+TEST_DATABASE_URL=postgres://postgres:dev@127.0.0.1:55432/postgres cargo test --features db-tests
 ```
 
-Point `TEST_DATABASE_URL` at a database you don't mind losing, because the tests write sample data. Without it, the database tests are skipped. Tests that call the real ListenBrainz and MusicBrainz APIs are marked `#[ignore]`; run them with `cargo test -- --ignored` when you change `src/lb.rs`.
+Point `TEST_DATABASE_URL` at a database you don't mind losing, because the tests write sample data. Database tests are compiled and run only with `--features db-tests` (and fail if `TEST_DATABASE_URL` is missing). Tests that call the real ListenBrainz and MusicBrainz APIs are marked `#[ignore]`; run them with `cargo test -- --ignored` when you change `src/lb.rs`.
 
 For a change to what the bot replies, add a screenshot from your test server to the pull request.
 

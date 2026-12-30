@@ -51,6 +51,10 @@ impl From<reqwest::Error> for ImageFetchError {
 #[error("temporary export download failure")]
 pub(crate) struct RetryableDownload;
 
+#[derive(Debug, thiserror::Error)]
+#[error("feedback exceeds public pagination limit")]
+pub(crate) struct FeedbackIncomplete;
+
 #[derive(Default)]
 pub(crate) struct TasteProfile {
     pub genres: HashMap<String, i64>,
@@ -1376,10 +1380,12 @@ impl Lb {
     }
 
     /// All public love/hate feedback `(recording_mbid, score, created)` for a user, paginated without track metadata.
+    /// Returns an error carrying [`FeedbackIncomplete`] if the user has more records than the pagination cap.
     pub async fn all_feedback(&self, user: &str, prio: Prio) -> Result<Vec<(String, i16, i64)>> {
         const FEEDBACK_PAGE: i64 = 100;
         const MAX_FEEDBACK_PAGES: i64 = 50;
         let mut out = Vec::new();
+        let mut complete = false;
         for page in 0..MAX_FEEDBACK_PAGES {
             let offset = page * FEEDBACK_PAGE;
             let req = self.req_query(
@@ -1400,8 +1406,15 @@ impl Lb {
             }
             let total = body["total_count"].as_i64();
             if (items.len() as i64) < FEEDBACK_PAGE || total.is_some_and(|t| offset + items.len() as i64 >= t) {
+                complete = true;
                 break;
             }
+        }
+        if !complete {
+            return Err(anyhow::anyhow!(
+                "feedback exceeds {} records",
+                FEEDBACK_PAGE * MAX_FEEDBACK_PAGES
+            ).context(FeedbackIncomplete));
         }
         Ok(out)
     }
@@ -3135,6 +3148,32 @@ pub(crate) mod tests {
         assert!(seen[0].contains("authorization: Token user-fb-tok") || seen[0].contains("Authorization: Token user-fb-tok"));
         assert!(seen[0].contains(rec) && seen[0].contains("\"score\":1"));
         assert!(seen[1].contains("\"score\":-1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_feedback_errors_when_truncated_at_page_cap() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let item = r#"{"recording_mbid":"5da64f24-f9a1-4800-aaee-000000000901","score":1,"created":1700000000}"#;
+        let items = vec![item; 100].join(",");
+        let body = format!(r#"{{"feedback":[{items}],"total_count":5001}}"#);
+        let server = tokio::spawn(async move {
+            for _ in 0..50 {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await?;
+                sock.write_all(format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-ratelimit-remaining: 100\r\nx-ratelimit-reset-in: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let err = lb.all_feedback("big-feedback-user", super::Prio::Background).await.unwrap_err();
+        assert!(err.is::<super::FeedbackIncomplete>(), "expected FeedbackIncomplete, got: {err:#}");
+        server.await??;
         Ok(())
     }
 }
