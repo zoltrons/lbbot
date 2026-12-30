@@ -48,13 +48,13 @@ pub enum Phase {
 impl Phase {
     fn describe(self) -> String {
         match self {
-            Phase::Requesting => "asking ListenBrainz for an export of the history".into(),
-            Phase::Preparing => "ListenBrainz is preparing the export (usually the longest step)".into(),
-            Phase::Queued => "waiting for other imports to finish".into(),
-            Phase::Downloading => "downloading the export".into(),
-            Phase::Reading => "reading the listens".into(),
-            Phase::Verifying => "checking the import against ListenBrainz's listen count".into(),
-            Phase::Retrying(at, why) => format!("trying again <t:{at}:R> after a failed attempt ({})", why.trim_end_matches('.')),
+            Phase::Requesting => "asking ListenBrainz for your history".into(),
+            Phase::Preparing => "ListenBrainz is packing up your history (this part takes the longest)".into(),
+            Phase::Queued => "waiting in line behind other downloads".into(),
+            Phase::Downloading => "downloading your history".into(),
+            Phase::Reading => "organizing your listens".into(),
+            Phase::Verifying => "double-checking your play counts".into(),
+            Phase::Retrying(at, why) => format!("trying again <t:{at}:R> after a hiccup ({})", why.trim_end_matches('.')),
         }
     }
 }
@@ -80,22 +80,22 @@ fn account_gone(error: &anyhow::Error) -> bool {
     error.chain().any(|c| matches!(c.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound)))
 }
 
-/// Why an import failed, in words for the user; `None` when the cause isn't one they can act on.
+/// Why an import failed, in friendly plain English for the user; `None` when the cause isn't one they can act on.
 pub fn failure_reason(error: &anyhow::Error) -> Option<&'static str> {
     let status = error.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()).and_then(reqwest::Error::status);
     let text = format!("{error:#}");
     if token_refused(error) {
-        Some("ListenBrainz rejected the token, perhaps because it was reset. Copy the current **User token** from your ListenBrainz settings and run `/login` again.")
+        Some("ListenBrainz didn't accept your token (it may have been reset).")
     } else if export_failed(error) {
-        Some("ListenBrainz reported that preparing your export failed. Wait a bit and run `/update` to request a new one.")
+        Some("ListenBrainz had trouble preparing your history file.")
     } else if status == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
-        Some("ListenBrainz is currently down for maintenance (HTTP 503).")
+        Some("ListenBrainz is down for maintenance right now.")
     } else if text.contains("still pending after") {
-        Some("ListenBrainz didn't finish preparing the export within 2 hours.")
+        Some("ListenBrainz took over 2 hours and didn't finish preparing your history.")
     } else if text.contains("missing listens") {
-        Some("The export had fewer listens than ListenBrainz's own count.")
+        Some("The downloaded file was missing some listens compared to your ListenBrainz profile.")
     } else if crate::lb::unavailable(error) {
-        Some("ListenBrainz couldn't be reached.")
+        Some("ListenBrainz couldn't be reached right now.")
     } else {
         None
     }
@@ -1979,7 +1979,7 @@ mod tests {
         let failed = &[(200, 20, r#"{"export_id":42,"status":"failed"}"#)];
         let (db, ingest, id, _, server, task) = retrying_import(&url, failed, 91381, std::time::Duration::ZERO).await?;
         let error = task.await?.unwrap_err();
-        assert!(super::failure_reason(&error).unwrap().contains("export failed"));
+        assert!(super::failure_reason(&error).unwrap().contains("preparing your history"));
         assert!(ingest.import_status(id).is_none());
         let paths: Vec<String> = server.await?.into_iter().map(|(_, path)| path).collect();
         assert_eq!(paths, ["/1/export/42"], "must not create another export in a retry loop");
@@ -1992,7 +1992,7 @@ mod tests {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let (db, ingest, id, _, server, task) = retrying_import(&url, EXPIRED_THEN_REVOKED, 91382, std::time::Duration::ZERO).await?;
         let error = task.await?.unwrap_err();
-        assert!(super::failure_reason(&error).unwrap().contains("rejected the token"));
+        assert!(super::failure_reason(&error).unwrap().contains("accept your token"));
         assert!(ingest.import_status(id).is_none());
         let paths: Vec<String> = server.await?.into_iter().map(|(_, path)| path).collect();
         assert_eq!(paths, ["/1/export/42", "/1/export/list"]);
@@ -2011,7 +2011,7 @@ mod tests {
         assert!(ingest.import_status(id).unwrap().contains("trying again"));
         drop(held);
         let error = tokio::time::timeout(std::time::Duration::from_secs(5), task).await??.unwrap_err();
-        assert!(super::failure_reason(&error).unwrap().contains("rejected the token"));
+        assert!(super::failure_reason(&error).unwrap().contains("accept your token"));
         let paths: Vec<String> = server.await?.into_iter().map(|(_, path)| path).collect();
         assert_eq!(paths, ["/1/export/42", "/1/export/list"]);
         db.delete_user(id).await?;
@@ -2121,7 +2121,7 @@ mod tests {
         std::sync::Arc::get_mut(&mut ingest).unwrap().retry = (2, std::time::Duration::ZERO);
         let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
         let err = ingest.index_now(id, Some(110), guard).await.unwrap_err();
-        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        assert!(super::failure_reason(&err).unwrap().contains("accept your token"));
         let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, [
             "/1/user/reuse-retry/listen-count",
@@ -2188,7 +2188,7 @@ mod tests {
         let ingest = super::Ingest::new(db.clone(), lb);
         let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
         let err = ingest.index_now(id, Some(112), guard).await.unwrap_err();
-        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        assert!(super::failure_reason(&err).unwrap().contains("accept your token"));
         tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
         db.delete_user(id).await?;
         Ok(())
@@ -2322,7 +2322,7 @@ mod tests {
         db.set_export_id(id, Some(999)).await?;
         let guard = ingest.claim(rebuilt.discord_hash).unwrap();
         let err = ingest.index_full(id, Some(114), guard, true).await.unwrap_err();
-        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        assert!(super::failure_reason(&err).unwrap().contains("accept your token"));
         tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
         db.delete_user(id).await?;
         Ok(())
@@ -2386,7 +2386,7 @@ mod tests {
         let ingest = super::Ingest::new(db.clone(), lb);
         let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
         let err = ingest.index_full(id, Some(115), guard, false).await.unwrap_err();
-        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        assert!(super::failure_reason(&err).unwrap().contains("accept your token"));
         tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
         db.delete_user(id).await?;
         Ok(())
@@ -2412,7 +2412,7 @@ mod tests {
         let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
         let err = ingest.index_now(id, Some(111), guard).await.unwrap_err();
-        assert!(super::failure_reason(&err).unwrap().contains("rejected the token"));
+        assert!(super::failure_reason(&err).unwrap().contains("accept your token"));
         let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, [
             "/1/user/direct-fallback/listen-count",

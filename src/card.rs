@@ -332,7 +332,7 @@ pub(crate) fn card_with_reexport(e: &Embed, rows: &[Component], reexport_owner: 
     let header_used: usize = header.iter().map(|h| h.chars().count() + 1).sum();
     let drift_text = reexport_owner.and_then(|_| {
         let has = e.footer.as_ref()?.text.lines().any(|l| l.trim() == crate::db::REEXPORT_NOTE);
-        has.then(|| format!("-# {}", escape("This history has drifted significantly from ListenBrainz and needs a fresh export.")))
+        has.then(|| format!("-# {}", escape("Your history looks out of sync with ListenBrainz.")))
     });
     let drift_used = drift_text.as_ref().map_or(0, |d| d.chars().count() + 1);
     let footer_budget = MESSAGE_TEXT.saturating_sub(header_used + drift_used).min(TEXT);
@@ -696,8 +696,8 @@ pub(crate) mod tests {
         assert!(wk_head.content.contains("-# Listeners in **Brainz Lounge**"), "{}", wk_head.content);
         // chart: picture first, the Edit button beside the footer, as in fmbot.
         assert!(matches!(parts(3).as_slice(), [Component::MediaGallery(_), Component::TextDisplay(_), Component::TextDisplay(_), Component::Section(_)]));
-        // login: the text, then its button.
-        assert!(matches!(parts(8).as_slice(), [Component::TextDisplay(_), Component::ActionRow(_)]));
+        // login: title, rule, steps, then its buttons.
+        assert!(matches!(parts(8).as_slice(), [Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::ActionRow(_)]));
         // overview: title, rule, days, rule, footer, buttons.
         assert!(matches!(parts(2).as_slice(), [Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::Separator(_), Component::TextDisplay(_), Component::ActionRow(_)]));
         assert!(matches!(parts(7).as_slice(), [Component::TextDisplay(_)]));

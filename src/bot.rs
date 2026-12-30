@@ -19,7 +19,7 @@ use twilight_model::{
         Message,
         message::{
             Component, Embed, MessageFlags,
-            component::{ActionRow, Button, ButtonStyle, Label, SelectMenu, SelectMenuOption, SelectMenuType, TextDisplay, TextInput, TextInputStyle},
+            component::{ActionRow, Button, ButtonStyle, Checkbox, Label, SelectMenu, SelectMenuOption, SelectMenuType, TextDisplay, TextInput, TextInputStyle},
         },
     },
     guild::Permissions,
@@ -233,6 +233,10 @@ impl From<Embed> for Out {
 }
 
 impl Out {
+    fn with_row(embed: Embed, row: Component) -> Self {
+        Self { embed, components: vec![row], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
+    }
+
     pub(crate) fn card(&self) -> Vec<Component> {
         let mut out = card_with_reexport(&self.embed, &self.components, self.reexport_owner);
         out.extend(self.below.iter().cloned());
@@ -253,6 +257,19 @@ fn failed(e: anyhow::Error) -> Out {
     error_reply(e).into()
 }
 
+fn action_button(custom_id: impl Into<String>, label: impl Into<String>, style: ButtonStyle) -> Component {
+    Component::Button(Button {
+        custom_id: Some(custom_id.into()),
+        disabled: false,
+        emoji: None,
+        id: None,
+        label: Some(label.into()),
+        sku_id: None,
+        style,
+        url: None,
+    })
+}
+
 /// Link button to ListenBrainz's settings page where users copy their User token.
 fn get_token_button() -> Component {
     Component::Button(Button {
@@ -260,87 +277,133 @@ fn get_token_button() -> Component {
         disabled: false,
         emoji: None,
         id: None,
-        label: Some("Get token".into()),
+        label: Some("Get your token".into()),
         sku_id: None,
         style: ButtonStyle::Link,
         url: Some("https://listenbrainz.org/settings/".into()),
     })
 }
 
-/// fmbot's "Connect Last.fm account": the button opens the same token form as `/login`.
+/// Interactive onboarding card for users who haven't connected ListenBrainz yet.
 pub(crate) fn login_first() -> Out {
-    // The token page is a button beside Connect, not a link in the text: the two steps sit side by side, in order.
-    let embed = reply("Connect your ListenBrainz account first. You'll need the **User token** from your ListenBrainz settings.");
-    let token = get_token_button();
-    let button = Component::Button(Button {
-        custom_id: Some(LOGIN_BUTTON.into()),
-        disabled: false,
-        emoji: None,
+    let embed = EmbedBuilder::new()
+        .color(COLOR)
+        .title("Connect ListenBrainz")
+        .description(
+            "1. Click **Get your token** and copy your **User token**.\n\
+             2. Click **Connect account** and paste it in (private popup).",
+        )
+        .build();
+    Out::with_row(embed, Component::ActionRow(ActionRow {
+        components: vec![get_token_button(), action_button(LOGIN_BUTTON, "Connect account", ButtonStyle::Primary)],
         id: None,
-        label: Some("Connect ListenBrainz account".into()),
-        sku_id: None,
-        style: ButtonStyle::Primary,
-        url: None,
+    }))
+}
+
+/// Interactive card for `,login` / `,connect`: reassures connected users they don't need to re-login and gives 1-click actions.
+fn login_card(owner: i64, user: Option<&crate::db::User>) -> Out {
+    let Some(user) = user else {
+        return login_first();
+    };
+    if user.lb_token.is_some() {
+        let embed = EmbedBuilder::new()
+            .color(COLOR)
+            .title(format!("Connected as {} ✅", escape(&user.lb_name)))
+            .description("Your account and token are already saved. Click **Refresh history** to sync everything.")
+            .build();
+        let row = Component::ActionRow(ActionRow {
+            components: vec![
+                action_button(format!("reexp:u:{owner}"), "Refresh history", ButtonStyle::Primary),
+                action_button(TOKEN_RENEW_BUTTON, "Update token", ButtonStyle::Secondary),
+                action_button(LOGIN_BUTTON, "Switch account", ButtonStyle::Secondary),
+            ],
+            id: None,
+        });
+        return Out::with_row(embed, row);
+    }
+    let embed = EmbedBuilder::new()
+        .color(COLOR)
+        .title(format!("Connected as {}", escape(&user.lb_name)))
+        .description("Your account is linked! Save your **User token** once to unlock 1-click history refreshes and ❤️/💔 buttons (your history stays untouched).")
+        .build();
+    let row = Component::ActionRow(ActionRow {
+        components: vec![
+            get_token_button(),
+            action_button(TOKEN_BUTTON, "Save token", ButtonStyle::Primary),
+            action_button(LOGIN_BUTTON, "Switch account", ButtonStyle::Secondary),
+        ],
+        id: None,
     });
-    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
+    Out::with_row(embed, row)
 }
 
 /// Ephemeral prompt when a user presses Love/Hate without a valid stored ListenBrainz token.
 fn token_needed_for_feedback(revoked: bool) -> Out {
-    let text = if revoked {
-        "Your saved ListenBrainz token was rejected or revoked. Save a new **User token** with `/login` to love or hate tracks."
+    let (title, text, btn_id, btn_label) = if revoked {
+        (
+            "Token stopped working",
+            "Your saved token was reset on ListenBrainz. Save a fresh **User token** once (your history stays untouched).",
+            TOKEN_RENEW_BUTTON,
+            "Update token",
+        )
     } else {
-        "Save your ListenBrainz **User token** with `/login` (keeping it encrypted) to love or hate tracks from Discord."
+        (
+            "Save your token once",
+            "Save your **User token** once to ❤️/💔 tracks and get 1-click updates (encrypted; delete anytime in `/privacy`).",
+            TOKEN_BUTTON,
+            "Save token",
+        )
     };
-    let embed = reply(text);
-    let token = get_token_button();
-    let button = Component::Button(Button {
-        custom_id: Some(LOGIN_BUTTON.into()),
-        disabled: false,
-        emoji: None,
+    let embed = EmbedBuilder::new().color(COLOR).title(title).description(text).build();
+    Out::with_row(embed, Component::ActionRow(ActionRow {
+        components: vec![get_token_button(), action_button(btn_id, btn_label, ButtonStyle::Primary)],
         id: None,
-        label: Some("Save ListenBrainz token".into()),
-        sku_id: None,
-        style: ButtonStyle::Primary,
-        url: None,
-    });
-    Out { embed, components: vec![Component::ActionRow(ActionRow { components: vec![token, button], id: None })], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
+    }))
 }
 
-/// One-click Re-sync button placed as a Components V2 `Section` accessory on the owner's own drifted cards.
+/// One-click Refresh button placed as a Components V2 `Section` accessory on the owner's own drifted cards.
 pub(crate) fn reexport_card_button(owner: i64) -> Component {
-    Component::Button(Button {
-        custom_id: Some(format!("reexp:c:{owner}")),
-        disabled: false,
-        emoji: None,
-        id: None,
-        label: Some("Re-sync".into()),
-        sku_id: None,
-        style: ButtonStyle::Secondary,
-        url: None,
-    })
+    action_button(format!("reexp:c:{owner}"), "Refresh history", ButtonStyle::Secondary)
 }
 
-/// Interactive action row on `/update` / `,update` replies when a full re-import is recommended.
-fn reexport_update_row(owner: i64, no_token: bool) -> Component {
+/// Interactive action row on `/update` / `,update` replies when a full refresh or token paste helps.
+fn update_action_row(owner: i64, no_token: bool, fresh: bool, label: &str, primary: bool) -> Component {
     let mut buttons = Vec::new();
     if no_token {
         buttons.push(get_token_button());
     }
-    buttons.push(Component::Button(Button {
-        custom_id: Some(format!("reexp:u:{owner}")),
-        disabled: false,
-        emoji: None,
-        id: None,
-        label: Some("Re-import full history".into()),
-        sku_id: None,
-        style: ButtonStyle::Primary,
-        url: None,
-    }));
+    let kind = if fresh { "f" } else { "u" };
+    let style = if primary { ButtonStyle::Primary } else { ButtonStyle::Secondary };
+    buttons.push(action_button(format!("reexp:{kind}:{owner}"), label, style));
     Component::ActionRow(ActionRow { components: buttons, id: None })
 }
 
+/// Default full-history refresh button row for `/update` / `,update`.
+fn reexport_update_row(owner: i64, no_token: bool) -> Component {
+    let label = if no_token { "Save token & refresh" } else { "Refresh full history" };
+    update_action_row(owner, no_token, false, label, true)
+}
+
+/// One-click button to check live import progress in place.
+fn progress_row(owner: i64) -> Component {
+    Component::ActionRow(ActionRow {
+        components: vec![action_button(format!("upd:prog:{owner}"), "Check progress", ButtonStyle::Secondary)],
+        id: None,
+    })
+}
+
+/// One-click button to re-run `/update` when ListenBrainz's total couldn't be verified.
+fn retry_update_row(owner: i64) -> Component {
+    Component::ActionRow(ActionRow {
+        components: vec![action_button(format!("upd:retry:{owner}"), "Try again", ButtonStyle::Secondary)],
+        id: None,
+    })
+}
+
 const LOGIN_BUTTON: &str = "login";
+const LOGIN_FRESH_BUTTON: &str = "login:fresh";
+const TOKEN_BUTTON: &str = "token";
+const TOKEN_RENEW_BUTTON: &str = "token:renew";
 /// See `Bot::redraw`.
 const TURN_PAGES: &str = "turn its pages";
 
@@ -527,10 +590,10 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         .required(false)
         .choices([("Plays", "plays"), ("Listeners", "listeners"), ("Average per listener", "avg")]);
     let mut out = vec![
-        cmd("login", "Connect your ListenBrainz account").build(),
-        cmd("update", "Fetch your latest listens")
-            .option(BooleanBuilder::new("full", "Re-import full history (reuses your latest export if available)").required(false))
-            .option(BooleanBuilder::new("fresh", "Force a brand-new ListenBrainz export (for older edits or deletions)").required(false))
+        cmd("login", "Connect your ListenBrainz account or update your token").build(),
+        cmd("update", "Sync your latest listens from ListenBrainz")
+            .option(BooleanBuilder::new("full", "Refresh your whole history (reuses your latest export if ready)").required(false))
+            .option(BooleanBuilder::new("fresh", "Ask ListenBrainz for a brand-new full copy (fixes older edits or deletions)").required(false))
             .build(),
         cmd("np", "Current or last played track").option(target_user()).option(lb_user()).build(),
         cmd("cover", "Album cover (default: now playing)").option(query("Artist - Album")).build(),
@@ -667,13 +730,13 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
         cmd("roulette", "Pick a random forgotten track or server favorite")
             .option(StringBuilder::new("mode", "Personal vault or server pick").required(false).choices([("My vault", "vault"), ("Server pick", "server")]))
             .build(),
-        cmd("privacy", "Manage global visibility and your stored token")
+        cmd("privacy", "Control leaderboard visibility and your saved ListenBrainz token")
             .option(StringBuilder::new("visibility", "Show or hide in global WhoKnows").required(false).choices([
                 ("Visible", "visible"),
                 ("Hidden", "hidden"),
             ]))
-            .option(StringBuilder::new("token", "Delete your saved ListenBrainz token").required(false).choices([
-                ("Delete stored token", "delete"),
+            .option(StringBuilder::new("token", "Remove your saved ListenBrainz token").required(false).choices([
+                ("Delete saved token", "delete"),
             ]))
             .build(),
         cmd("remove", "Delete your account and all data").build(),
@@ -1158,7 +1221,7 @@ impl Bot {
     pub(crate) fn reserve_login(&self, event: &Event) -> Option<crate::ingest::BusyGuard> {
         let Event::InteractionCreate(interaction) = event else { return None };
         let Some(InteractionData::ModalSubmit(data)) = &interaction.data else { return None };
-        if data.custom_id != "login" {
+        if !matches!(data.custom_id.as_str(), "login" | "login:fresh") {
             return None;
         }
         self.ingest.claim(self.db().1.id(interaction.author_id()?.get() as i64))
@@ -1317,7 +1380,10 @@ impl Bot {
 
     async fn run_text(&self, ctx: &Ctx, prefix: &str, cmd: Cmd) -> Out {
         match cmd {
-            Cmd::Login => reply(format!("Use {} so your token stays private.", self.cmd_mention("login"))).into(),
+            Cmd::Login => match self.db().user_by_discord(ctx.discord_id).await {
+                Ok(user) => login_card(ctx.discord_id, user.as_ref()),
+                Err(e) => failed(e),
+            },
             Cmd::Prefix(_) if ctx.guild.is_none() => reply(format!("Prefix: `{prefix}`. Custom prefixes only work in servers.")).into(),
             Cmd::Prefix(_) => reply(format!("Prefix: `{prefix}`. Use {} to change it (needs Manage Server).", self.cmd_mention("admin prefix"))).into(),
             Cmd::RefreshMembers if ctx.guild.is_none() => reply("This command only works in servers.").into(),
@@ -1392,7 +1458,12 @@ impl Bot {
             return Ok(());
         }
         if cmd == Cmd::Login {
-            client.create_response(i.id, &i.token, &login_modal()).await?;
+            let mode = if self.db().is_registered(ctx.discord_id) {
+                LoginModalMode::Reconnect
+            } else {
+                LoginModalMode::Connect
+            };
+            client.create_response(i.id, &i.token, &login_modal(mode)).await?;
             return Ok(());
         }
         if let Cmd::Explore(crate::explore::ExploreCmd::Color { ref hex }) = cmd
@@ -1429,7 +1500,23 @@ impl Bot {
             return Ok(());
         }
         if data.custom_id == LOGIN_BUTTON {
-            client.create_response(i.id, &i.token, &login_modal()).await?;
+            let mode = if self.db().is_registered(ctx.discord_id) {
+                LoginModalMode::Reconnect
+            } else {
+                LoginModalMode::Connect
+            };
+            client.create_response(i.id, &i.token, &login_modal(mode)).await?;
+            return Ok(());
+        }
+        if data.custom_id == LOGIN_FRESH_BUTTON {
+            client.create_response(i.id, &i.token, &login_modal(LoginModalMode::Resync { fresh: true })).await?;
+            return Ok(());
+        }
+        if data.custom_id == TOKEN_BUTTON || data.custom_id == TOKEN_RENEW_BUTTON {
+            if !self.db().is_registered(ctx.discord_id) {
+                return self.ephemeral_out(i, &login_first()).await;
+            }
+            client.create_response(i.id, &i.token, &token_modal(data.custom_id == TOKEN_RENEW_BUTTON)).await?;
             return Ok(());
         }
         if let Some(default_rgb) = crate::explore::parse_color_button(&data.custom_id) {
@@ -1439,6 +1526,18 @@ impl Bot {
         }
         if let Some((source, owner)) = parse_reexport_button(&data.custom_id) {
             return Box::pin(self.reexport_press(i, ctx, source, owner)).await;
+        }
+        if let Some((action, owner)) = parse_update_button(&data.custom_id) {
+            let what = if action == "prog" { "check this progress" } else { "retry this update" };
+            return self.redraw(i, ctx, owner, what, Box::pin(async move {
+                if action == "retry" {
+                    return self.run(ctx, Cmd::Update(UpdateKind::Normal)).await;
+                }
+                let Some(user) = self.db().user_by_discord(ctx.discord_id).await? else {
+                    return Ok(login_first());
+                };
+                Ok(self.import_progress_card(ctx.discord_id, &user))
+            })).await;
         }
         if let Some((action, owner)) = parse_remove_button(&data.custom_id) {
             return self.redraw(i, ctx, owner, "confirm this", Box::pin(async {
@@ -1634,28 +1733,38 @@ impl Bot {
 
     async fn reexport_press(&self, i: &Interaction, ctx: &Ctx, source: &str, owner: i64) -> Result<()> {
         if owner != ctx.discord_id {
-            let what = if source == "u" { "start this re-import" } else { "re-import this history" };
+            let what = if source == "c" { "refresh this history" } else { "start this refresh" };
             return self.ephemeral(i, &format!("Only the person who ran the command can {what}.")).await;
         }
         let Some(user) = self.db().user_by_discord(ctx.discord_id).await? else {
             return self.ephemeral_out(i, &login_first()).await;
         };
         if source == "c" && user.indexed && !user.reexport_needed {
-            return self.ephemeral(i, "Your history is already in sync. Run `,update full` (or `,update fresh` for older edits) if you still want to re-import.").await;
+            let no_token = user.lb_token.is_none();
+            let label = if no_token { "Save token & re-sync" } else { "Fresh history sync" };
+            let out = Out::with_row(
+                reply("Your history is already up to date! ✨ Still want a brand-new copy from ListenBrainz? Click below."),
+                update_action_row(ctx.discord_id, no_token, true, label, false),
+            );
+            return self.ephemeral_out(i, &out).await;
         }
+        let fresh = source == "f";
         let client = self.http.interaction(self.app_id);
-        match self.plan_full_export(&user, true, false) {
+        match self.plan_full_export(&user, true, fresh) {
             ReexportPlan::NeedsToken => {
-                client.create_response(i.id, &i.token, &login_modal()).await?;
+                client.create_response(i.id, &i.token, &login_modal(LoginModalMode::Resync { fresh })).await?;
                 Ok(())
             }
-            ReexportPlan::AlreadyRunning(msg) => self.ephemeral(i, &msg).await,
+            ReexportPlan::AlreadyRunning(msg) => {
+                self.ephemeral_out(i, &Out::with_row(reply(msg), progress_row(ctx.discord_id))).await
+            }
             ReexportPlan::Ready { message, guard, notification, mode } => {
-                if source == "u" {
+                let out = Out::with_row(reply(message), progress_row(ctx.discord_id));
+                if source == "u" || source == "f" {
                     let resp = InteractionResponse {
                         kind: InteractionResponseType::UpdateMessage,
                         data: Some(InteractionResponseData {
-                            components: Some(card(&reply(message), &[])),
+                            components: Some(out.card()),
                             embeds: Some(Vec::new()),
                             flags: Some(V2),
                             ..Default::default()
@@ -1663,7 +1772,7 @@ impl Bot {
                     };
                     client.create_response(i.id, &i.token, &resp).await?;
                 } else {
-                    self.ephemeral(i, &message).await?;
+                    self.ephemeral_out(i, &out).await?;
                 }
                 self.notify_when_indexed(user.id, ctx.discord_id, IndexNotify::Followup(i.token.clone(), ctx.received), guard, notification, mode);
                 Ok(())
@@ -1706,17 +1815,27 @@ impl Bot {
             tracing::debug!(elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "chart edit delivered");
             return Ok(());
         }
-        if data.custom_id == "login" {
+        if data.custom_id == "login" || data.custom_id == "login:fresh" {
+            let fresh = data.custom_id == "login:fresh";
             let guard = Self::acknowledge_login(login_guard, self.defer(i.id, &i.token, true)).await?;
             let out = if let Some(guard) = guard {
                 let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
-                let keep_token = data.components.iter().find_map(|c| modal_values(c, "keep_token"))
-                    .and_then(|v| v.into_iter().next()).as_deref() != Some("delete");
-                self.login(ctx, token.trim(), keep_token, &i.token, guard).await.unwrap_or_else(error_reply)
+                let keep_token = data.components.iter().find_map(|c| modal_bool(c, "keep_token")).unwrap_or(true);
+                self.login(ctx, token.trim(), keep_token, fresh, &i.token, guard).await.unwrap_or_else(failed)
             } else {
-                reply("Your account is already being linked or updated. Try again shortly.")
+                Out::with_row(
+                    reply("Your history is already connecting or updating right now. Check progress below."),
+                    progress_row(ctx.discord_id),
+                )
             };
-            client.update_response(&i.token).flags(V2).components(Some(&card(&out, &[]))).await?;
+            client.update_response(&i.token).flags(V2).components(Some(&out.card())).await?;
+            return Ok(());
+        }
+        if data.custom_id == TOKEN_BUTTON {
+            self.defer(i.id, &i.token, true).await?;
+            let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
+            let out = self.save_token(ctx, token.trim(), &i.token).await.unwrap_or_else(failed);
+            client.update_response(&i.token).flags(V2).components(Some(&out.card())).await?;
             return Ok(());
         }
         self.ephemeral(i, "This interaction is no longer supported. Please run the command again.").await
@@ -1833,19 +1952,37 @@ impl Bot {
         Ok(guard)
     }
 
-    async fn login(&self, ctx: &Ctx, token: &str, keep_token: bool, interaction_token: &str, guard: crate::ingest::BusyGuard) -> Result<Embed> {
+    fn invalid_token_card(retry_id: &str) -> Out {
+        let embed = EmbedBuilder::new()
+            .color(ERROR_COLOR)
+            .title("That token didn't work")
+            .description(format!(
+                "Copy your **User token** (not your username or password) from {SETTINGS} and try again."
+            ))
+            .build();
+        Out::with_row(embed, Component::ActionRow(ActionRow {
+            components: vec![get_token_button(), action_button(retry_id, "Try again", ButtonStyle::Primary)],
+            id: None,
+        }))
+    }
+
+    async fn login(&self, ctx: &Ctx, token: &str, keep_token: bool, fresh: bool, interaction_token: &str, guard: crate::ingest::BusyGuard) -> Result<Out> {
+        let retry_id = if fresh { LOGIN_FRESH_BUTTON } else { LOGIN_BUTTON };
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
+            return Ok(Self::invalid_token_card(retry_id));
         }
         let Some(notification) = self.reserve_index_notification(self.db().1.id(ctx.discord_id)) else {
-            return Ok(reply("Your previous import notification is still pending. Try `/login` again shortly."));
+            return Ok(Out::with_row(
+                reply("Your download is already finishing up. Click **Check progress** in a moment."),
+                progress_row(ctx.discord_id),
+            ));
         };
         let Some(lb_name) = self.ingest.lb.validate_token(token).await? else {
-            return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
+            return Ok(Self::invalid_token_card(retry_id));
         };
         let user_id = match self.db().upsert_user_opt(ctx.discord_id, &lb_name, token, keep_token).await {
             Err(e) if e.is::<crate::db::AlreadyLinked>() => {
-                return Ok(reply("This ListenBrainz account is already linked. Remove the link from the other Discord account first."));
+                return Ok(reply("That ListenBrainz account is already linked to another Discord account. Run `/remove` on that account first to move it here.").into());
             }
             result => result?,
         };
@@ -1856,21 +1993,108 @@ impl Bot {
         {
             tracing::warn!(error = %redacted(e.as_ref()), "couldn't register server membership during login");
         }
-        self.notify_when_indexed(user_id, ctx.discord_id, IndexNotify::Followup(interaction_token.to_owned(), ctx.received), Some(guard), notification, crate::ingest::IndexMode::Initial);
+        let mode = if fresh { crate::ingest::IndexMode::FullFresh } else { crate::ingest::IndexMode::Initial };
+        self.notify_when_indexed(user_id, ctx.discord_id, IndexNotify::Followup(interaction_token.to_owned(), ctx.received), Some(guard), notification, mode);
         let retention = if keep_token {
-            "You'll get a message when it's done. Your token stays encrypted for future full syncs (delete it anytime in `/privacy`)."
+            "Your token is saved & encrypted so future refreshes and ❤️/💔 buttons work in 1 click (delete anytime in `/privacy`)."
         } else {
-            "You'll get a message when it's done and your token has been deleted."
+            "Your account stays linked, and your token will be deleted once the download finishes."
         };
         let mut text = format!(
-            "Connected as **{}**. ListenBrainz is preparing your history — this usually takes a few minutes. {retention}\n\nUntil then `/np`, `/recent` and `/top` read live from ListenBrainz, and `/update` shows progress.",
+            "Connected as **{}**! 🎉\nDownloading your history now (usually a few minutes). We'll message you when it's ready.\n{retention}\n\n`/np`, `/recent`, and `/top` already work while you wait.",
             escape(&lb_name),
         );
         if ctx.guild.is_none() {
             // Users who connect in a DM join server lists with their first command there, or via /refreshmembers.
-            text.push_str(" To show up in a server's WhoKnows, use any command in that server.");
+            text.push_str("\n-# Run any command in a server to appear in its WhoKnows.");
         }
-        Ok(reply(text))
+        Ok(Out::with_row(reply(text), progress_row(ctx.discord_id)))
+    }
+
+    /// Saves or refreshes a user's encrypted ListenBrainz token in place without resetting their synced history.
+    async fn save_token(&self, ctx: &Ctx, token: &str, interaction_token: &str) -> Result<Out> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Ok(Self::invalid_token_card(TOKEN_RENEW_BUTTON));
+        }
+        let Some(lb_name) = self.ingest.lb.validate_token(token).await? else {
+            return Ok(Self::invalid_token_card(TOKEN_RENEW_BUTTON));
+        };
+        let Some(user) = self.db().user_by_discord(ctx.discord_id).await? else {
+            return Ok(login_first());
+        };
+        if !user.lb_name.eq_ignore_ascii_case(&lb_name) {
+            let embed = EmbedBuilder::new()
+                .color(COLOR)
+                .title("Different ListenBrainz account")
+                .description(format!(
+                    "That token belongs to **{}**, but you're linked to **{}**. Want to switch accounts?",
+                    escape(&lb_name),
+                    escape(&user.lb_name),
+                ))
+                .build();
+            let row = Component::ActionRow(ActionRow {
+                components: vec![action_button(LOGIN_BUTTON, "Switch account", ButtonStyle::Primary)],
+                id: None,
+            });
+            return Ok(Out::with_row(embed, row));
+        }
+        let Some(updated) = self.db().save_user_token(ctx.discord_id, &lb_name, token).await? else {
+            return Ok(login_first());
+        };
+        if !updated.indexed {
+            if let ReexportPlan::Ready { guard, notification, mode, .. } = self.plan_full_export(&updated, true, false) {
+                self.notify_when_indexed(updated.id, ctx.discord_id, IndexNotify::Followup(interaction_token.to_owned(), ctx.received), guard, notification, mode);
+                return Ok(Out::with_row(
+                    reply(format!(
+                        "Token saved for **{}**! 🎉 Downloading your history now. We'll message you when it's ready.",
+                        escape(&lb_name),
+                    )),
+                    progress_row(ctx.discord_id),
+                ));
+            }
+            return Ok(Out::with_row(
+                reply(format!("Token saved for **{}**! 🎉 Your history is already downloading.", escape(&lb_name))),
+                progress_row(ctx.discord_id),
+            ));
+        }
+        if updated.needs_history_backfill() || updated.reexport_needed {
+            let reason = if updated.reexport_needed {
+                "Your history looks out of sync with ListenBrainz. Refresh it now?"
+            } else {
+                "Older listens are missing app info (like Spotify or Apple Music). Fill them in now?"
+            };
+            let btn_label = if updated.reexport_needed { "Refresh history now" } else { "Fill in older listens" };
+            return Ok(Out::with_row(
+                reply(format!("Token saved for **{}**! 🎉\n\n{reason}", escape(&lb_name))),
+                update_action_row(ctx.discord_id, false, false, btn_label, true),
+            ));
+        }
+        Ok(reply(format!(
+            "Token saved for **{}**! 🎉\nFuture history refreshes and ❤️/💔 buttons now work in 1 click. Delete anytime in `/privacy`.",
+            escape(&lb_name),
+        )).into())
+    }
+
+    /// Live status card for the `Check progress` button.
+    fn import_progress_card(&self, owner: i64, user: &crate::db::User) -> Out {
+        if let Some(status) = self.ingest.import_status(user.id) {
+            return Out::with_row(reply(format!("Still working on your history!\n{status}")), progress_row(owner));
+        }
+        if self.ingest.is_busy(user.discord_hash) {
+            return Out::with_row(reply("Updating your history right now. Check again in a few seconds!"), progress_row(owner));
+        }
+        if user.indexed {
+            let note = format_uncounted_subtext(&user.uncounted_note());
+            return reply(format!("All done! 🎉 Your history is ready (**{}** listens).{note}", num(user.listens))).into();
+        }
+        let no_token = user.lb_token.is_none();
+        let text = if no_token {
+            "Your download isn't running and no token is saved. Paste your **User token** below to start."
+        } else {
+            "Your download isn't running right now. Click below to start it again."
+        };
+        let label = if no_token { "Paste token & download" } else { "Download my history" };
+        Out::with_row(reply(text), update_action_row(owner, no_token, false, label, true))
     }
 
     /// Goes on with an import that a restart cut off, now that its owner's Discord id can decrypt the token.
@@ -1905,36 +2129,44 @@ impl Bot {
                 return;
             }
             let (note, kept_token, stored_token) = match ingest.db.user(user_id).await {
-                Ok(user) => (user.uncounted_note(), user.keep_token && user.lb_token.is_some(), Some(user.lb_token.is_some())),
+                Ok(user) => (format_uncounted_subtext(&user.uncounted_note()), user.keep_token && user.lb_token.is_some(), Some(user.lb_token.is_some())),
                 // Unknown: don't tell anyone their token is gone, or still there.
                 Err(_) => (String::new(), false, None),
             };
-            let retry_cmd = match mode {
-                IndexMode::Initial => "/update",
-                IndexMode::FullReuse => ",update full",
-                IndexMode::FullFresh => ",update fresh",
-            };
-            let text = match result {
-                Ok(Some(n)) if kept_token => format!(
-                    "Your history is downloaded: **{n}** listens.{note} Your token stays encrypted for future `,update full` syncs — delete it anytime in `/privacy` or revoke it on ListenBrainz."
-                ),
-                Ok(Some(n)) => format!(
-                    "Your history is downloaded: **{n}** listens.{note} Your token has been deleted; the bot now only reads your public listens."
-                ),
+            let fresh = matches!(mode, IndexMode::FullFresh);
+            let out: Out = match result {
+                Ok(Some(n)) if kept_token => reply(format!(
+                    "All done! 🎉 Downloaded **{}** listens.{note}\nYou're all set! Future refreshes and ❤️/💔 buttons work in 1 click (encrypted; delete anytime in `/privacy`).",
+                    num(n),
+                )).into(),
+                Ok(Some(n)) => reply(format!(
+                    "All done! 🎉 Downloaded **{}** listens.{note}\nYour account stays linked, and your token has been deleted. The bot now only reads your public listens.",
+                    num(n),
+                )).into(),
                 Ok(None) => return,
-                Err(e) => format!(
-                    "Your history import could not be verified or completed.{} {} Use `/remove` to delete your account data.",
-                    crate::ingest::failure_reason(&e).map(|why| format!(" {why}")).unwrap_or_default(),
-                    match stored_token {
-                        Some(false) => "Your token is no longer stored, so use `/login` to import again.".to_owned(),
-                        stored => format!(
-                            "Use `{retry_cmd}` to retry.{}",
-                            if stored.is_some() { " Your encrypted token is still stored for the retry." } else { "" },
+                Err(e) => {
+                    let why = crate::ingest::failure_reason(&e).map(|w| format!(" {w}")).unwrap_or_default();
+                    let (hint, row) = match stored_token {
+                        Some(false) => (
+                            "Copy a fresh **User token** and paste it below to try again.",
+                            update_action_row(discord_id, true, fresh, "Paste new token", true),
                         ),
-                    },
-                ),
+                        Some(true) => (
+                            "Your token is still saved. Click **Try again** when ready.",
+                            update_action_row(discord_id, false, fresh, "Try again", true),
+                        ),
+                        None => (
+                            "Click **Try again** when ready.",
+                            update_action_row(discord_id, false, fresh, "Try again", true),
+                        ),
+                    };
+                    Out::with_row(
+                        reply(format!("Couldn't finish downloading your history.{why}\n{hint}\n-# Want to start over? Run `/remove`.")),
+                        row,
+                    )
+                }
             };
-            let card = card(&reply(text), &[]);
+            let card = out.card();
             let sent = match notify {
                 IndexNotify::Followup(token, received) if received.elapsed() < std::time::Duration::from_secs(14 * 60) => {
                     match http.interaction(app_id).create_followup(&token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await {
@@ -2435,13 +2667,13 @@ impl Bot {
             }
             let status = self.ingest.import_status(user.id).map(|s| format!("\n{s}")).unwrap_or_default();
             let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
-                return ReexportPlan::AlreadyRunning(format!("Your history is being imported; a message comes when it finishes.{status}"));
+                return ReexportPlan::AlreadyRunning(format!("Still downloading your history. We'll message you when it's ready.{status}"));
             };
             let guard = self.ingest.claim(user.discord_hash);
             let message = if guard.is_some() {
-                format!("Restarted the import of your history. You'll get a {delivery} when it finishes.")
+                format!("Restarted your download! You'll get a {delivery} when it's ready.")
             } else {
-                format!("Your history is being imported now. You'll get a {delivery} when it finishes.{status}")
+                format!("Downloading your history now. You'll get a {delivery} when it's ready.{status}")
             };
             return ReexportPlan::Ready { message, guard, notification, mode: IndexMode::Initial };
         }
@@ -2449,58 +2681,60 @@ impl Bot {
             return ReexportPlan::NeedsToken;
         }
         if self.ingest.is_busy(user.discord_hash) {
-            return ReexportPlan::AlreadyRunning("Your history is downloading now. It will be up to date when it finishes.".into());
+            let status = self.ingest.import_status(user.id).map(|s| format!("\n{s}")).unwrap_or_default();
+            return ReexportPlan::AlreadyRunning(format!("Your history is already downloading. Check back soon!{status}"));
         }
         let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
-            return ReexportPlan::AlreadyRunning(format!("A full export import is already pending; you'll get a {delivery} when it finishes."));
+            return ReexportPlan::AlreadyRunning(format!("A full refresh is already running. You'll get a {delivery} when it finishes."));
         };
         let Some(guard) = self.ingest.claim(user.discord_hash) else {
-            return ReexportPlan::AlreadyRunning("Your history is updating right now. Try again shortly.".into());
+            return ReexportPlan::AlreadyRunning("Your history is updating right now. Try again in a few seconds.".into());
         };
         let (mode, message) = if fresh {
             (
                 IndexMode::FullFresh,
-                format!("Requested a fresh export of your full history. Your stats stay usable while it downloads; you'll get a {delivery} when it finishes."),
+                format!("Asked ListenBrainz for a fresh copy of your history. Your stats stay usable while it downloads, and you'll get a {delivery} when it's ready."),
             )
         } else {
             (
                 IndexMode::FullReuse,
-                format!("Re-importing your full history (reusing your latest ListenBrainz export if available). Your stats stay usable while it downloads; you'll get a {delivery} when it finishes."),
+                format!("Refreshing your full history now. Your stats stay usable while it runs, and you'll get a {delivery} when it's done."),
             )
         };
         ReexportPlan::Ready { message, guard: Some(guard), notification, mode }
     }
 
     async fn update_cmd(&self, ctx: &Ctx, user: &crate::db::User, kind: UpdateKind) -> Result<Out> {
+        let fresh = kind == UpdateKind::Fresh;
         if !user.indexed || kind != UpdateKind::Normal {
-            return Ok(match self.plan_full_export(user, false, kind == UpdateKind::Fresh) {
+            return Ok(match self.plan_full_export(user, false, fresh) {
                 ReexportPlan::NeedsToken => {
-                    let text = if !user.indexed {
-                        format!("Run {} or click below to download your history.", self.cmd_mention("login"))
+                    let (text, btn_label) = if !user.indexed {
+                        (
+                            "Your history isn't downloaded yet. Copy your **User token** and paste it below to start.",
+                            "Paste token & download",
+                        )
                     } else {
-                        format!(
-                            "Your token wasn't saved after your last import. Click **Re-import full history** or run {} to re-import it (keep it encrypted to use `,update full` in one command next time).",
-                            self.cmd_mention("login"),
+                        (
+                            "Save your **User token** once to refresh. Leave **Keep token saved** checked so future refreshes are 1 click.",
+                            if fresh { "Save token & re-sync" } else { "Save token & refresh" },
                         )
                     };
-                    Out {
-                        embed: reply(text),
-                        components: vec![reexport_update_row(ctx.discord_id, true)],
-                        below: Vec::new(),
-                        overflow: None,
-                        files: Vec::new(),
-                        reexport_owner: None,
-                    }
+                    Out::with_row(reply(text), update_action_row(ctx.discord_id, true, fresh, btn_label, true))
                 }
-                ReexportPlan::AlreadyRunning(msg) => reply(msg).into(),
+                ReexportPlan::AlreadyRunning(msg) => Out::with_row(reply(msg), progress_row(ctx.discord_id)),
                 ReexportPlan::Ready { message, guard, notification, mode } => {
                     self.notify_when_indexed(user.id, ctx.discord_id, IndexNotify::Dm, guard, notification, mode);
-                    reply(message).into()
+                    Out::with_row(reply(message), progress_row(ctx.discord_id))
                 }
             });
         }
         if self.ingest.is_busy(user.discord_hash) {
-            return Ok(reply("Your history is downloading now. It will be up to date when it finishes.").into());
+            let status = self.ingest.import_status(user.id).map(|s| format!("\n{s}")).unwrap_or_default();
+            return Ok(Out::with_row(
+                reply(format!("Your history is already downloading. Check back soon!{status}")),
+                progress_row(ctx.discord_id),
+            ));
         }
         use crate::ingest::{DIRECT_IMPORT_LIMIT, SyncStatus, drastic_drift};
         let (n, status) = self.ingest.sync(user).await?;
@@ -2519,6 +2753,8 @@ impl Bot {
                 stored.reexport_needed || drastic_drift(stored.stored_rows(), upstream_rows).is_some()
             }
         };
+        let summary = format!("{} · **{}** total", count(n, "new listen"), num(stored.listens));
+        let uncounted = format_uncounted_subtext(&stored.uncounted_note());
         // When stored history lacks required data (schema/metadata bump or drift) and a rebuild can run without
         // requesting a brand-new export (<=10k listens via direct paging, or an existing unexpired LB export),
         // kick it off automatically in the background.
@@ -2542,89 +2778,77 @@ impl Bot {
                 && let ReexportPlan::Ready { guard, notification, mode, .. } = self.plan_full_export(&stored, false, false)
             {
                 self.notify_when_indexed(stored.id, ctx.discord_id, IndexNotify::Silent, guard, notification, mode);
-                let reason = if drifted {
-                    "Your ListenBrainz history changed significantly"
+                let detail = if drifted {
+                    if direct {
+                        "Your history changed a lot, so we're refreshing it in the background."
+                    } else {
+                        "Your history changed a lot, so we're refreshing it in the background using your existing ListenBrainz export."
+                    }
+                } else if direct {
+                    "Filling in app info (like Spotify or Apple Music) for older listens in the background."
                 } else {
-                    "Your stored history is missing newer data"
+                    "Filling in app info for older listens in the background using your existing ListenBrainz export."
                 };
-                let how = if direct {
-                    "updating it directly from ListenBrainz in the background"
-                } else {
-                    "updating it in the background using your existing ListenBrainz export"
-                };
-                let detail = format!("{reason} — {how}.");
-                let embed = reply(format!("{} · **{}** in total. {detail}{}", count(n, "new listen"), num(stored.listens), stored.uncounted_note()));
-                return Ok(embed.into());
+                return Ok(Out::with_row(
+                    reply(format!("{summary}\n{detail}{uncounted}")),
+                    progress_row(ctx.discord_id),
+                ));
             }
         }
-        let reexport_hint = |diff: i64| {
-            if no_token {
-                format!(
-                    "Your ListenBrainz history changed a lot (**{}** listens differ). Click **Re-import full history** or run {} to re-import it.",
-                    num(diff), self.cmd_mention("login"),
-                )
-            } else {
-                format!(
-                    "Your ListenBrainz history changed a lot (**{}** listens differ). Click **Re-import full history** or run `,update full` to re-import it.",
-                    num(diff),
-                )
-            }
-        };
-        let mut show_reexport_btn = drifted;
-        let status = match status {
-            SyncStatus::Reconciled => {
-                show_reexport_btn = false;
-                "Reconciled recent edits with ListenBrainz.".to_owned()
-            }
+        let mut components: Vec<Component> = Vec::new();
+        let status_text = match status {
+            SyncStatus::Reconciled => "All caught up! ✨ Synced your recent edits.".to_owned(),
             SyncStatus::Current => {
-                show_reexport_btn = false;
                 if missing_metadata {
                     if no_token {
-                        format!("Your history is in sync with ListenBrainz. Older listens are missing newer metadata (like listening sources) — run {} to backfill.", self.cmd_mention("login"))
+                        components.push(update_action_row(ctx.discord_id, true, false, "Save token & fill in", true));
+                        "You're all caught up! ✨\n\nOlder listens are missing app info (like Spotify or Apple Music). Save your token once to fill it in (future refreshes will be 1 click).".to_owned()
                     } else {
-                        "Your history is in sync with ListenBrainz. Older listens are missing newer metadata (like listening sources) — run `,update full` to backfill.".to_owned()
+                        components.push(update_action_row(ctx.discord_id, false, false, "Fill in older listens", true));
+                        "You're all caught up! ✨\n\nOlder listens are missing app info (like Spotify or Apple Music). Click below to fill it in.".to_owned()
                     }
                 } else {
-                    "Your history is in sync with ListenBrainz. Use `,update fresh` for older edits.".to_owned()
+                    "You're all caught up! ✨\n-# Edited or deleted old listens? Run `,update fresh`.".to_owned()
                 }
             }
             SyncStatus::MissingRows(diff) => {
-                if drastic_drift(stored.stored_rows(), stored.stored_rows() + diff).is_some() {
-                    show_reexport_btn = true;
-                    reexport_hint(diff)
-                } else if no_token {
-                    format!("ListenBrainz has {} more listens than are stored. Run {} for a fresh import.", num(diff), self.cmd_mention("login"))
+                let big = drastic_drift(stored.stored_rows(), stored.stored_rows() + diff).is_some();
+                let why = if big { "looks like a big import" } else { "usually older imported plays" };
+                components.push(reexport_update_row(ctx.discord_id, no_token));
+                if no_token {
+                    format!("ListenBrainz has **{}** more listens ({why}). Save your token once to pull them in (future updates will be 1 click).", num(diff))
                 } else {
-                    format!("ListenBrainz has {} more listens than are stored. Run `,update full` to re-import.", num(diff))
+                    format!("ListenBrainz has **{}** more listens ({why}). Click below to pull them in.", num(diff))
                 }
             }
             SyncStatus::DeletedRows(diff) => {
-                if drastic_drift(stored.stored_rows(), stored.stored_rows().saturating_sub(diff)).is_some() {
-                    show_reexport_btn = true;
-                    reexport_hint(diff)
+                let big = drastic_drift(stored.stored_rows(), stored.stored_rows().saturating_sub(diff)).is_some();
+                let label = if no_token { "Save token & re-sync" } else { "Fresh history sync" };
+                components.push(update_action_row(ctx.discord_id, no_token, true, label, big));
+                if big {
+                    if no_token {
+                        format!("ListenBrainz has **{}** fewer listens (looks like deleted plays). Save your token once to re-sync (future updates will be 1 click).", num(diff))
+                    } else {
+                        format!("ListenBrainz has **{}** fewer listens (looks like deleted plays). Click below for a fresh sync.", num(diff))
+                    }
                 } else {
-                    format!(
-                        "ListenBrainz shows {} fewer listens than stored (counter lag or older deletions). For older deletions {}.",
-                        num(diff),
-                        if no_token { format!("run {} for a fresh import", self.cmd_mention("login")) } else { "use `,update fresh`".into() },
-                    )
+                    format!("ListenBrainz shows **{}** fewer listens (usually a small delay, or older deleted plays).", num(diff))
                 }
             }
             SyncStatus::NeedsExport => {
-                show_reexport_btn = true;
+                components.push(reexport_update_row(ctx.discord_id, no_token));
                 if no_token {
-                    format!("Your history needs a full re-import. Click **Re-import full history** or run {} to sync it again.", self.cmd_mention("login"))
+                    "Your history needs a full refresh to match ListenBrainz. Save your token once to update (future updates will be 1 click).".to_owned()
                 } else {
-                    "Your history needs a full re-import. Click **Re-import full history** or run `,update full` to sync it.".to_owned()
+                    "Your history needs a full refresh to match ListenBrainz. Click below to update.".to_owned()
                 }
             }
             SyncStatus::Unverified => {
-                show_reexport_btn = false;
-                "The total could not be verified. Run the update again to check.".to_owned()
+                components.push(retry_update_row(ctx.discord_id));
+                "Couldn't check your total with ListenBrainz right now. Try again!".to_owned()
             }
         };
-        let embed = reply(format!("{} · **{}** in total. {status}{}", count(n, "new listen"), num(stored.listens), stored.uncounted_note()));
-        let components = if show_reexport_btn { vec![reexport_update_row(ctx.discord_id, no_token)] } else { Vec::new() };
+        let embed = reply(format!("{summary}\n{status_text}{uncounted}"));
         Ok(Out { embed, components, below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None })
     }
 
@@ -2947,8 +3171,22 @@ async fn dm_card(http: &Client, discord_id: i64, components: &[Component]) -> Re
 }
 
 
-/// `/login`'s form, also opened by the login card's button.
-fn login_modal() -> InteractionResponse {
+/// Context for the `/login` modal so titles and guidance match why the user opened it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginModalMode {
+    Connect,
+    Reconnect,
+    Resync { fresh: bool },
+}
+
+/// Formats `User::uncounted_note()` as a subtle Discord subtext line (`-# ...`), or empty when none.
+fn format_uncounted_subtext(note: &str) -> String {
+    let trimmed = note.trim();
+    if trimmed.is_empty() { String::new() } else { format!("\n-# {trimmed}") }
+}
+
+/// Shared User token input wrapped in a Discord `Label` for both login and token-refresh modals.
+fn token_input_label() -> Component {
     #[allow(deprecated)] // `label` now lives on the Label component
     let input = TextInput {
         custom_id: "token".into(),
@@ -2956,60 +3194,70 @@ fn login_modal() -> InteractionResponse {
         label: None,
         max_length: Some(100),
         min_length: Some(10),
-        placeholder: Some("User token from listenbrainz.org/settings".into()),
+        placeholder: Some("Paste your User token here...".into()),
         required: Some(true),
         style: TextInputStyle::Short,
         value: None,
     };
-    let help = TextDisplay {
-        content: format!("Copy your **User token** from {SETTINGS}."),
-        id: None,
-    };
-    let label = Label {
+    Component::Label(Label {
         component: Box::new(Component::TextInput(input)),
-        description: None,
+        description: Some("The secret code from Settings (not your username or password).".into()),
         id: None,
-        label: "ListenBrainz token".into(),
+        label: "ListenBrainz User token".into(),
+    })
+}
+
+/// `/login`'s form, also opened by onboarding and tokenless refresh buttons.
+fn login_modal(mode: LoginModalMode) -> InteractionResponse {
+    let (custom_id, title, intro) = match mode {
+        LoginModalMode::Connect => (
+            "login",
+            "Connect ListenBrainz",
+            format!(
+                "1. Open {SETTINGS} and sign in.\n\
+                 2. Copy your **User token**.\n\
+                 3. Paste it below (only you can see this)."
+            ),
+        ),
+        LoginModalMode::Reconnect => (
+            "login",
+            "Reconnect ListenBrainz",
+            format!(
+                "Paste your **User token** from {SETTINGS} to refresh your history or switch accounts (only you can see this)."
+            ),
+        ),
+        LoginModalMode::Resync { fresh } => (
+            if fresh { "login:fresh" } else { "login" },
+            "Refresh ListenBrainz History",
+            format!("Paste your **User token** from {SETTINGS} to refresh your history. Leave **Keep token saved** checked so future refreshes are 1 click."),
+        ),
     };
-    let retention = SelectMenu {
-        channel_types: None,
+    let help = Component::TextDisplay(TextDisplay { content: intro, id: None });
+    let retention = Checkbox {
         custom_id: "keep_token".into(),
-        default_values: None,
-        disabled: false,
+        default: Some(true),
         id: None,
-        kind: SelectMenuType::Text,
-        max_values: Some(1),
-        min_values: Some(1),
-        options: Some(vec![
-            SelectMenuOption {
-                default: true,
-                description: Some("One-command full syncs & faster limits; stored encrypted".into()),
-                emoji: None,
-                label: "Keep encrypted (Recommended)".into(),
-                value: "keep".into(),
-            },
-            SelectMenuOption {
-                default: false,
-                description: Some("Most private; future full syncs need /login again".into()),
-                emoji: None,
-                label: "Delete after import".into(),
-                value: "delete".into(),
-            },
-        ]),
-        placeholder: None,
-        required: Some(true),
     };
-    let retention_label = Label {
-        component: Box::new(Component::SelectMenu(retention)),
-        description: Some("Encrypted & tied to your Discord account. Delete anytime in /privacy.".into()),
+    let retention_label = Component::Label(Label {
+        component: Box::new(Component::Checkbox(retention)),
+        description: Some("Lets you refresh history & ❤️/💔 tracks in 1 click. Encrypted; delete anytime in /privacy.".into()),
         id: None,
-        label: "Save token after import?".into(),
-    };
-    ModalBuilder::new(
-        "login",
-        "Connect to ListenBrainz",
-        [Component::TextDisplay(help), Component::Label(label), Component::Label(retention_label)],
-    ).build()
+        label: "Keep token saved (recommended)".into(),
+    });
+    ModalBuilder::new(custom_id, title, [help, token_input_label(), retention_label]).build()
+}
+
+/// Instant token-save / token-renewal modal (used by `/privacy` and ❤️/💔 prompts) that never resets history.
+fn token_modal(renew: bool) -> InteractionResponse {
+    let title = if renew { "Update ListenBrainz Token" } else { "Save ListenBrainz Token" };
+    let help = Component::TextDisplay(TextDisplay {
+        content: format!(
+            "1. Open {SETTINGS} and copy your **User token**.\n\
+             2. Paste it below for 1-click refreshes & ❤️/💔 buttons (encrypted; your history stays untouched)."
+        ),
+        id: None,
+    });
+    ModalBuilder::new(TOKEN_BUTTON, title, [help, token_input_label()]).build()
 }
 
 /// The answer of the form field `id`: a text, or the picked options.
@@ -3020,6 +3268,19 @@ fn modal_values(c: &ModalInteractionComponent, id: &str) -> Option<Vec<String>> 
         ModalInteractionComponent::CheckboxGroup(g) if g.custom_id == id => Some(g.values.clone()),
         ModalInteractionComponent::Label(l) => modal_values(&l.component, id),
         ModalInteractionComponent::ActionRow(r) => r.components.iter().find_map(|c| modal_values(c, id)),
+        _ => None,
+    }
+}
+
+/// Boolean answer from a Checkbox modal field `id`, with backward-compatible fallback for legacy `keep`/`delete` selects.
+fn modal_bool(c: &ModalInteractionComponent, id: &str) -> Option<bool> {
+    match c {
+        ModalInteractionComponent::Checkbox(cb) if cb.custom_id == id => Some(cb.value),
+        ModalInteractionComponent::StringSelect(s) if s.custom_id == id => {
+            Some(s.values.first().map(String::as_str) != Some("delete"))
+        }
+        ModalInteractionComponent::Label(l) => modal_bool(&l.component, id),
+        ModalInteractionComponent::ActionRow(r) => r.components.iter().find_map(|c| modal_bool(c, id)),
         _ => None,
     }
 }
@@ -3172,11 +3433,11 @@ fn remove_confirm_card(owner: i64) -> Out {
     }
 }
 
-/// Parses `reexp:{u|c}:{owner}`.
+/// Parses `reexp:{u|f|c}:{owner}`.
 fn parse_reexport_button(id: &str) -> Option<(&str, i64)> {
     let mut parts = id.strip_prefix("reexp:")?.split(':');
     let source = parts.next()?;
-    if !matches!(source, "u" | "c") {
+    if !matches!(source, "u" | "f" | "c") {
         return None;
     }
     let owner = parts.next()?.parse().ok()?;
@@ -3184,6 +3445,20 @@ fn parse_reexport_button(id: &str) -> Option<(&str, i64)> {
         return None;
     }
     Some((source, owner))
+}
+
+/// Parses `upd:{prog|retry}:{owner}`.
+fn parse_update_button(id: &str) -> Option<(&str, i64)> {
+    let mut parts = id.strip_prefix("upd:")?.split(':');
+    let action = parts.next()?;
+    if !matches!(action, "prog" | "retry") {
+        return None;
+    }
+    let owner = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((action, owner))
 }
 
 enum IndexNotify {
@@ -3234,9 +3509,9 @@ impl Bot {
         if !self.ingest.is_importing(user.id) {
             let had = self.db().clear_stored_token(user.id, false).await?;
             return Ok(if had {
-                "Your stored ListenBrainz token has been deleted. Your history is untouched."
+                "Your saved ListenBrainz token has been deleted. Your listening history is untouched!"
             } else {
-                "No ListenBrainz token is stored on the bot."
+                "No ListenBrainz token is saved right now."
             });
         }
         // A full import is running: clear keep_token so the import (`run_index`) drops lb_token when it ends.
@@ -3245,37 +3520,37 @@ impl Bot {
         if !self.ingest.is_importing(user.id) {
             let had = self.db().clear_stored_token(user.id, false).await?;
             return Ok(if had || changed {
-                "Your stored ListenBrainz token has been deleted. Your history is untouched."
+                "Your saved ListenBrainz token has been deleted. Your listening history is untouched!"
             } else {
-                "No ListenBrainz token is stored on the bot."
+                "No ListenBrainz token is saved right now."
             });
         }
         Ok(if changed {
-            "An import is running — your token will be deleted as soon as it finishes."
+            "A download is running. Your token will be deleted as soon as it finishes."
         } else if user.lb_token.is_some() {
-            "An import is running — your token is already set to be deleted when it succeeds. If it fails, `/privacy` can delete it."
+            "A download is running. Your token is already set to be deleted when it finishes (if it fails, `/privacy` can remove it)."
         } else {
-            "No ListenBrainz token is stored on the bot."
+            "No ListenBrainz token is saved right now."
         })
     }
 
-    /// Interactive `/privacy` card showing global WhoKnows visibility and stored-token controls.
+    /// Interactive `/privacy` card showing global WhoKnows visibility and saved-token controls.
     fn privacy_card(&self, owner: i64, hidden: bool, user: &crate::db::User, notice: Option<&str>) -> Out {
         let has_token = user.lb_token.is_some();
         let importing = self.ingest.is_importing(user.id);
-        let (status, button_label, style) = if hidden {
-            ("Global leaderboards: **Hidden**", "Show me in global leaderboards", ButtonStyle::Primary)
+        let (status, button_label) = if hidden {
+            ("**Global leaderboards:** Hidden *(only you & your servers)*", "Show in global leaderboards")
         } else {
-            ("Global leaderboards: **Visible**", "Hide me from global leaderboards", ButtonStyle::Secondary)
+            ("**Global leaderboards:** Visible *(shown in `/gwk`)*", "Hide from global leaderboards")
         };
         let token_status = if has_token && user.keep_token {
-            "Saved ListenBrainz token: **Encrypted** (enables `,update full` & faster syncing)"
+            "**Saved token:** Saved & encrypted *(enables 1-click refreshes & ❤️/💔)*"
         } else if has_token && importing {
-            "Saved ListenBrainz token: **Deleting after current import**"
+            "**Saved token:** Deleting after current download *(your account stays linked)*"
         } else if has_token {
-            "Saved ListenBrainz token: **Kept temporarily for import retry**"
+            "**Saved token:** Saved temporarily for current download"
         } else {
-            "Saved ListenBrainz token: **None**"
+            "**Saved token:** Not saved *(your account stays linked; save once for 1-click refreshes & ❤️/💔)*"
         };
         let mut desc = format!("{status}\n{token_status}");
         if let Some(note) = notice {
@@ -3283,40 +3558,19 @@ impl Bot {
         }
         let embed = EmbedBuilder::new()
             .color(COLOR)
-            .title("Privacy settings")
+            .title("Privacy & Token Settings")
             .description(desc)
-            .footer(EmbedFooterBuilder::new("Use /selfblock or /selfunblock to control your visibility in this server"))
+            .footer(EmbedFooterBuilder::new("Use /selfblock or /selfunblock for this server only"))
             .build();
-        let mut buttons = vec![Component::Button(Button {
-            custom_id: Some(format!("priv:{owner}")),
-            disabled: false,
-            emoji: None,
-            id: None,
-            label: Some(button_label.into()),
-            sku_id: None,
-            style,
-            url: None,
-        })];
+        let mut buttons = vec![action_button(format!("priv:{owner}"), button_label, ButtonStyle::Secondary)];
         if has_token && (user.keep_token || !importing) {
-            buttons.push(Component::Button(Button {
-                custom_id: Some(format!("deltok:{owner}")),
-                disabled: false,
-                emoji: None,
-                id: None,
-                label: Some("Delete stored token".into()),
-                sku_id: None,
-                style: ButtonStyle::Danger,
-                url: None,
-            }));
+            buttons.push(action_button(TOKEN_RENEW_BUTTON, "Update token", ButtonStyle::Secondary));
+            buttons.push(action_button(format!("deltok:{owner}"), "Delete token", ButtonStyle::Danger));
+        } else if !has_token {
+            buttons.push(get_token_button());
+            buttons.push(action_button(TOKEN_BUTTON, "Save token", ButtonStyle::Primary));
         }
-        Out {
-            embed,
-            components: vec![Component::ActionRow(ActionRow { components: buttons, id: None })],
-            below: Vec::new(),
-            overflow: None,
-            files: Vec::new(),
-            reexport_owner: None,
-        }
+        Out::with_row(embed, Component::ActionRow(ActionRow { components: buttons, id: None }))
     }
 
     /// Interactive `/help` card with clickable slash command mentions and a category selector.
@@ -3636,12 +3890,13 @@ pub(crate) mod tests {
         });
         let ctx = Ctx { received: Instant::now(), discord_id: 9142, guild: None, name: "Login caller".into() };
         let guard = bot.ingest.claim(db.1.id(ctx.discord_id)).unwrap();
-        let out = bot.login(&ctx, "token", false, "login-token", guard).await?;
-        assert!(out.description.unwrap().contains("Connected as"));
+        let out = bot.login(&ctx, "token", false, false, "login-token", guard).await?;
+        assert!(out.embed.description.unwrap().contains("Connected as"));
+        assert_eq!(out.components.len(), 1, "login reply includes Check progress button");
         let user = db.user_by_discord(ctx.discord_id).await?.unwrap();
         for _ in 0..3 {
             let out = bot.update_cmd(&ctx, &user, UpdateKind::Normal).await?.embed;
-            assert!(out.description.unwrap().contains("a message comes when it finishes"));
+            assert!(out.description.unwrap().contains("We'll message you"));
         }
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server).await???;
@@ -3706,7 +3961,7 @@ pub(crate) mod tests {
                     if path.contains("users/@me") {
                         assert!(request.contains(r#""recipient_id":"9140""#));
                     } else if path.contains("/messages") {
-                        assert!(request.contains(if success { "Your history is downloaded" } else { "could not be verified or completed" }));
+                        assert!(request.contains(if success { "All done!" } else { "Couldn't finish downloading" }));
                     }
                     let status = if !delivery_allowed && path.contains("/messages") { "403 Forbidden" } else { "200 OK" };
                     let header = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n", body.len());
@@ -3720,10 +3975,10 @@ pub(crate) mod tests {
             let user = db.user(id).await?;
             let existing = already_running.then(|| bot.ingest.claim(user.discord_hash).unwrap());
             let out = bot.update_cmd(&ctx, &user, UpdateKind::Normal).await?.embed;
-            assert!(out.description.unwrap().contains("You'll get a DM"));
+            assert!(out.description.unwrap().contains("get a DM"));
             for _ in 0..3 {
                 let out = bot.update_cmd(&ctx, &db.user(id).await?, UpdateKind::Normal).await?.embed;
-                assert!(out.description.unwrap().contains("a message comes when it finishes"));
+                assert!(out.description.unwrap().contains("We'll message you"));
             }
             release.send(()).unwrap();
             let running = existing.map(|guard| {
@@ -4222,13 +4477,76 @@ pub(crate) mod tests {
         removal().await?;
         let guard = Bot::acknowledge_login(Some(guard), removal()).await?.expect("login owns the account");
         let (login, fake) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(bot.login(&ctx, "invalid", false, "", guard), reply_after(listener, removal(), r#"{"valid":false}"#))
+            tokio::join!(bot.login(&ctx, "invalid", false, false, "", guard), reply_after(listener, removal(), r#"{"valid":false}"#))
         }).await?;
         fake?;
-        assert!(login?.description.unwrap().contains("Invalid token"));
+        let login = login?;
+        assert!(login.embed.title.as_deref().unwrap_or_default().contains("didn't work"));
+        assert_eq!(login.components.len(), 1, "invalid token offers Get your token + Try again buttons");
         assert!(bot.index_notifications.lock().unwrap().is_empty());
+        let fresh_interaction: Interaction = serde_json::from_value(serde_json::json!({
+            "id": "2", "application_id": "2", "type": 5, "token": "fixture",
+            "attachment_size_limit": 0, "authorizing_integration_owners": {}, "entitlements": [],
+            "data": {"custom_id": "login:fresh", "components": []},
+            "user": {"id": ctx.discord_id.to_string(), "username": "tester", "discriminator": "0"},
+        }))?;
+        let fresh_event = Event::InteractionCreate(Box::new(twilight_model::gateway::payload::incoming::InteractionCreate(fresh_interaction)));
+        assert!(bot.reserve_login(&fresh_event).is_some(), "login:fresh must also reserve the account");
+
         bot.run_embed(&ctx, user, Cmd::Remove { confirm: true, interactive: false }).await?;
         assert!(db.user_by_discord(ctx.discord_id).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn save_token_updates_in_place_without_resetting_indexed_history() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let owner_id = 9157_i64;
+        let id = db.upsert_user_opt(owner_id, "save-tok-user", "old-tok", false).await?;
+        db.finish_index(id).await?;
+        assert!(db.user(id).await?.lb_token.is_none());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"valid":true,"user_name":"someone-else"}"#,
+                r#"{"valid":true,"user_name":"save-tok-user"}"#,
+            ] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await?;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(resp.as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{address}"), String::new()));
+        let ctx = Ctx { received: Instant::now(), discord_id: owner_id, guild: None, name: "Alice".into() };
+
+        // Different ListenBrainz account refuses to overwrite and offers Switch account.
+        let wrong = bot.save_token(&ctx, "other-user-token", "tok").await?;
+        assert_eq!(wrong.embed.title.as_deref(), Some("Different ListenBrainz account"));
+        assert!(db.user(id).await?.lb_token.is_none());
+
+        // Same ListenBrainz account saves encrypted token in place without resetting `indexed`.
+        let ok = bot.save_token(&ctx, "new-valid-token", "tok").await?;
+        assert!(ok.embed.description.unwrap().contains("Token saved for **save-tok-user**"));
+        let stored = db.user(id).await?;
+        assert!(stored.indexed && stored.keep_token && stored.lb_token.is_some());
+        assert_eq!(db.token_for_discord(&stored, owner_id)?.as_deref().map(String::as_str), Some("new-valid-token"));
+
+        // import_progress_card reports ready for an idle indexed user.
+        let progress = bot.import_progress_card(owner_id, &stored);
+        assert!(progress.embed.description.unwrap().contains("All done!"));
+
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        db.delete_user(id).await?;
         Ok(())
     }
 
@@ -4709,7 +5027,8 @@ pub(crate) mod tests {
             (format!("help:{o}"), "stats"), (format!("wkp:{o}:a:1:1:0:0"), ""), (format!("top:{o}:{id}:a:7:0:0"), ""),
             (format!("crp:{o}:{id}:0:0"), ""), (format!("ns:{o}:a:1"), "1"), (format!("fls:{o}:0"), "g"), (format!("prf:{o}:"), "month"),
             (format!("flp:{o}:g:0:0:0"), ""), (format!("ov:{o}:1:0:0"), ""), (format!("ch:{o}:0:a:3x3:7:1:0:0:0"), ""),
-            (format!("reexp:u:{o}"), ""), (format!("reexp:c:{o}"), ""),
+            (format!("reexp:u:{o}"), ""), (format!("reexp:f:{o}"), ""), (format!("reexp:c:{o}"), ""),
+            (format!("upd:prog:{o}"), ""), (format!("upd:retry:{o}"), ""),
         ] {
             let sent = press(stranger, custom_id.clone(), value).await?;
             assert!(sent.len() == 1 && sent[0].contains("Only the person who ran the command can"), "{custom_id}: {sent:?}");
@@ -4742,22 +5061,107 @@ pub(crate) mod tests {
 
     #[test]
     fn login_modal_defaults_to_keep_and_public_explore_needs_no_account() {
-        let modal = login_modal();
-        let data = modal.data.expect("modal data");
-        let comps = data.components.expect("modal components");
-        let select = comps.iter().find_map(|c| match c {
-            Component::Label(l) => match l.component.as_ref() {
-                Component::SelectMenu(s) if s.custom_id == "keep_token" => Some(s),
+        for mode in [
+            LoginModalMode::Connect,
+            LoginModalMode::Reconnect,
+            LoginModalMode::Resync { fresh: false },
+            LoginModalMode::Resync { fresh: true },
+        ] {
+            let modal = login_modal(mode);
+            let data = modal.data.expect("modal data");
+            let title = data.title.as_deref().expect("modal title");
+            assert!(title.chars().count() <= 45, "modal title too long: {title}");
+            let expected_id = if matches!(mode, LoginModalMode::Resync { fresh: true }) { "login:fresh" } else { "login" };
+            assert_eq!(data.custom_id.as_deref(), Some(expected_id));
+            let comps = data.components.expect("modal components");
+            for comp in &comps {
+                twilight_validate::component::component_v2(comp).expect("valid modal component");
+            }
+            let checkbox = comps.iter().find_map(|c| match c {
+                Component::Label(l) => match l.component.as_ref() {
+                    Component::Checkbox(cb) if cb.custom_id == "keep_token" => Some(cb),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        }).expect("keep_token select menu");
-        let opts = select.options.as_ref().expect("options");
-        assert_eq!(opts.len(), 2);
-        assert_eq!(opts[0].value, "keep");
-        assert!(opts[0].default);
-        assert_eq!(opts[1].value, "delete");
-        assert!(!opts[1].default);
+            }).expect("keep_token checkbox");
+            assert_eq!(checkbox.default, Some(true));
+        }
+
+        for renew in [false, true] {
+            let modal = token_modal(renew);
+            let data = modal.data.expect("token modal data");
+            assert_eq!(data.custom_id.as_deref(), Some(TOKEN_BUTTON));
+            assert!(data.title.as_deref().unwrap().chars().count() <= 45);
+            for comp in data.components.as_ref().expect("components") {
+                twilight_validate::component::component_v2(comp).expect("valid token modal component");
+            }
+        }
+
+        // modal_bool handles both Checkbox (new) and legacy StringSelect submissions.
+        let checked: ModalInteractionComponent = serde_json::from_value(serde_json::json!({
+            "type": 18, "id": 1,
+            "component": { "type": 23, "id": 2, "custom_id": "keep_token", "value": true }
+        })).unwrap();
+        let unchecked: ModalInteractionComponent = serde_json::from_value(serde_json::json!({
+            "type": 18, "id": 1,
+            "component": { "type": 23, "id": 2, "custom_id": "keep_token", "value": false }
+        })).unwrap();
+        let legacy_delete: ModalInteractionComponent = serde_json::from_value(serde_json::json!({
+            "type": 18, "id": 1,
+            "component": { "type": 3, "id": 2, "custom_id": "keep_token", "values": ["delete"] }
+        })).unwrap();
+        assert_eq!(modal_bool(&checked, "keep_token"), Some(true));
+        assert_eq!(modal_bool(&unchecked, "keep_token"), Some(false));
+        assert_eq!(modal_bool(&legacy_delete, "keep_token"), Some(false));
+
+        // Every onboarding, token, and update card validates under Components V2 and follows Discord button guidelines.
+        let sample_user = |with_token: bool| crate::db::User {
+            id: 1,
+            discord_hash: 1,
+            lb_name: "bohkrik".into(),
+            lb_token: with_token.then(|| vec![1, 2, 3]),
+            keep_token: with_token,
+            indexed: true,
+            last_ts: 0,
+            listens: 100,
+            skipped: 0,
+            duplicates: 0,
+            tz: None,
+            export_id: None,
+            export_requested_at: None,
+            export_boundary_verified: true,
+            counting_version: crate::db::COUNTING_VERSION,
+            history_version: crate::db::HISTORY_VERSION,
+            reexport_needed: false,
+        };
+        let connected_tok = sample_user(true);
+        let connected_notok = sample_user(false);
+        for out in [
+            login_first(),
+            login_card(42, None),
+            login_card(42, Some(&connected_tok)),
+            login_card(42, Some(&connected_notok)),
+            token_needed_for_feedback(false),
+            token_needed_for_feedback(true),
+            Bot::invalid_token_card(LOGIN_BUTTON),
+            Bot::invalid_token_card(TOKEN_RENEW_BUTTON),
+        ] {
+            let built = out.card();
+            twilight_validate::message::components(&built, true).expect("valid V2 card");
+            for row in &out.components {
+                if let Component::ActionRow(r) = row {
+                    let primaries = r.components.iter().filter(|c| matches!(c, Component::Button(b) if b.style == ButtonStyle::Primary)).count();
+                    assert!(primaries <= 1, "Discord guidelines: at most 1 Primary button per row");
+                    for c in &r.components {
+                        if let Component::Button(b) = c
+                            && let Some(lbl) = &b.label
+                        {
+                            assert!(lbl.chars().count() <= 38, "button label exceeds Discord 38-char guideline: {lbl}");
+                        }
+                    }
+                }
+            }
+        }
 
         assert!(!Cmd::Explore(crate::explore::ExploreCmd::Radio { prompt: "artist:Radiohead".into(), mode: "easy".into() }).requires_account());
         assert!(!Cmd::Explore(crate::explore::ExploreCmd::Color { hex: "eb743b".into() }).requires_account());
@@ -4788,8 +5192,9 @@ pub(crate) mod tests {
 
         let empty_prefix = bot.run(&server, Cmd::Prefix(None)).await.unwrap().embed.description.unwrap();
         assert!(empty_prefix.contains("1 to 5"));
-        let bad_login = bot.login(&dm, "not\nvalid", false, "tok", bot.ingest.claim(999).unwrap()).await.unwrap().description.unwrap();
-        assert!(bad_login.contains("Invalid token"));
+        let bad_login = bot.login(&dm, "not\nvalid", false, false, "tok", bot.ingest.claim(999).unwrap()).await.unwrap();
+        assert!(bad_login.embed.title.as_deref().unwrap_or_default().contains("didn't work"));
+        assert_eq!(bad_login.components.len(), 1);
 
         let registered_dm = Ctx { received: Instant::now(), discord_id: 912, guild: None, name: "DM user".into() };
         let u = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok", true).await?;
@@ -4817,8 +5222,8 @@ pub(crate) mod tests {
         // 2) Failed/idle unindexed import with keep_token=false: deletes immediately and shows Delete button on /privacy before deletion.
         let u_retry = bot.db().upsert_user_opt(registered_dm.discord_id, "dm-rejection-user", "tok-retry", false).await?;
         let retry_card = bot.run(&registered_dm, Cmd::Privacy { set: None, delete_token: false, interactive: true }).await?;
-        assert!(retry_card.embed.description.as_deref().unwrap_or_default().contains("for import retry"));
-        assert_eq!(match &retry_card.components[0] { Component::ActionRow(r) => r.components.len(), _ => 0 }, 2);
+        assert!(retry_card.embed.description.as_deref().unwrap_or_default().contains("Saved temporarily"));
+        assert_eq!(match &retry_card.components[0] { Component::ActionRow(r) => r.components.len(), _ => 0 }, 3);
         let cleared_retry = bot.run_text(&registered_dm, DEFAULT_PREFIX, Cmd::Privacy { set: None, delete_token: true, interactive: false }).await.embed.description.unwrap();
         assert!(cleared_retry.contains("has been deleted"), "{cleared_retry}");
         assert!(bot.db().user(u_retry).await?.lb_token.is_none());
@@ -4844,11 +5249,17 @@ pub(crate) mod tests {
     #[test]
     fn reexport_button_parsing_and_rows() {
         assert_eq!(parse_reexport_button("reexp:u:42"), Some(("u", 42)));
+        assert_eq!(parse_reexport_button("reexp:f:42"), Some(("f", 42)));
         assert_eq!(parse_reexport_button("reexp:c:999999999999"), Some(("c", 999999999999)));
         assert_eq!(parse_reexport_button("reexp:x:42"), None);
         assert_eq!(parse_reexport_button("reexp:u:abc"), None);
         assert_eq!(parse_reexport_button("reexp:u:42:extra"), None);
         assert_eq!(parse_reexport_button("reexp:42"), None);
+
+        assert_eq!(parse_update_button("upd:prog:42"), Some(("prog", 42)));
+        assert_eq!(parse_update_button("upd:retry:42"), Some(("retry", 42)));
+        assert_eq!(parse_update_button("upd:other:42"), None);
+        assert_eq!(parse_update_button("upd:prog:42:extra"), None);
 
         let with_token = reexport_update_row(42, false);
         let Component::ActionRow(r) = &with_token else { panic!() };
@@ -4862,6 +5273,42 @@ pub(crate) mod tests {
         assert!(matches!(&r.components[0], Component::Button(b) if b.style == ButtonStyle::Link && b.url.is_some()));
         assert!(matches!(&r.components[1], Component::Button(b) if b.custom_id.as_deref() == Some("reexp:u:42")));
         twilight_validate::message::components(&card(&reply("Drifted."), &[no_token]), true).unwrap();
+
+        let fresh_row = update_action_row(42, true, true, "Add token & re-sync", false);
+        let Component::ActionRow(r) = &fresh_row else { panic!() };
+        assert_eq!(r.components.len(), 2);
+        assert!(matches!(&r.components[1], Component::Button(b) if b.custom_id.as_deref() == Some("reexp:f:42") && b.style == ButtonStyle::Secondary));
+        twilight_validate::message::components(&card(&reply("Deleted."), &[fresh_row]), true).unwrap();
+
+        twilight_validate::message::components(&card(&reply("Working."), &[progress_row(42)]), true).unwrap();
+        twilight_validate::message::components(&card(&reply("Retry."), &[retry_update_row(42)]), true).unwrap();
+
+        // uncounted_note formats large counts with commas and format_uncounted_subtext turns it into a Discord subtext line.
+        let mut with_dupes = crate::db::User {
+            id: 1,
+            discord_hash: 1,
+            lb_name: "bohkrik".into(),
+            lb_token: None,
+            keep_token: false,
+            indexed: true,
+            last_ts: 0,
+            listens: 72_075,
+            skipped: 0,
+            duplicates: 7_701,
+            tz: None,
+            export_id: None,
+            export_requested_at: None,
+            export_boundary_verified: true,
+            counting_version: crate::db::COUNTING_VERSION,
+            history_version: crate::db::HISTORY_VERSION,
+            reexport_needed: false,
+        };
+        assert_eq!(
+            format_uncounted_subtext(&with_dupes.uncounted_note()),
+            "\n-# Not counted (like Last.fm): 7,701 duplicate plays (double-tracking or overlapping imports).",
+        );
+        with_dupes.duplicates = 0;
+        assert_eq!(format_uncounted_subtext(&with_dupes.uncounted_note()), "");
 
         let drifted = crate::db::User {
             id: 1,
@@ -5040,11 +5487,11 @@ pub(crate) mod tests {
         let _ = sync_tx.send(());
         let bodies = tokio::time::timeout(Duration::from_secs(5), sync_server).await???;
         assert!(bodies[0].contains(r#""type":4"#) && bodies[0].contains("Only the person who ran the command"), "{}", bodies[0]);
-        assert!(bodies[1].contains(r#""type":4"#) && bodies[1].contains("already in sync"), "{}", bodies[1]);
+        assert!(bodies[1].contains(r#""type":4"#) && bodies[1].contains("already up to date"), "{}", bodies[1]);
         assert!(bodies[2].contains(r#""type":9"#) && bodies[2].contains(r#""custom_id":"login""#), "{}", bodies[2]);
-        assert!(bodies[3].contains(r#""type":4"#) && bodies[3].contains("downloading now"), "{}", bodies[3]);
-        assert!(bodies[4].contains(r#""type":7"#) && bodies[4].contains("Re-importing your full history"), "{}", bodies[4]);
-        assert!(bodies[5].contains(r#""type":4"#) && bodies[5].contains("Re-importing your full history"), "{}", bodies[5]);
+        assert!(bodies[3].contains(r#""type":4"#) && bodies[3].contains("already downloading"), "{}", bodies[3]);
+        assert!(bodies[4].contains(r#""type":7"#) && bodies[4].contains("Refreshing your full history"), "{}", bodies[4]);
+        assert!(bodies[5].contains(r#""type":4"#) && bodies[5].contains("Refreshing your full history"), "{}", bodies[5]);
 
         db.delete_user(id).await?;
         Ok(())
@@ -5163,7 +5610,7 @@ pub(crate) mod tests {
         let ctx = Ctx { received: Instant::now(), discord_id: owner_id, guild: None, name: "Alice".into() };
         let pass1 = bot.update_cmd(&ctx, &db.user(id).await?, UpdateKind::Normal).await?;
         let d1 = pass1.embed.description.unwrap();
-        assert!(d1.contains("missing newer metadata") && d1.contains(",update full"), "{d1}");
+        assert!(d1.contains("missing app info") && pass1.components.len() == 1, "{d1}");
 
         let pass2 = bot.update_cmd(&ctx, &db.user(id).await?, UpdateKind::Normal).await?;
         let d2 = pass2.embed.description.unwrap();
@@ -5189,7 +5636,7 @@ pub(crate) mod tests {
 
         let pass3 = bot.update_cmd(&ctx, &db.user(id).await?, UpdateKind::Normal).await?;
         let d3 = pass3.embed.description.unwrap();
-        assert!(d3.contains(",update fresh") && !d3.contains("missing newer metadata"), "{d3}");
+        assert!(d3.contains(",update fresh") && !d3.contains("missing app info"), "{d3}");
 
         tokio::time::timeout(Duration::from_secs(5), server).await???;
         db.delete_user(id).await?;

@@ -61,7 +61,7 @@ const LINK_CONFLICT: &str = "SELECT EXISTS (SELECT 1 FROM users WHERE lower(lb_n
 
 /// Footer note shown when drastic history drift requires a fresh export.
 /// Neutral phrasing because cards can be viewed for another member (never leaks whether they kept a token).
-pub const REEXPORT_NOTE: &str = "This history has drifted significantly from ListenBrainz and needs a fresh export (/update full or /login).";
+pub const REEXPORT_NOTE: &str = "This history looks out of sync with ListenBrainz. Run /update to refresh it.";
 
 impl User {
     /// Rows ListenBrainz holds for this account, counted or not; what its listen count compares with.
@@ -76,24 +76,24 @@ impl User {
             && (self.history_version < HISTORY_VERSION || self.counting_version < COUNTING_VERSION)
     }
 
-    /// What ListenBrainz has that the counts leave out, as a sentence; empty when nothing is left out.
+    /// What ListenBrainz has that the counts leave out, as a friendly sentence; empty when nothing is left out.
     pub fn uncounted_note(&self) -> String {
-        let count = |n: i32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let count = |n: i32, one: &str, many: &str| format!("{} {}", crate::bot::num(n), if n == 1 { one } else { many });
         let mut parts = Vec::new();
         if self.skipped > 0 {
-            parts.push(format!("{} (under 30 s or half the track)", count(self.skipped, "skip", "skips")));
+            parts.push(format!("{} (under 30s or half the song)", count(self.skipped, "short skip", "short skips")));
         }
         if self.duplicates > 0 {
-            parts.push(format!("{} of one play (two scrobblers, or Last.fm and Spotify imports)", count(self.duplicates, "repeated row", "repeated rows")));
+            parts.push(format!("{} (double-tracking or overlapping imports)", count(self.duplicates, "duplicate play", "duplicate plays")));
         }
-        if parts.is_empty() { String::new() } else { format!(" Not counted, as on Last.fm: {}.", parts.join(" and ")) }
+        if parts.is_empty() { String::new() } else { format!(" Not counted (like Last.fm): {}.", parts.join(" and ")) }
     }
 
     /// Footer note while the first import runs, or when drastic history drift requires a fresh export.
     /// Neutral phrasing because cards can be viewed for another member (never leaks whether they kept a token).
     pub fn indexing_note(&self) -> Option<&'static str> {
         if !self.indexed {
-            Some("This history is still being imported, so its counts may be missing or incomplete.")
+            Some("Still downloading this history. Play counts will fill in once it's done.")
         } else if self.reexport_needed {
             Some(REEXPORT_NOTE)
         } else {
@@ -703,6 +703,23 @@ impl Db {
     pub async fn set_private(&self, id: i32, private: bool) -> Result<bool> {
         Ok(sqlx::query_scalar("UPDATE users SET private = $2 WHERE id = $1 RETURNING private")
             .bind(id).bind(private).fetch_one(&self.0).await?)
+    }
+
+    /// Saves or renews the encrypted ListenBrainz token for an already-linked account without resetting
+    /// `indexed` or listening history. Returns `Ok(None)` if the user is not linked to `lb_name`.
+    pub async fn save_user_token(&self, discord_id: i64, lb_name: &str, token: &str) -> Result<Option<User>> {
+        let hash = self.1.id(discord_id);
+        let encrypted = self.1.encrypt_for_user(token, discord_id, hash, lb_name);
+        Ok(sqlx::query_as(
+            "UPDATE users SET lb_name = $2, lb_token = $3, keep_token = TRUE
+             WHERE discord_hash = $1 AND lower(lb_name) = lower($2)
+             RETURNING *",
+        )
+        .bind(hash)
+        .bind(lb_name)
+        .bind(&encrypted)
+        .fetch_optional(&self.0)
+        .await?)
     }
 
     /// Drops the user's stored LB token while keeping their account and listening history.
@@ -4035,7 +4052,7 @@ mod tests {
         let history = db.history(&user, None).await?.unwrap();
         assert_eq!(history.iter().map(|e| e.ts).collect::<Vec<_>>(), [1000, 1400]);
         assert_eq!(db.milestone(&user, Some(2)).await?.map(|m| m.2.map(|e| e.ts)), Some(Some(1400)));
-        assert_eq!(user.uncounted_note(), " Not counted, as on Last.fm: 1 skip (under 30 s or half the track) and 1 repeated row of one play (two scrobblers, or Last.fm and Spotify imports).");
+        assert_eq!(user.uncounted_note(), " Not counted (like Last.fm): 1 short skip (under 30s or half the song) and 1 duplicate play (double-tracking or overlapping imports).");
         // A 10 minute track restarted after 4½ minutes is a second play: Last.fm counts one after 4 minutes.
         let mut long = played(5000, "Long", None);
         long.track_metadata.length_ms = Some(600_000);
