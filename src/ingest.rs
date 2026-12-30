@@ -2762,7 +2762,8 @@ mod tests {
         assert_eq!(db.user(id).await?.indexing_note(), None);
         db.set_reexport_needed(id, true).await?;
         let note = db.user(id).await?.indexing_note().unwrap();
-        assert!(note.contains("fresh export") && !note.contains("isn't stored"), "indexing_note must not leak token retention state");
+        assert_eq!(note, crate::db::REEXPORT_NOTE);
+        assert!(!note.contains("token"), "indexing_note must not leak token retention state");
         // Opted-in users get the same neutral footer note (token-specific guidance lives in `,update`).
         db.upsert_user_opt(91399, "drifted-user", "tok", true).await?;
         db.finish_index(id).await?;

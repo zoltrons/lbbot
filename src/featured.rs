@@ -794,7 +794,7 @@ mod tests {
         twilight_validate::message::components(&out_guest.card(), true)?;
         assert!(out_guest.embed.description.as_deref().unwrap().contains("OK Computer"));
         let log_guest_user = bot.featuredlog_cmd(&ctx_unreg, None, FeaturedView::User, None).await?;
-        assert!(log_guest_user.embed.description.as_deref().unwrap().contains("Connect your ListenBrainz account"));
+        assert_eq!(log_guest_user.embed.title.as_deref(), Some("Connect ListenBrainz"));
 
         // 2. /featuredlog User (paginated + huge page clamp), Server, and Global views all render valid V2 cards.
         let log_u1 = bot.featuredlog_cmd(&ctx_u1, Some(&user1), FeaturedView::User, None).await?;
