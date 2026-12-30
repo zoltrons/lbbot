@@ -127,7 +127,13 @@ pub async fn run(featured: Arc<Featured>, http: Arc<Client>, ingest: Arc<Ingest>
                 tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "first featured avatar failed");
             }
         }
-        Ok(_) => {}
+        Ok(me) => {
+            if let Some(avatar) = me.avatar.as_ref()
+                && let Err(e) = ingest.db.clear_stale_featured_avatar_hash(&avatar.to_string()).await
+            {
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't sync featured avatar hash");
+            }
+        }
         Err(e) => tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "couldn't read the bot's avatar"),
     }
     loop {
@@ -223,7 +229,10 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
                 continue;
             }
         };
-        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| ingest.lb.image_data_uri(url, 8 << 20)).await else {
+        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| {
+            let direct = crate::lb::thumb(url, crate::lb::CARD_COVER_PX);
+            async move { ingest.lb.image_data_uri(&direct, 8 << 20).await }
+        }).await else {
             continue;
         };
         let me = http.update_current_user().avatar(Some(&data)).await?.model().await?;
@@ -241,6 +250,22 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
     }
     tracing::info!("featured: no new album with a cover after {TRIES} users");
     Ok(None)
+}
+
+/// Prefers the bot's own Discord CDN avatar (already uploaded for this featured hour, zero archive.org proxy wait),
+/// falling back to the direct `archive.org` 1200px URL via `lb::thumb` to skip the `coverartarchive.org` redirect.
+fn featured_cover_url(
+    app_id: twilight_model::id::Id<twilight_model::id::marker::ApplicationMarker>,
+    entry: &FeaturedEntry,
+) -> Option<String> {
+    if let Some(hash) = entry.avatar_hash.as_deref()
+        && !hash.is_empty()
+        && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+        return Some(format!("https://cdn.discordapp.com/avatars/{app_id}/{hash}.{ext}?size=1024"));
+    }
+    crate::lb::safe_https_url(&entry.cover_url).map(|url| crate::lb::thumb(&url, crate::lb::CARD_COVER_PX))
 }
 
 fn format_album_artist(entry: &FeaturedEntry, sep: &str) -> String {
@@ -357,7 +382,7 @@ impl Bot {
             .color(accent)
             .title("Featured")
             .description(desc);
-        if let Some(url) = crate::lb::safe_https_url(&entry.cover_url)
+        if let Some(url) = featured_cover_url(self.app_id, &entry)
             && let Ok(thumb) = ImageSource::url(url)
         {
             eb = eb.thumbnail(thumb);
@@ -674,6 +699,17 @@ mod tests {
         let out_self = bot.featured_cmd(&ctx_u1, Some(&user1)).await?;
         twilight_validate::message::components(&out_self.card(), true)?;
         assert!(out_self.embed.description.as_deref().unwrap().contains("Congratulations, it's you!"));
+        assert_eq!(
+            out_self.embed.thumbnail.as_ref().map(|t| t.url.as_str()),
+            Some(format!("https://cdn.discordapp.com/avatars/{}/{hash}.png?size=1024", bot.app_id).as_str()),
+        );
+        // A stale avatar_hash (e.g. avatar changed outside rotate) falls back to the direct archive.org 1200px URL.
+        db.clear_stale_featured_avatar_hash("different_live_hash").await?;
+        let out_stale = bot.featured_cmd(&ctx_u1, Some(&user1)).await?;
+        assert_eq!(
+            out_stale.embed.thumbnail.as_ref().map(|t| t.url.as_str()),
+            Some("https://archive.org/download/mbid-11111111-1111-4000-8000-000000000002/mbid-11111111-1111-4000-8000-000000000002-1_thumb1200.jpg"),
+        );
         let out_other = bot.featured_cmd(&ctx_u2, Some(&user2)).await?;
         twilight_validate::message::components(&out_other.card(), true)?;
         assert!(out_other.embed.description.as_deref().unwrap().contains("Alice"));
@@ -739,5 +775,35 @@ mod tests {
         sqlx::query("DELETE FROM featured_block WHERE release_group = $1").bind(rg).execute(&db.0).await?;
         db.delete_user(u1).await?;
         Ok(())
+    }
+
+    #[test]
+    fn featured_cover_url_prefers_discord_cdn_and_falls_back_to_direct_archive_1200() {
+        let app = twilight_model::id::Id::new(123456);
+        let rel = "11111111-1111-4000-8000-000000000002";
+        let mut entry = FeaturedEntry {
+            featured_at: 0,
+            user_id: None,
+            lb_name: None,
+            private: false,
+            member_name: None,
+            mode: 0,
+            release_group: "11111111-1111-4000-8000-000000000001".into(),
+            album_name: "OK Computer".into(),
+            artist_name: "Radiohead".into(),
+            artist_mbid: None,
+            cover_url: format!("https://coverartarchive.org/release/{rel}/42-1200.jpg"),
+            avatar_hash: Some("0123456789abcdef0123456789abcdef".into()),
+            total: 1,
+        };
+        assert_eq!(
+            featured_cover_url(app, &entry).as_deref(),
+            Some("https://cdn.discordapp.com/avatars/123456/0123456789abcdef0123456789abcdef.png?size=1024")
+        );
+        entry.avatar_hash = None;
+        assert_eq!(
+            featured_cover_url(app, &entry).as_deref(),
+            Some(format!("https://archive.org/download/mbid-{rel}/mbid-{rel}-42_thumb1200.jpg").as_str())
+        );
     }
 }

@@ -116,6 +116,7 @@ pub struct FeaturedEntry {
     pub artist_name: String,
     pub artist_mbid: Option<String>,
     pub cover_url: String,
+    pub avatar_hash: Option<String>,
     pub total: i64,
 }
 
@@ -583,6 +584,16 @@ impl Db {
             .fetch_optional(&self.0).await?)
     }
 
+    /// Clears a stale `avatar_hash` when Discord's live bot avatar no longer matches the saved one,
+    /// so `/featured` falls back to `cover_url` instead of pointing at a 404 CDN hash.
+    pub async fn clear_stale_featured_avatar_hash(&self, live_hash: &str) -> Result<()> {
+        sqlx::query("UPDATE featured_avatar SET avatar_hash = '' WHERE singleton AND avatar_hash <> $1")
+            .bind(live_hash)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_featured_avatar(&self, current: Option<(&str, &str)>) -> Result<()> {
         match current {
             Some((release_group, hash)) => {
@@ -602,7 +613,7 @@ impl Db {
         Ok(sqlx::query_as(
             "SELECT fl.featured_at, fl.user_id, u.lb_name, COALESCE(u.private, false) AS private,
                     NULL::text AS member_name, fl.mode, fl.release_group, fl.album_name, fl.artist_name,
-                    fl.artist_mbid, fl.cover_url, 1::bigint AS total
+                    fl.artist_mbid, fl.cover_url, fa.avatar_hash, 1::bigint AS total
              FROM featured_avatar fa
              JOIN featured_log fl ON fl.id = fa.log_id
              LEFT JOIN users u ON u.id = fl.user_id
@@ -617,7 +628,7 @@ impl Db {
     /// shrinking list, fetches the count once so the caller can clamp to the last page.
     pub async fn featured_log_page(&self, scope: FeaturedScope, limit: i64, offset: i64) -> Result<(Vec<FeaturedEntry>, i64)> {
         const COLS: &str = "fl.featured_at, fl.user_id, u.lb_name, COALESCE(u.private, false) AS private";
-        const TAIL: &str = "fl.mode, fl.release_group, fl.album_name, fl.artist_name, fl.artist_mbid, fl.cover_url, count(*) OVER () AS total";
+        const TAIL: &str = "fl.mode, fl.release_group, fl.album_name, fl.artist_name, fl.artist_mbid, fl.cover_url, NULL::text AS avatar_hash, count(*) OVER () AS total";
         const UNBLOCKED: &str = "NOT EXISTS (SELECT 1 FROM featured_block fb WHERE fb.release_group = fl.release_group)";
         let (member_col, from_where, bind_key) = match scope {
             FeaturedScope::Global => (

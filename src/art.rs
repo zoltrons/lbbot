@@ -191,10 +191,27 @@ impl Bot {
                     Some(g) => (Some(g), true),
                     None => (mapping["release_group_mbid"].as_str().map(str::to_owned), false),
                 };
-                let meta = match &group {
-                    Some(g) => lb.release_group_meta(g).await,
-                    None => Ok(Value::Null),
-                };
+                // What the player said it played comes first: its Spotify album (the listen's id, else the stored one),
+                // then the album's chosen release (the player's own or the digital one), the playing track's (when its
+                // group is this album), the saved one, ListenBrainz's for the release group (as its pages show), and an
+                // iTunes search last. Run the release-group metadata and played-cover lookups together when both apply.
+                let spotify = mapping["spotify_album"].as_str().or(stored.spotify_album.as_deref());
+                let (meta, played) = tokio::join!(
+                    async {
+                        match &group {
+                            Some(g) => lb.release_group_meta(g).await,
+                            None => Ok(Value::Null),
+                        }
+                    },
+                    async {
+                        match crate::lb::played_release_cover(&mapping) {
+                            Some(exact) => Some(exact),
+                            None => crate::chart::resolve_fallback_cover(
+                                &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, None, None,
+                            ).await,
+                        }
+                    },
+                );
                 let named_so = |m: &Value| {
                     m["release_group"]["name"].as_str().zip(album).is_some_and(|(n, a)| crate::names::album_match_key(n) == crate::names::album_match_key(a))
                 };
@@ -202,17 +219,6 @@ impl Bot {
                     Ok(m) if certain || named_so(&m) => (group, Ok(m)),
                     Ok(_) => (None, Ok(Value::Null)),
                     Err(e) => (group.filter(|_| certain), Err(e)),
-                };
-                // What the player said it played comes first: its Spotify album (the listen's id, else the stored one),
-                // then the album's chosen release (the player's own or the digital one), the playing track's (when its
-                // group is this album), the saved one, ListenBrainz's for the release group (as its pages show), and an
-                // iTunes search last.
-                let spotify = mapping["spotify_album"].as_str().or(stored.spotify_album.as_deref());
-                let played = match crate::lb::played_release_cover(&mapping) {
-                    Some(exact) => Some(exact),
-                    None => crate::chart::resolve_fallback_cover(
-                        &self.ingest, &self.chart_cache.fallback_covers, db_album, spotify, artist, None, None,
-                    ).await,
                 };
                 let mapping_is_album = group.is_some() && mapping["release_group_mbid"].as_str() == group.as_deref();
                 let mut cover = played
