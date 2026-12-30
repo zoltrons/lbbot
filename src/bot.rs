@@ -1660,7 +1660,7 @@ impl Bot {
                 } else {
                     self.ephemeral(i, &message).await?;
                 }
-                self.notify_when_indexed(user.id, ctx.discord_id, Some(i.token.clone()), ctx.received, guard, notification, mode);
+                self.notify_when_indexed(user.id, ctx.discord_id, IndexNotify::Followup(i.token.clone(), ctx.received), guard, notification, mode);
                 Ok(())
             }
         }
@@ -1844,7 +1844,7 @@ impl Bot {
         {
             tracing::warn!(error = %redacted(e.as_ref()), "couldn't register server membership during login");
         }
-        self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), ctx.received, Some(guard), notification, crate::ingest::IndexMode::Initial);
+        self.notify_when_indexed(user_id, ctx.discord_id, IndexNotify::Followup(interaction_token.to_owned(), ctx.received), Some(guard), notification, crate::ingest::IndexMode::Initial);
         let retention = if keep_token {
             "You'll get a message when it's done. Your token stays encrypted for future full syncs (delete it anytime in `/privacy`)."
         } else {
@@ -1869,15 +1869,14 @@ impl Bot {
         if let Some(notification) = self.reserve_index_notification(user.discord_hash)
             && let Some(guard) = self.ingest.claim(user.discord_hash)
         {
-            self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, Some(guard), notification, crate::ingest::IndexMode::Initial);
+            self.notify_when_indexed(user.id, ctx.discord_id, IndexNotify::Dm, Some(guard), notification, crate::ingest::IndexMode::Initial);
         }
     }
 
-    /// Indexes in the background and tells the user when it's done: as a reply to their /login while Discord
-    /// still accepts one (15 minutes), else in a DM. Updates without an interaction token also use a DM.
+    /// Indexes in the background and notifies the user according to `notify` (interaction followup, DM, or silent).
     /// The raw Discord id lives only in this task, never in the database.
     fn notify_when_indexed(
-        &self, user_id: i32, discord_id: i64, interaction_token: Option<String>, received: Instant,
+        &self, user_id: i32, discord_id: i64, notify: IndexNotify,
         guard: Option<crate::ingest::BusyGuard>, notification: IndexNotification, mode: crate::ingest::IndexMode,
     ) {
         use crate::ingest::IndexMode;
@@ -1890,6 +1889,9 @@ impl Bot {
                 (Some(guard), IndexMode::FullFresh) => ingest.index_full(user_id, Some(discord_id), guard, true).await,
                 (None, _) => ingest.wait_for_index(user_id).await,
             };
+            if matches!(notify, IndexNotify::Silent) {
+                return;
+            }
             let (note, kept_token, stored_token) = match ingest.db.user(user_id).await {
                 Ok(user) => (user.uncounted_note(), user.keep_token && user.lb_token.is_some(), Some(user.lb_token.is_some())),
                 // Unknown: don't tell anyone their token is gone, or still there.
@@ -1921,16 +1923,18 @@ impl Bot {
                 ),
             };
             let card = card(&reply(text), &[]);
-            let sent = if let Some(token) = interaction_token.filter(|_| received.elapsed() < std::time::Duration::from_secs(14 * 60)) {
-                match http.interaction(app_id).create_followup(&token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await {
-                    Ok(_) => Ok(()),
-                    Err(error) => {
-                        tracing::warn!(user_id, error = %redacted(&error), "login followup failed, falling back to DM");
-                        dm_card(&http, discord_id, &card).await
+            let sent = match notify {
+                IndexNotify::Followup(token, received) if received.elapsed() < std::time::Duration::from_secs(14 * 60) => {
+                    match http.interaction(app_id).create_followup(&token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await {
+                        Ok(_) => Ok(()),
+                        Err(error) => {
+                            tracing::warn!(user_id, error = %redacted(&error), "login followup failed, falling back to DM");
+                            dm_card(&http, discord_id, &card).await
+                        }
                     }
                 }
-            } else {
-                dm_card(&http, discord_id, &card).await
+                IndexNotify::Followup(..) | IndexNotify::Dm => dm_card(&http, discord_id, &card).await,
+                IndexNotify::Silent => unreachable!("returned above"),
             };
             if let Err(e) = sent {
                 tracing::warn!(user_id, error = %redacted(e.as_ref()), "couldn't tell the user their index finished");
@@ -2478,7 +2482,7 @@ impl Bot {
                 }
                 ReexportPlan::AlreadyRunning(msg) => reply(msg).into(),
                 ReexportPlan::Ready { message, guard, notification, mode } => {
-                    self.notify_when_indexed(user.id, ctx.discord_id, None, ctx.received, guard, notification, mode);
+                    self.notify_when_indexed(user.id, ctx.discord_id, IndexNotify::Dm, guard, notification, mode);
                     reply(message).into()
                 }
             });
@@ -2525,7 +2529,7 @@ impl Bot {
             if (direct || existing_export)
                 && let ReexportPlan::Ready { guard, notification, mode, .. } = self.plan_full_export(&stored, false, false)
             {
-                self.notify_when_indexed(stored.id, ctx.discord_id, None, ctx.received, guard, notification, mode);
+                self.notify_when_indexed(stored.id, ctx.discord_id, IndexNotify::Silent, guard, notification, mode);
                 let reason = if drifted {
                     "Your ListenBrainz history changed significantly"
                 } else {
@@ -2536,7 +2540,7 @@ impl Bot {
                 } else {
                     "updating it in the background using your existing ListenBrainz export"
                 };
-                let detail = format!("{reason} — {how}. You'll get a DM when it finishes.");
+                let detail = format!("{reason} — {how}.");
                 let embed = reply(format!("{} · **{}** in total. {detail}{}", count(n, "new listen"), num(stored.listens), stored.uncounted_note()));
                 return Ok(embed.into());
             }
@@ -3168,6 +3172,12 @@ fn parse_reexport_button(id: &str) -> Option<(&str, i64)> {
         return None;
     }
     Some((source, owner))
+}
+
+enum IndexNotify {
+    Followup(String, Instant),
+    Dm,
+    Silent,
 }
 
 enum ReexportPlan {
@@ -5105,8 +5115,7 @@ pub(crate) mod tests {
                 ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/user/auto-backfill-user/listens?count=1000&min_ts=600059 ", "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
                 ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
-                ("POST /api/v10/users/@me/channels ", "application/json", br#"{"id":"9157","type":1}"#.to_vec()),
-                ("POST /api/v10/channels/9157/messages ", "application/json", b"{}".to_vec()),
+                // Silent auto-backfill sends no DM on completion.
                 // Pass 3: now at HISTORY_VERSION -> does NOT call /1/export/list at all.
                 ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/user/auto-backfill-user/listens?count=1000&min_ts=600059 ", "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
@@ -5146,7 +5155,7 @@ pub(crate) mod tests {
 
         let pass2 = bot.update_cmd(&ctx, &db.user(id).await?, UpdateKind::Normal).await?;
         let d2 = pass2.embed.description.unwrap();
-        assert!(d2.contains("existing ListenBrainz export"), "{d2}");
+        assert!(d2.contains("existing ListenBrainz export") && !d2.contains("DM"), "{d2}");
         let waited = tokio::time::timeout(Duration::from_secs(10), async {
             while !bot.index_notifications.lock().unwrap().is_empty() {
                 if server.is_finished() {
