@@ -3901,4 +3901,45 @@ mod tests {
         db.delete_user(u).await?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn migration_0033_marks_only_all_v4_three_plus_chunk_accounts() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+        let base = 886_000 + i64::from(tag) * 10;
+        let v4 = history::encode(&[Entry { ts: 100, track: 1, service: 1, ..Entry::default() }]);
+        let v3 = history::encode(&[Entry { ts: 100, track: 1, heard: 1, ..Entry::default() }]);
+        assert_eq!(v4[0], 4);
+        assert_eq!(v3[0], 3);
+
+        let u_3v4 = db.upsert_user(base + 1, &format!("m33-3v4-{tag}"), "tok").await?;
+        let u_2v4 = db.upsert_user(base + 2, &format!("m33-2v4-{tag}"), "tok").await?;
+        let u_mix = db.upsert_user(base + 3, &format!("m33-mix-{tag}"), "tok").await?;
+        let u_empty = db.upsert_user(base + 4, &format!("m33-empty-{tag}"), "tok").await?;
+        for u in [u_3v4, u_2v4, u_mix, u_empty] {
+            db.finish_index(u).await?;
+            sqlx::query("UPDATE users SET history_version = 0 WHERE id = $1").bind(u).execute(&db.0).await?;
+        }
+        for (u, chunks) in [
+            (u_3v4, vec![&v4, &v4, &v4]),
+            (u_2v4, vec![&v4, &v4]),
+            (u_mix, vec![&v3, &v3, &v4]),
+        ] {
+            for (seq, data) in chunks.into_iter().enumerate() {
+                sqlx::query("INSERT INTO history (user_id, seq, data, max_ts) VALUES ($1, $2, $3, 100)")
+                    .bind(u).bind(seq as i32).bind(data.as_slice()).execute(&db.0).await?;
+            }
+        }
+        sqlx::query(include_str!("../migrations/0033_backfill_v4_history_version.sql")).execute(&db.0).await?;
+
+        assert_eq!(db.user(u_3v4).await?.history_version, 1, "3+ all-v4 chunks must be marked v1");
+        assert_eq!(db.user(u_2v4).await?.history_version, 0, "2-chunk account could be partial check_recent overlap");
+        assert_eq!(db.user(u_mix).await?.history_version, 0, "mixed v3/v4 chunks still need backfill");
+        assert_eq!(db.user(u_empty).await?.history_version, 0, "0-chunk account stays 0");
+        for u in [u_3v4, u_2v4, u_mix, u_empty] {
+            db.delete_user(u).await?;
+        }
+        Ok(())
+    }
 }
