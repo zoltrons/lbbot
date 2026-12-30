@@ -202,78 +202,6 @@ async fn fetch_featured_albums(lb: &crate::lb::Lb, user: &str, mode: i32) -> Res
     Ok((mode_idx, mode_name, albums))
 }
 
-/// Avatar canvas bounds: big enough for crisp badge text, small enough for fast Discord uploads.
-const AVATAR_MIN_EDGE: u32 = 256;
-const AVATAR_MAX_EDGE: u32 = 512;
-
-/// Pre-cropped 512x512 iridescent glass bubble on pure black, composited with `Screen` blend mode.
-const BUBBLE_JPG: &[u8] = include_bytes!("../assets/bubble.jpg");
-
-fn bubble_overlay() -> &'static resvg::tiny_skia::Pixmap {
-    static OVERLAY: std::sync::OnceLock<Arc<crate::covers::CoverImage>> = std::sync::OnceLock::new();
-    &OVERLAY
-        .get_or_init(|| {
-            let decoded = crate::draw::decode_cover("image/jpeg", BUBBLE_JPG).expect("bundled bubble.jpg must decode");
-            crate::covers::CoverImage::new(decoded, AVATAR_MAX_EDGE)
-        })
-        .pixels
-}
-
-/// Frames a center-cropped square copy of the cover inside the iridescent glass bubble
-/// and returns a PNG data URI for Discord.
-fn badge_avatar(kind: &str, bytes: &[u8]) -> Result<String> {
-    use base64::Engine;
-    use resvg::tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
-
-    let decoded = crate::draw::decode_cover(kind, bytes)?;
-    let tile = crate::covers::CoverImage::new(decoded, AVATAR_MAX_EDGE);
-    let src_edge = tile.pixels.width();
-    let size = src_edge.clamp(AVATAR_MIN_EDGE, AVATAR_MAX_EDGE);
-
-    let mut canvas = Pixmap::new(size, size).ok_or_else(|| anyhow::anyhow!("avatar canvas allocation failed"))?;
-    canvas.fill(Color::from_rgba8(0x0C, 0x0C, 0x10, 0xFF));
-
-    let inset = size as f32 * 0.04;
-    let cover_scale = (size as f32 * 0.92) / src_edge as f32;
-    canvas.draw_pixmap(
-        0,
-        0,
-        tile.pixels.as_ref(),
-        &crate::covers::COVER_PAINT,
-        Transform::from_scale(cover_scale, cover_scale).post_translate(inset, inset),
-        None,
-    );
-
-    // Subtle spherical edge vignette so the cover curves into the glass rim without darkening the center.
-    let shade = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100">
-  <defs>
-    <radialGradient id="s" cx="50%" cy="50%" r="50%">
-      <stop offset="68%" stop-color="#000000" stop-opacity="0"/>
-      <stop offset="88%" stop-color="#000000" stop-opacity="0.28"/>
-      <stop offset="97%" stop-color="#000000" stop-opacity="0.60"/>
-      <stop offset="100%" stop-color="#0c0c10" stop-opacity="1"/>
-    </radialGradient>
-  </defs>
-  <rect width="100" height="100" fill="url(#s)"/>
-</svg>"##,
-    );
-    crate::draw::paint(&shade, &mut canvas.as_mut())?;
-
-    let bubble = bubble_overlay();
-    let bubble_scale = size as f32 / bubble.width() as f32;
-    let paint = PixmapPaint { opacity: 0.68, blend_mode: BlendMode::Screen, quality: FilterQuality::Bilinear };
-    canvas.draw_pixmap(0, 0, bubble.as_ref(), &paint, Transform::from_scale(bubble_scale, bubble_scale), None);
-
-    let png = crate::draw::encode_opaque_png(canvas)?;
-    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png)))
-}
-
-pub(crate) async fn fetch_featured_avatar(lb: &crate::lb::Lb, url: &str) -> Result<String> {
-    let (kind, bytes) = lb.image_bytes(url, 8 << 20).await?;
-    tokio::task::spawn_blocking(move || badge_avatar(&kind, &bytes)).await?
-}
-
 /// Sets a new avatar and returns its "Album - Artist", or `None` when no user had a new album with a cover.
 async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Option<String>> {
     // shortcut: no automatic check for explicit covers (fmbot keeps a hand-made list too); the owner blocks them.
@@ -295,7 +223,7 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
                 continue;
             }
         };
-        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| fetch_featured_avatar(&ingest.lb, url)).await else {
+        let Some((album, data)) = pick_cover(&recent, &blocked, &albums, &user, |url| ingest.lb.image_data_uri(url, 8 << 20)).await else {
             continue;
         };
         let me = http.update_current_user().avatar(Some(&data)).await?.model().await?;
@@ -635,46 +563,6 @@ mod tests {
         assert_eq!(parse_log_button("flp:42:u:5:0:0"), Some((42, FeaturedView::User, 5, 0)));
         assert_eq!(parse_log_button("flp:42:u:5:0"), None);
         assert_eq!(parse_log_button("flp:42:u:5:0:0:extra"), None);
-    }
-
-    #[test]
-    fn badge_avatar_crops_squares_and_frames_with_bubble() -> Result<()> {
-        use base64::Engine;
-        let mut src = resvg::tiny_skia::Pixmap::new(1000, 800).unwrap();
-        src.fill(resvg::tiny_skia::Color::from_rgba8(20, 40, 80, 255));
-        let raw_jpeg = crate::draw::encode_jpeg(&src)?;
-
-        let uri = badge_avatar("image/jpeg", &raw_jpeg)?;
-        let b64 = uri.strip_prefix("data:image/png;base64,").expect("png data uri");
-        let out_bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
-        let out = crate::draw::decode_png(&out_bytes, AVATAR_MAX_EDGE)?;
-        assert_eq!((out.width(), out.height()), (AVATAR_MAX_EDGE, AVATAR_MAX_EDGE));
-
-        // Center preserves the album cover color (bubble interior is black; Screen with black is identity).
-        let center_px = out.pixel(AVATAR_MAX_EDGE / 2, AVATAR_MAX_EDGE / 2).unwrap();
-        assert!(
-            [(center_px.red(), 20), (center_px.green(), 40), (center_px.blue(), 80)].iter().all(|&(got, want)| got.abs_diff(want) <= 5),
-            "{center_px:?}"
-        );
-
-        // Rim shimmer highlights from bubble.jpg lift brightness well above the dark cover.
-        let bright = (0..AVATAR_MAX_EDGE)
-            .flat_map(|y| (0..AVATAR_MAX_EDGE).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let p = out.pixel(x, y).unwrap();
-                p.red() > 130 || p.green() > 130 || p.blue() > 130
-            })
-            .count();
-        assert!(bright > 1_000, "expected subtle rim shimmer highlights, got {bright}");
-
-        // Tiny covers upscale cleanly to AVATAR_MIN_EDGE so the bubble stays sharp.
-        let mut tiny = resvg::tiny_skia::Pixmap::new(64, 64).unwrap();
-        tiny.fill(resvg::tiny_skia::Color::from_rgba8(10, 10, 10, 255));
-        let tiny_uri = badge_avatar("image/png", &crate::draw::encode_opaque_png(tiny)?)?;
-        let tiny_bytes = base64::engine::general_purpose::STANDARD.decode(tiny_uri.strip_prefix("data:image/png;base64,").unwrap())?;
-        let tiny_out = crate::draw::decode_png(&tiny_bytes, AVATAR_MAX_EDGE)?;
-        assert_eq!((tiny_out.width(), tiny_out.height()), (AVATAR_MIN_EDGE, AVATAR_MIN_EDGE));
-        Ok(())
     }
 
     #[tokio::test]

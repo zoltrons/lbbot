@@ -568,7 +568,7 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
     }
 }
 
-const SLASH_DESC_PREFIX: &str = "🟠 ";
+const SLASH_DESC_PREFIX: &str = "🎵 ";
 
 /// Slash and User context commands that depend on a server's member list or custom settings and are hidden in DMs.
 const SERVER_ONLY_SLASH: [&str; 14] = [

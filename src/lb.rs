@@ -878,6 +878,16 @@ impl Lb {
         Ok(featured_candidates(&self.json(req, Prio::Background).await?))
     }
 
+    /// Downloads and validates a JPEG or PNG within the byte limit before returning a data URI.
+    pub async fn image_data_uri(&self, url: &str, max_bytes: usize) -> Result<String> {
+        let (kind, bytes) = self.image_bytes(url, max_bytes).await?;
+        tokio::task::spawn_blocking(move || {
+            use base64::Engine;
+            crate::draw::decode_cover(&kind, &bytes)?;
+            Ok(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
+        }).await?
+    }
+
     /// Owns its client, so a chart can let a slow download finish after it stops waiting.
     pub(crate) fn image_bytes(
         &self, url: &str, max_bytes: usize,
@@ -2249,6 +2259,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn image_data_uri_validates_and_encodes_cover() {
+        use base64::Engine;
+        let png = crate::draw::encode_opaque_png(resvg::tiny_skia::Pixmap::new(2, 2).unwrap()).unwrap();
+        let responses: Vec<(&'static str, Vec<u8>)> = vec![
+            ("image/png", png.clone()),
+            ("image/jpeg", b"not-a-jpeg".to_vec()),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for (kind, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0; 1024];
+                let _ = socket.read(&mut req).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let uri = lb.image_data_uri(&format!("http://{addr}/ok.png"), 1 << 20).await.unwrap();
+        let b64 = uri.strip_prefix("data:image/png;base64,").expect("png data uri");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(b64).unwrap(), png);
+        assert!(lb.image_data_uri(&format!("http://{addr}/bad.jpg"), 1 << 20).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn live_art() {
         let lb = super::Lb::new(std::env::var("LB_TOKEN").unwrap_or_default());
@@ -2275,8 +2314,8 @@ pub(crate) mod tests {
             println!("{range:?}: {} albums, first {:?}", albums.len(), albums.first());
         }
         let albums = lb.featured_albums("rob", Some("all_time")).await.unwrap();
-        let uri = crate::featured::fetch_featured_avatar(&lb, &albums[0].cover).await.unwrap();
-        assert!(uri.starts_with("data:image/png;base64,"), "{}", &uri[..40]);
+        let uri = lb.image_data_uri(&albums[0].cover, 8 << 20).await.unwrap();
+        assert!(uri.starts_with("data:image/"), "{}", &uri[..40]);
         println!("data uri {} KB", uri.len() / 1024);
     }
 
