@@ -3210,10 +3210,11 @@ impl Db {
             "orphans": orphans,
             "orphan_pct": (total > 0).then(|| round1(orphans as f64 * 100.0 / total as f64)),
         });
+        // Put NOT EXISTS in WHERE (not COUNT FILTER), so Postgres pulls them up into Hash Anti Joins.
         let (artists_total, artists_orphans): (i64, i64) = sqlx::query_as(
             "SELECT
-                 COUNT(*)::bigint,
-                 COUNT(*) FILTER (WHERE
+                 (SELECT COUNT(*)::bigint FROM artists),
+                 (SELECT COUNT(*)::bigint FROM artists a WHERE
                      NOT EXISTS (SELECT 1 FROM user_artists ua WHERE ua.artist_id = a.id)
                      AND NOT EXISTS (SELECT 1 FROM user_artist_identities uai WHERE uai.artist_id = a.id)
                      AND NOT EXISTS (
@@ -3224,19 +3225,19 @@ impl Db {
                      AND NOT EXISTS (SELECT 1 FROM guild_crowns gc WHERE gc.artist_id = a.id)
                      AND NOT EXISTS (SELECT 1 FROM track_credits tc WHERE tc.artist_id = a.id)
                      AND NOT EXISTS (SELECT 1 FROM track_credits tc WHERE tc.identity_id = a.id)
-                 )::bigint
-             FROM artists a",
+                 )",
         ).fetch_one(&self.0).await?;
         let (albums_total, albums_orphans): (i64, i64) = sqlx::query_as(
             "SELECT
-                 COUNT(*)::bigint,
-                 COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM user_albums ua WHERE ua.album_id = a.id))::bigint
-             FROM albums a",
+                 (SELECT COUNT(*)::bigint FROM albums),
+                 (SELECT COUNT(*)::bigint FROM albums a WHERE
+                     NOT EXISTS (SELECT 1 FROM user_albums ua WHERE ua.album_id = a.id)
+                 )",
         ).fetch_one(&self.0).await?;
         let (tracks_total, tracks_orphans): (i64, i64) = sqlx::query_as(
             "SELECT
-                 COUNT(*)::bigint,
-                 COUNT(*) FILTER (WHERE
+                 (SELECT COUNT(*)::bigint FROM tracks),
+                 (SELECT COUNT(*)::bigint FROM tracks t WHERE
                      NOT EXISTS (SELECT 1 FROM user_tracks ut WHERE ut.track_id = t.id)
                      AND NOT EXISTS (SELECT 1 FROM user_recording_identities uri WHERE uri.track_id = t.id)
                      AND NOT EXISTS (
@@ -3244,18 +3245,16 @@ impl Db {
                          JOIN user_recording_identities uri ON uri.track_id = child.id
                          WHERE child.base_id = t.id
                      )
-                 )::bigint
-             FROM tracks t",
+                 )",
         ).fetch_one(&self.0).await?;
         let (credits_total, credits_orphans): (i64, i64) = sqlx::query_as(
             "SELECT
-                 COUNT(*)::bigint,
-                 COUNT(*) FILTER (WHERE NOT EXISTS (
+                 (SELECT COUNT(*)::bigint FROM track_credits),
+                 (SELECT COUNT(*)::bigint FROM track_credits tc WHERE NOT EXISTS (
                      SELECT 1 FROM tracks r
                      JOIN user_recording_identities uri ON uri.track_id = r.id
                      WHERE r.mbid = tc.recording AND r.base_id IS NOT NULL
-                 ))::bigint
-             FROM track_credits tc",
+                 ))",
         ).fetch_one(&self.0).await?;
         Ok(serde_json::json!({
             "artists": ratio(artists_total, artists_orphans),
