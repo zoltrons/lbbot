@@ -272,9 +272,10 @@ impl Dev {
 
     #[tool(description = "In-memory cache utilization (hits, misses, hit rate, entries, byte budgets), CoverCache raw vs decoded tile breakdown, and ListenBrainz/MusicBrainz quota wait and retry counters.")]
     async fn cache_stats(&self) -> Result<String, String> {
-        let (suggest, profiles) = tokio::join!(
+        let (suggest, profiles, reads) = tokio::join!(
             self.bot.suggest_cache.stats(),
             self.bot.ingest.lb.profiles_cache_stats(),
+            self.bot.ingest.lb.read_cache_stats(),
         );
         json_text(json!({
             "caches": {
@@ -285,6 +286,7 @@ impl Dev {
                 "chart": self.bot.chart_cache.stats(),
                 "suggest": suggest,
                 "profiles": profiles,
+                "listenbrainz": reads,
                 "ingest_recent": self.bot.ingest.recent_cache_stats(),
                 "font_fallbacks": crate::draw::fallback_cache_stats(),
             },

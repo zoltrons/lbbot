@@ -97,7 +97,7 @@ Server membership comes from Discord. The bot asks for the full member list when
 
 ## Talking to ListenBrainz and MusicBrainz
 
-The bot uses ListenBrainz's whole quota (30 requests per 10 seconds per IP), read from the `X-RateLimit-*` headers, and waits when it runs out. Commands go before background work, and background work leaves the last 8 requests of each window to commands. Retries use the same queue. If an export creation response is lost, the bot checks the export list before trying another creation request.
+The bot starts at most [one ListenBrainz API request per second](https://listenbrainz.readthedocs.io/en/latest/users/api/index.html#rate-limiting) across all users, including retries. The bot bounds the reset interval from rate-limit headers to 1–900 seconds, defaulting to 10 seconds if neither header is usable. Commands take priority over background work. Concurrent commands can share a public read. They reuse completed background results without waiting for an in-flight background fetch. Queue time counts toward the 5-second interactive JSON timeout (4 seconds for playing-now). On timeout the bot asks the user to retry in a few seconds. Cards reuse playing-now responses for 3 seconds, recent lists for 10 seconds and displayed listen counts for 30 seconds. Import and sync checks always fetch fresh counts. If an export creation response is lost, the bot checks the export list before trying another creation request.
 
 MusicBrainz allows one request per second, so its requests wait in a separate queue. When that queue is more than two seconds long, the bot skips the lookup instead of making the command wait.
 

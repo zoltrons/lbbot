@@ -759,9 +759,9 @@ impl Db {
 
     /// Turns names into ids and inserts the missing ones. The result is in the same order as `listens`.
     pub async fn intern(&self, listens: &[Listen]) -> Result<Vec<Entry>> {
-        let mut artist_names: Vec<String> = listens.iter()
+        let mut artist_names: Vec<&str> = listens.iter()
             .flat_map(|l| std::iter::once(&l.track_metadata.artist_name).chain(l.track_metadata.credits.iter().map(|c| &c.0)))
-            .cloned().collect();
+            .map(String::as_str).collect();
         artist_names.sort_unstable();
         artist_names.dedup();
         sqlx::query(
@@ -823,10 +823,9 @@ impl Db {
                          FROM unnest($1::int[], $2::int[]) x(id, len) WHERE t.id = x.id AND coalesce(t.length_ms, 0) = 0")
                 .bind(ids).bind(lengths).execute(&self.0).await?;
         }
-        let mut service_names: Vec<String> = listens.iter()
+        let mut service_names: Vec<&str> = listens.iter()
             .filter_map(|l| l.track_metadata.service.as_deref())
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
             .collect();
         service_names.sort_unstable();
         service_names.dedup();
@@ -2598,8 +2597,11 @@ impl Db {
             ServerSort::Listeners => 1,
             ServerSort::Avg => 2,
         };
-        match kind {
-            Kind::Artist => Ok(sqlx::query_as(
+        // Parallel hash workers can exhaust the 64 MiB shared memory mount on small hosts.
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SET LOCAL max_parallel_workers_per_gather = 0").execute(&mut *tx).await?;
+        let rows = match kind {
+            Kind::Artist => sqlx::query_as(
                 "WITH eligible AS (
                      SELECT gm.user_id FROM ranked_members gm
                      WHERE gm.guild_hash = $1
@@ -2620,19 +2622,17 @@ impl Db {
                      SELECT n.user_id, n.artist_id, n.plays - coalesce(k.plays, 0)
                      FROM named n LEFT JOIN known k ON k.user_id = n.user_id AND k.base_id = n.artist_id
                      WHERE n.plays > coalesce(k.plays, 0)
+                 ), ambiguous AS (
+                     SELECT DISTINCT v.base_id FROM artists v JOIN artists b ON b.id = v.base_id
+                     WHERE v.mbid <> b.mbid
                  ), resolved AS (
                      SELECT p.user_id, p.artist_id, p.plays,
-                            CASE WHEN NOT EXISTS (
-                                SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid
-                            ) THEN a.mbid END AS mbid
+                            CASE WHEN x.base_id IS NULL THEN a.mbid END AS mbid
                      FROM per_user p JOIN artists a ON a.id = p.artist_id
-                 ), merged AS (
-                     SELECT min(artist_id) AS artist_id, mbid, user_id, sum(plays)::bigint AS plays
-                     FROM resolved
-                     GROUP BY user_id, mbid, CASE WHEN mbid IS NULL THEN artist_id END
+                     LEFT JOIN ambiguous x ON x.base_id = a.id
                  ), ranked AS (
-                     SELECT min(artist_id) AS artist_id, sum(plays)::bigint AS plays, count(*)::bigint AS listeners
-                     FROM merged
+                     SELECT min(artist_id) AS artist_id, sum(plays)::bigint AS plays, count(DISTINCT user_id) AS listeners
+                     FROM resolved
                      GROUP BY mbid, CASE WHEN mbid IS NULL THEN artist_id END
                  )
                  SELECT r.artist_id, a.name, r.plays, r.listeners
@@ -2642,8 +2642,8 @@ impl Db {
                      WHEN 2 THEN r.plays::double precision / GREATEST(r.listeners, 1)
                      ELSE r.plays::double precision
                  END DESC, r.plays DESC, r.listeners DESC, r.artist_id LIMIT $2",
-            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?),
-            Kind::Album => Ok(sqlx::query_as(
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
+            Kind::Album => sqlx::query_as(
                 "SELECT al.id, a.name || ' - ' || al.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
                  FROM ranked_members gm JOIN user_albums c ON c.user_id = gm.user_id
                  JOIN albums al ON al.id = c.album_id JOIN artists a ON a.id = al.artist_id
@@ -2655,8 +2655,8 @@ impl Db {
                      WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
                      ELSE sum(c.plays)::double precision
                  END DESC, plays DESC, listeners DESC, al.id LIMIT $2",
-            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?),
-            Kind::Track => Ok(sqlx::query_as(
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
+            Kind::Track => sqlx::query_as(
                 "SELECT t.id, a.name || ' - ' || t.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
                  FROM ranked_members gm JOIN user_tracks c ON c.user_id = gm.user_id
                  JOIN tracks t ON t.id = c.track_id JOIN artists a ON a.id = t.artist_id
@@ -2668,8 +2668,10 @@ impl Db {
                      WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
                      ELSE sum(c.plays)::double precision
                  END DESC, plays DESC, listeners DESC, t.id LIMIT $2",
-            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?),
-        }
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
+        };
+        tx.commit().await?;
+        Ok(rows)
     }
 
     /// Server members ranked by total listens (excluding blocked members): (user_id, name, lb_name, listens).

@@ -778,7 +778,7 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&profile, &lb.taste_profile("alice").await.unwrap()));
         assert_eq!(server.await.unwrap().len(), 2);
         // A partial transient error must not cache an empty dimension for 6 hours.
-        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, BOTH), (503, 19, "{}"), (503, 18, "{}"), (503, 17, "{}")]).await;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, BOTH), (503, 19, "{}"), (503, 18, "{}")]).await;
         let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
         assert!(lb.taste_profile("bob").await.is_none());
         assert!(!lb.profiles.contains_key("bob"));
@@ -874,7 +874,7 @@ mod tests {
         assert!(paths[0].contains("mode=hard") && paths[1].contains("mode=medium"));
         assert!(paths[2].contains("mode=hard") && paths[3].contains("mode=medium"));
         // Service outages (503) must not double-retry by falling back to medium.
-        let (addr, server) = crate::lb::tests::fake_lb(&[(503, 20, r#"{"error":"down"}"#); 5]).await;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(503, 20, r#"{"error":"down"}"#); 2]).await;
         let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), "svc".into());
         assert!(fetch_radio(&lb, "tag:raretag", "hard").await.is_err());
         let outage_paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();

@@ -1298,7 +1298,7 @@ impl Bot {
     /// A ListenBrainz user who may not be on the bot (`,np rob`): their listen count, or the reply when no such
     /// user exists. Other failures stay errors.
     pub(crate) async fn outsider(&self, lb_name: &str) -> Result<Result<i64, Embed>> {
-        match self.ingest.lb.listen_count(lb_name, crate::lb::Prio::Command).await {
+        match self.ingest.lb.displayed_count(lb_name).await {
             Ok(n) => Ok(Ok(n)),
             Err(e) if crate::lb::not_found(&e) => Ok(Err(reply(format!("There's no ListenBrainz user named **{}**.", escape(lb_name))))),
             Err(e) => Err(e),

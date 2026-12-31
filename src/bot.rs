@@ -210,8 +210,8 @@ pub(crate) struct Ctx {
 }
 
 /// How long a slash command may take and still answer in the interaction's single callback instead of deferring.
-/// Discord's callback took up to 1.8 s in prod, and the whole must stay under its 3 s limit.
-const DIRECT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Leave 2.5 seconds for Discord to acknowledge the callback.
+const DIRECT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A reply: one embed, plus buttons and files for the commands that have them.
 pub(crate) struct Out {
@@ -1897,7 +1897,9 @@ impl Bot {
     async fn defer(&self, id: Id<twilight_model::id::marker::InteractionMarker>, token: &str, ephemeral: bool) -> Result<()> {
         let data = ephemeral.then(|| InteractionResponseData { flags: Some(MessageFlags::EPHEMERAL), ..Default::default() });
         let resp = InteractionResponse { kind: InteractionResponseType::DeferredChannelMessageWithSource, data };
-        self.http.interaction(self.app_id).create_response(id, token, &resp).await?;
+        use tracing::Instrument as _;
+        self.http.interaction(self.app_id).create_response(id, token, &resp)
+            .into_future().instrument(tracing::info_span!("phase", label = "discord_defer")).await?;
         Ok(())
     }
 
@@ -2802,7 +2804,7 @@ impl Bot {
                 progress_row(ctx.discord_id),
             ));
         }
-        use crate::ingest::{DIRECT_IMPORT_LIMIT, SyncStatus, drastic_drift};
+        use crate::ingest::{SyncStatus, drastic_drift};
         let (n, status) = self.ingest.sync(user).await?;
         let stored = self.db().user(user.id).await?;
         let no_token = stored.lb_token.is_none();
@@ -2821,37 +2823,23 @@ impl Bot {
         };
         let summary = format!("{} · **{}** total", count(n, "new listen"), num(stored.listens));
         let uncounted = format_uncounted_subtext(&stored.uncounted_note());
-        // When stored history lacks required data (schema/metadata bump or drift) and a rebuild can run without
-        // requesting a brand-new export (<=10k listens via direct paging, or an existing unexpired LB export),
-        // kick it off automatically in the background.
         if (missing_metadata || drifted) && !no_token && !matches!(status, SyncStatus::Unverified) {
-            let direct = stored.stored_rows() <= DIRECT_IMPORT_LIMIT && upstream_rows <= DIRECT_IMPORT_LIMIT;
-            let existing_export = if direct {
-                false
-            } else {
-                match self.db().token_for_discord(&stored, ctx.discord_id) {
-                    Ok(Some(tok)) => match self.ingest.lb.has_reusable_export(&tok, crate::lb::Prio::Command).await {
-                        Ok(found) => found,
-                        Err(e) => {
-                            tracing::warn!(user_id = stored.id, error = %redacted(e.as_ref()), "reusable export check failed during /update");
-                            false
-                        }
-                    },
-                    _ => false,
-                }
+            let existing_export = match self.db().token_for_discord(&stored, ctx.discord_id) {
+                Ok(Some(tok)) => match self.ingest.lb.has_reusable_export(&tok, crate::lb::Prio::Command).await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        tracing::warn!(user_id = stored.id, error = %redacted(e.as_ref()), "reusable export check failed during /update");
+                        false
+                    }
+                },
+                _ => false,
             };
-            if (direct || existing_export)
+            if existing_export
                 && let ReexportPlan::Ready { guard, notification, mode, .. } = self.plan_full_export(&stored, false, false)
             {
                 self.notify_when_indexed(stored.id, ctx.discord_id, IndexNotify::Silent, guard, notification, mode);
                 let detail = if drifted {
-                    if direct {
-                        "Your history changed a lot, so we're refreshing it in the background."
-                    } else {
-                        "Your history changed a lot, so we're refreshing it in the background using your existing ListenBrainz export."
-                    }
-                } else if direct {
-                    "Filling in app info (like Spotify or Apple Music) for older listens in the background."
+                    "Your history changed a lot, so we're refreshing it in the background using your existing ListenBrainz export."
                 } else {
                     "Filling in app info for older listens in the background using your existing ListenBrainz export."
                 };
@@ -3369,7 +3357,9 @@ pub(crate) fn escape(s: &str) -> String {
 
 fn error_reply(e: anyhow::Error) -> Embed {
     tracing::error!(error = %redacted(e.as_ref()), "command failed");
-    let text = if crate::lb::unavailable(&e) {
+    let text = if e.chain().any(|c| c.is::<crate::lb::Busy>()) {
+        "ListenBrainz is slow or many requests are queued right now. Nothing was lost; try again in a few seconds."
+    } else if crate::lb::unavailable(&e) {
         "ListenBrainz isn't answering right now: it may be busy or down. Nothing was lost; try again in a minute."
     } else {
         "Something went wrong. Try again in a bit."
@@ -3988,11 +3978,10 @@ pub(crate) mod tests {
         let server = tokio::spawn(async move {
             for (path, status, body) in [
                 ("GET /1/validate-token ", "200 OK", r#"{"valid":true,"user_name":"login-notification"}"#),
-                ("GET /1/user/login-notification/listen-count ", "200 OK", r#"{"payload":{"count":20000}}"#),
                 ("GET /1/export/list ", "401 Unauthorized", r#"{"error":"export unavailable"}"#),
                 ("POST /api/v10/webhooks/1/login-token?with_components=true ", "200 OK", "{}"),
             ] {
-                if path.contains("listen-count") { (&mut released).await?; }
+                if path.contains("export/list") { (&mut released).await?; }
                 let (mut socket, _) = listener.accept().await?;
                 let mut request = [0; 4096];
                 let n = socket.read(&mut request).await?;
@@ -5738,7 +5727,6 @@ pub(crate) mod tests {
                 ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/export/list ", "application/json", list_with_export.clone()),
                 // Background FullReuse task runs:
-                ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/export/list ", "application/json", list_with_export),
                 ("GET /1/export/66 ", "application/json", status),
                 ("GET /1/export/66/download ", "application/zip", archive),

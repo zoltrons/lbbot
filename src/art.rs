@@ -561,7 +561,7 @@ impl<K: std::hash::Hash + Eq + Send + Sync + 'static> TtlCache<K, Value> {
 }
 
 /// Estimates serialized JSON byte length without allocating a String.
-fn json_bytes(v: &Value) -> usize {
+pub(crate) fn json_bytes(v: &Value) -> usize {
     match v {
         Value::Null => 4,
         Value::Bool(true) => 4,

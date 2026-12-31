@@ -87,6 +87,10 @@ pub struct Lb {
     mb_base: Url,
     /// Requests left in the current window, and when the window ends.
     gate: SyncMutex<Quota>,
+    playing: moka::future::Cache<String, Value>,
+    recent: moka::future::Cache<(String, i64), Value>,
+    metadata: moka::future::Cache<String, Value>,
+    displayed_counts: crate::art::TtlCache<String, i64>,
     quota_changed: Notify,
     commands_waiting: AtomicUsize,
     quota_stats: QuotaStats,
@@ -299,6 +303,41 @@ pub async fn in_background<T>(f: impl std::future::Future<Output = T>) -> T {
     BACKGROUND.scope((), f).await
 }
 
+/// A person is waiting for this request: shorter retries and a time limit.
+fn interactive(prio: Prio) -> bool {
+    prio == Prio::Command && BACKGROUND.try_with(|_| ()).is_err()
+}
+
+/// A command's ListenBrainz read ran out of time, waiting in the bot's queue or for ListenBrainz.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListenBrainz request timed out")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Commands share one in-flight read per key. Background work only fills the cache, so a command never waits
+/// on a background request's lower priority and longer retries.
+async fn cached<K, F>(cache: &moka::future::Cache<K, Value>, key: K, interactive: bool, fetch: F) -> Result<Value>
+where
+    K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = Result<Value>>,
+{
+    if interactive {
+        return cache.try_get_with(key, fetch).await.map_err(shared_error);
+    }
+    if let Some(body) = cache.get(&key).await {
+        return Ok(body);
+    }
+    let body = fetch.await?;
+    cache.insert(key, body.clone()).await;
+    Ok(body)
+}
+
 /// Runs `f` authenticating ListenBrainz read/metadata requests with the caller's own token
 /// (wiped from RAM on drop), falling back to `LB_TOKEN` if the user revoked their token.
 /// Returns `(output, token_rejected)` so the caller can clear a revoked stored token.
@@ -320,6 +359,8 @@ pub(crate) enum RequestFailure {
 }
 
 struct Quota {
+    next: Instant,
+    spacing: Duration,
     remaining: Option<u32>,
     reset: Instant,
     window: u64,
@@ -329,12 +370,24 @@ struct Quota {
 
 /// Requests of each LB window that background work leaves to commands, so a long import never makes one wait.
 const COMMAND_RESERVE: u32 = 8;
-/// LB's documented quota per IP and 10 s window, for a response without rate-limit headers.
+/// Fallback window when headers are missing. Dispatch still enforces one request per second.
 const WINDOW_REQUESTS: u64 = 30;
+/// Longest rate-limit wait the bot accepts from a response header.
+const MAX_RESET_SECS: u64 = 15 * 60;
 
 impl Quota {
     fn new(now: Instant) -> Self {
-        Self { remaining: None, reset: now, window: 0, probes: 0, extra_used: false }
+        // Leave a little margin for connection setup and scheduling jitter at the receiver.
+        Self { next: now, spacing: Duration::from_millis(1020), remaining: None, reset: now, window: 0, probes: 0, extra_used: false }
+    }
+
+    fn dispatch(&mut self, now: Instant, prio: Prio) -> Result<(u64, bool), Instant> {
+        if now < self.next {
+            return Err(self.next);
+        }
+        let slot = self.reserve(now, prio).ok_or(self.reset)?;
+        self.next = now + self.spacing;
+        Ok(slot)
     }
 
     fn reserve(&mut self, now: Instant, prio: Prio) -> Option<(u64, bool)> {
@@ -361,9 +414,9 @@ impl Quota {
     }
 
     fn rate_limited(&mut self, reset: Instant) {
+        self.reset = if self.remaining == Some(0) { self.reset.max(reset) } else { reset };
         self.remaining = Some(0);
         self.probes = 0;
-        self.reset = self.reset.max(reset);
     }
 
     fn bot_check_cooldown(&mut self, until: Instant) {
@@ -592,8 +645,11 @@ impl Lb {
             // Keep default request timeout under the 15s scheduled refresh budget so hung calls record a transport failure.
             .timeout(timeout)
             .dns_resolver(PublicDns)
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
+                if attempt.url().host_str() == Some("api.listenbrainz.org") {
+                    attempt.stop()
+                } else if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
                 } else if !cfg!(test) && !is_public_url(attempt.url()) {
                     attempt.error("blocked redirect target")
@@ -607,7 +663,28 @@ impl Lb {
         let mb_base = Url::parse("https://musicbrainz.org/ws/2/").expect("static url");
         let profiles = moka::future::Cache::builder().max_capacity(4096).time_to_live(Duration::from_secs(6 * 3600)).build();
         let mb_releases = moka::future::Cache::builder().max_capacity(512).time_to_live(Duration::from_secs(6 * 3600)).build();
-        Self { profile_batches: std::sync::Arc::new(tokio::sync::Semaphore::new(2)), profiles, mb_releases, profiles_hits: AtomicU64::new(0), profiles_misses: AtomicU64::new(0), http, base, mb_base, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), quota_stats: QuotaStats::default(), service_token, mb_next: Mutex::new(Instant::now()) }
+        let playing = moka::future::Cache::builder()
+            .weigher(|user: &String, body: &Value| (256 + user.len() + crate::art::json_bytes(body)) as u32)
+            .max_capacity(1 << 20)
+            .time_to_live(Duration::from_secs(3))
+            .build();
+        let recent = moka::future::Cache::builder()
+            .weigher(|key: &(String, i64), body: &Value| (256 + key.0.len() + crate::art::json_bytes(body)) as u32)
+            .max_capacity(2 << 20)
+            .time_to_live(Duration::from_secs(10))
+            .build();
+        let metadata = moka::future::Cache::builder()
+            .weigher(|key: &String, body: &Value| (256 + key.len() + crate::art::json_bytes(body)) as u32)
+            .max_capacity(3 << 20)
+            .time_to_live(Duration::from_secs(6 * 3600))
+            .build();
+        let displayed_counts = crate::art::TtlCache::with_ttl(512, Duration::from_secs(30));
+        let gate = SyncMutex::new(Quota::new(Instant::now()));
+        #[cfg(test)]
+        if base.host_str() == Some("127.0.0.1") {
+            gate.lock().unwrap().spacing = Duration::from_millis(2);
+        }
+        Self { playing, recent, metadata, displayed_counts, profile_batches: std::sync::Arc::new(tokio::sync::Semaphore::new(2)), profiles, mb_releases, profiles_hits: AtomicU64::new(0), profiles_misses: AtomicU64::new(0), http, base, mb_base, gate, quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), quota_stats: QuotaStats::default(), service_token, mb_next: Mutex::new(Instant::now()) }
     }
 
     #[cfg(test)]
@@ -626,6 +703,16 @@ impl Lb {
             "hits": hits,
             "misses": misses,
             "hit_rate": crate::telemetry::hit_rate(hits, misses),
+        })
+    }
+
+    pub(crate) async fn read_cache_stats(&self) -> Value {
+        tokio::join!(self.playing.run_pending_tasks(), self.recent.run_pending_tasks(), self.metadata.run_pending_tasks());
+        serde_json::json!({
+            "playing_now": {"entries": self.playing.entry_count(), "weight": self.playing.weighted_size()},
+            "recent": {"entries": self.recent.entry_count(), "weight": self.recent.weighted_size()},
+            "metadata": {"entries": self.metadata.entry_count(), "weight": self.metadata.weighted_size()},
+            "displayed_counts": self.displayed_counts.stats(),
         })
     }
 
@@ -692,7 +779,8 @@ impl Lb {
 
     /// Waits for quota and sends the request; retries on 429 and transient 5xx errors.
     async fn send(&self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>) -> Result<Response> {
-        self.send_with_attempts(req, prio, last_failure, 5).await
+        let attempts = if interactive(prio) { 2 } else { 5 };
+        self.send_with_attempts(req, prio, last_failure, attempts).await
     }
 
     async fn send_with_attempts(
@@ -709,7 +797,7 @@ impl Lb {
             let fast = if prio == Prio::Background && self.commands_waiting.load(Ordering::Acquire) > 0 {
                 None
             } else {
-                self.gate.lock().unwrap().reserve(Instant::now(), prio)
+                self.gate.lock().unwrap().dispatch(Instant::now(), prio).ok()
             };
             let (window, is_probe) = match fast {
                 Some(slot) => slot,
@@ -728,7 +816,7 @@ impl Lb {
                             }
                             let step = {
                                 let mut gate = self.gate.lock().unwrap();
-                                gate.reserve(Instant::now(), prio).ok_or(gate.reset)
+                                gate.dispatch(Instant::now(), prio)
                             };
                             match step {
                                 Ok(slot) => break slot,
@@ -781,7 +869,8 @@ impl Lb {
                 let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
                 Some(header("x-ratelimit-reset")?.saturating_sub(epoch))
             }).unwrap_or(10);
-            let reset = Instant::now() + Duration::from_secs(reset_in.clamp(1, 60));
+            // A corrupt or huge interval must not block every command for hours; 15 minutes covers real waits.
+            let reset = Instant::now() + Duration::from_secs(reset_in.clamp(1, MAX_RESET_SECS));
             if status == StatusCode::TOO_MANY_REQUESTS {
                 self.quota_stats.lb_rate_limited_429.fetch_add(1, Ordering::Relaxed);
                 self.gate.lock().unwrap().rate_limited(reset);
@@ -794,6 +883,7 @@ impl Lb {
             }
             let remaining = header("x-ratelimit-remaining")
                 .unwrap_or(WINDOW_REQUESTS)
+                .min(header("x-ratelimit-limit").unwrap_or(u64::MAX).saturating_sub(1))
                 .min(u64::from(u32::MAX)) as u32;
             self.gate.lock().unwrap().observe(window, remaining, reset, is_probe);
             self.quota_changed.notify_waiters();
@@ -810,13 +900,20 @@ impl Lb {
     }
 
     async fn json(&self, req: RequestBuilder, prio: Prio) -> Result<Value> {
-        self.json_tracking_failure(req, prio, &mut None).await
+        let mut failure = None;
+        let read = self.json_tracking_failure(req, prio, &mut failure);
+        if interactive(prio) {
+            tokio::time::timeout(Duration::from_secs(5), read).await.map_err(|_| Busy)?
+        } else {
+            read.await
+        }
     }
 
     async fn json_tracking_failure(
         &self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>,
     ) -> Result<Value> {
         let mut req = req.header(reqwest::header::ACCEPT, "application/json");
+        let interactive = interactive(prio);
         let mut fell_back = false;
         for attempt in 0..4u32 {
             let resp = self.send(req.try_clone().context("request not cloneable")?, prio, last_failure).await?;
@@ -864,10 +961,13 @@ impl Lb {
                 // HTML with an error status (502 etc.) was already retried in `send`, so it isn't retried here.
                 Err(_) if status.is_success() && attempt < 3 => {
                     *last_failure = Some(RequestFailure::Transport);
-                    self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(%status, content_type, attempt, "listenbrainz returned non-json (bot check page?), retrying");
                     self.gate.lock().unwrap().bot_check_cooldown(Instant::now() + cooldown(2));
                     self.quota_changed.notify_waiters();
+                    tracing::warn!(%status, content_type, attempt, "listenbrainz returned non-json");
+                    if interactive && attempt >= 1 {
+                        bail!("listenbrainz {status} returned non-json");
+                    }
+                    self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
                 }
                 Err(e) => {
@@ -947,21 +1047,36 @@ impl Lb {
         body["payload"]["count"].as_i64().context("listen-count: missing count")
     }
 
+    /// Only cards may reuse counts. Sync and import verification need two independent samples.
+    pub async fn displayed_count(&self, user: &str) -> Result<i64> {
+        if let Some(count) = self.displayed_counts.get(user) {
+            return Ok(count);
+        }
+        let count = self.listen_count(user, Prio::Command).await?;
+        self.displayed_counts.insert(user.to_owned(), count);
+        Ok(count)
+    }
+
+    async fn recent_body(&self, user: &str, count: i64) -> Result<Value> {
+        cached(&self.recent, (user.to_owned(), count), interactive(Prio::Command), async {
+            let req = self.req_query(Method::GET, &["1", "user", user, "listens"], &[("count", count)], None);
+            self.json(req, Prio::Command).await
+        }).await
+    }
+
     /// The track playing now (time `None`), or else the last listen with the time it was played.
     /// The third value is the listen's `mbid_mapping` (`Null` when missing; playing-now usually has none).
     pub async fn now_or_last(&self, user: &str) -> Result<Option<(TrackMetadata, Option<i64>, Value)>> {
         if let Some((t, m)) = self.playing_now(user, Prio::Command).await? {
             return Ok(Some((t, None, m)));
         }
-        let req = self.req_query(Method::GET, &["1", "user", user, "listens"], &[("count", 1)], None);
-        let body = self.json(req, Prio::Command).await?;
+        let body = self.recent_body(user, 1).await?;
         Ok(first_listen(&body).transpose()?.map(|(t, at, m)| (t, Some(at), m)))
     }
 
     /// The newest `count` listens with the time each was played, straight from ListenBrainz.
     pub async fn recent_listens(&self, user: &str, count: i64) -> Result<Vec<(TrackMetadata, i64)>> {
-        let req = self.req_query(Method::GET, &["1", "user", user, "listens"], &[("count", count)], None);
-        let mut body = self.json(req, Prio::Command).await?;
+        let mut body = self.recent_body(user, count).await?;
         let listens: Vec<Listen> = serde_json::from_value(body["payload"]["listens"].take())?;
         Ok(listens.into_iter().map(|l| (l.track_metadata, l.listened_at as i64)).collect())
     }
@@ -987,7 +1102,14 @@ impl Lb {
 
     /// The track the user is playing now, with its MusicBrainz mapping.
     pub async fn playing_now(&self, user: &str, prio: Prio) -> Result<Option<(TrackMetadata, Value)>> {
-        let body = self.json(self.req(Method::GET, &["1", "user", user, "playing-now"], None), prio).await?;
+        let fetch = cached(&self.playing, user.to_owned(), interactive(prio), async {
+            self.json(self.req(Method::GET, &["1", "user", user, "playing-now"], None), prio).await
+        });
+        let body = if interactive(prio) {
+            tokio::time::timeout(Duration::from_secs(4), fetch).await.map_err(|_| Busy)??
+        } else {
+            fetch.await?
+        };
         Ok(first_listen(&body).transpose()?.map(|(t, _, m)| (t, m)))
     }
 
@@ -1125,8 +1247,10 @@ impl Lb {
     /// ListenBrainz's copy of a MusicBrainz artist (like its site, without asking MusicBrainz): `rels` (link
     /// type → URL, Apple Music and Tidal pages among them) and `tag.artist`. `Null` when LB doesn't know the id.
     pub async fn artist_meta(&self, mbid: &str) -> Result<Value> {
-        let body = self.json(self.metadata_req("artist", &[("artist_mbids", mbid), ("inc", "tag")]), Prio::Command).await?;
-        Ok(body.get(0).cloned().unwrap_or_default())
+        cached(&self.metadata, format!("artist:{mbid}"), interactive(Prio::Command), async {
+            let body = self.json(self.metadata_req("artist", &[("artist_mbids", mbid), ("inc", "tag")]), Prio::Command).await?;
+            anyhow::Ok(body.get(0).cloned().unwrap_or_default())
+        }).await
     }
 
     /// A release group's cover (`release_group`'s `caa_*`) and `tag.release_group`; `Null` when LB doesn't know it.
@@ -1240,7 +1364,10 @@ impl Lb {
 
     /// ListenBrainz's `recording` metadata object for a single recording (including `url_rels` for streaming links).
     pub async fn recording_meta(&self, recording_mbid: &str) -> Result<Value> {
-        Ok(self.metadata_batch("recording", "recording_mbids", None, "recording", &[recording_mbid]).await?.remove(recording_mbid).unwrap_or_default())
+        cached(&self.metadata, format!("recording:{recording_mbid}"), interactive(Prio::Command), async {
+            let mut rows = self.metadata_batch("recording", "recording_mbids", None, "recording", &[recording_mbid]).await?;
+            anyhow::Ok(rows.remove(recording_mbid).unwrap_or_default())
+        }).await
     }
 
     async fn metadata_batch(
@@ -1855,8 +1982,28 @@ pub fn unavailable(error: &anyhow::Error) -> bool {
     error.chain().any(|c| {
         c.downcast_ref::<reqwest::Error>().is_some_and(|e| {
             e.is_timeout() || e.is_connect() || e.status().is_some_and(|s| s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS)
-        }) || matches!(c.to_string().as_str(), m if m.contains("returned non-json"))
+        }) || c.is::<Busy>() || matches!(c.to_string().as_str(), m if m.contains("returned non-json"))
     })
+}
+
+// Keep the HTTP status available to every waiter on a coalesced request.
+#[derive(Debug)]
+struct SharedFailure(std::sync::Arc<anyhow::Error>);
+
+impl std::fmt::Display for SharedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SharedFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+
+fn shared_error(error: std::sync::Arc<anyhow::Error>) -> anyhow::Error {
+    SharedFailure(error).into()
 }
 
 fn first_listen(body: &Value) -> Option<Result<(TrackMetadata, i64, Value)>> {
@@ -2507,9 +2654,133 @@ pub(crate) mod tests {
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
         let (t, at, _) = lb.now_or_last("x").await.unwrap().unwrap();
         assert_eq!((t.track_name.as_str(), at), ("Now", None));
+        lb.playing.invalidate("x").await;
         let (t, at, _) = lb.now_or_last("x").await.unwrap().unwrap();
         assert_eq!((t.track_name.as_str(), at), ("Last", Some(1764288000)));
         assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_playing_now_reads() {
+        const NOW: &str = r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"A","track_name":"Now"}}]}}"#;
+        let (addr, server) = fake_lb(&[(200, 30, NOW)]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let results = futures_util::future::join_all((0..10).map(|_| lb.playing_now("same", super::Prio::Command))).await;
+        for result in results {
+            assert_eq!(result.unwrap().unwrap().0.track_name, "Now");
+        }
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn spacing_applies_to_extra_probes_and_survives_a_window_reset() {
+        use super::Prio::{Background, Command};
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let mut gate = super::Quota::new(now);
+        gate.dispatch(now, Background).unwrap();
+        assert!(gate.spacing >= Duration::from_secs(1));
+        let next = now + gate.spacing;
+        assert_eq!(gate.dispatch(next - Duration::from_nanos(1), Command), Err(next));
+        gate.dispatch(next, Command).unwrap();
+        let reset = now + Duration::from_secs(120);
+        gate.rate_limited(reset);
+        assert_eq!(gate.dispatch(next + Duration::from_secs(60), Command), Err(reset));
+        gate.dispatch(reset, Command).unwrap();
+        assert!(gate.dispatch(reset, Background).is_err());
+    }
+
+    #[tokio::test]
+    async fn public_metadata_is_coalesced_and_separated_by_kind() {
+        let (addr, server) = fake_lb(&[
+            (200, 30, r#"[{"name":"Artist"}]"#),
+            (200, 29, r#"{"id":{"recording":{"name":"Recording"}}}"#),
+        ]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let (a, b) = tokio::join!(lb.artist_meta("id"), lb.artist_meta("id"));
+        assert_eq!(a.unwrap()["name"], "Artist");
+        assert_eq!(b.unwrap()["name"], "Artist");
+        assert_eq!(lb.recording_meta("id").await.unwrap()["name"], "Recording");
+        assert_eq!(lb.recording_meta("id").await.unwrap()["name"], "Recording");
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn display_cache_never_masks_a_count_change_during_import() {
+        let (addr, server) = fake_lb(&[(200, 30, COUNT), (200, 30, r#"{"payload":{"count":6}}"#)]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        assert_eq!(lb.displayed_count("x").await.unwrap(), 5);
+        assert_eq!(lb.displayed_count("x").await.unwrap(), 5);
+        assert_eq!(lb.listen_count("x", super::Prio::Background).await.unwrap(), 6);
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn distinct_users_share_one_request_per_second() {
+        let (addr, server) = fake_lb(&[(200, 30, COUNT); 3]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        *lb.gate.lock().unwrap() = super::Quota::new(tokio::time::Instant::now());
+        let results = futures_util::future::join_all((0..3).map(|i| {
+            let lb = &lb;
+            async move { lb.listen_count(&i.to_string(), super::Prio::Background).await }
+        })).await;
+        assert!(results.into_iter().all(|r| matches!(r, Ok(5))));
+        let seen = server.await.unwrap();
+        let min_gap = seen.windows(2).map(|w| w[1].0 - w[0].0).min().unwrap();
+        // The socket timestamps include local scheduling and connection setup jitter.
+        assert!(min_gap >= std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn command_does_not_wait_on_a_background_playing_now() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const NOW: &str = r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"A","track_name":"Now"}}]}}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr().unwrap()), String::new());
+        let (seen_first, first_arrived) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let reply = format!("HTTP/1.1 200 X\r\nx-ratelimit-remaining: 30\r\nx-ratelimit-reset-in: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{NOW}", NOW.len());
+            let (mut background, _) = listener.accept().await.unwrap();
+            assert!(background.read(&mut [0u8; 4096]).await.unwrap() > 0);
+            seen_first.send(()).unwrap();
+            let (mut command, _) = listener.accept().await.unwrap();
+            let _ = command.read(&mut [0u8; 4096]).await.unwrap();
+            command.write_all(reply.as_bytes()).await.unwrap();
+            released.await.unwrap();
+            background.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let background = super::in_background(lb.playing_now("same", super::Prio::Background));
+        let command = async {
+            first_arrived.await.unwrap();
+            let result = lb.playing_now("same", super::Prio::Command).await;
+            release.send(()).unwrap();
+            result
+        };
+        let (background, command) = tokio::join!(background, command);
+        assert_eq!(command.unwrap().unwrap().0.track_name, "Now");
+        assert_eq!(background.unwrap().unwrap().0.track_name, "Now");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_after_429_waits_for_the_reset_header() {
+        let (addr, server) = fake_lb(&[(429, 0, "{}"), (200, 30, COUNT)]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        assert_eq!(lb.listen_count("x", super::Prio::Command).await.unwrap(), 5);
+        let seen = server.await.unwrap();
+        assert!(seen[1].0 - seen[0].0 >= std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn repeated_html_stops_after_one_command_retry() {
+        let (addr, server) = fake_lb(&[(200, 30, "<html>"); 2]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let error = lb.listen_count("x", super::Prio::Command).await.unwrap_err();
+        assert!(super::unavailable(&error));
+        assert_eq!(server.await.unwrap().len(), 2);
+        assert_eq!(lb.quota_stats()["listenbrainz"]["retries"], 1);
     }
 
     /// LB's bot-check page isn't JSON; the request must be retried.
@@ -2672,14 +2943,14 @@ pub(crate) mod tests {
             let (mut sock, _) = listener.accept().await?;
             let mut req = [0; 1024];
             assert!(sock.read(&mut req).await? > 0);
-            let resp = format!("HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset-in: 999999999999999999\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{COUNT}", COUNT.len());
+            let resp = format!("HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset-in: 999999\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{COUNT}", COUNT.len());
             sock.write_all(resp.as_bytes()).await?;
             anyhow::Ok(())
         });
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
         assert_eq!(lb.listen_count("x", super::Prio::Command).await?, 5);
         let reset = lb.gate.lock().unwrap().reset;
-        assert!(reset - tokio::time::Instant::now() <= std::time::Duration::from_secs(61));
+        assert!(reset - tokio::time::Instant::now() <= std::time::Duration::from_secs(super::MAX_RESET_SECS + 1));
         server.await??;
         Ok(())
     }

@@ -208,7 +208,7 @@ impl CoverCache {
             if let Some((at, image)) = cell.result.get() {
                 let ttl = match image {
                     CoverResult::Image(_) => Duration::from_secs(6 * 3600),
-                    CoverResult::Missing => Duration::from_secs(30),
+                    CoverResult::Missing => Duration::from_secs(300),
                     CoverResult::Unavailable => Duration::ZERO,
                 };
                 if at.elapsed() >= ttl {
@@ -435,36 +435,41 @@ pub(crate) async fn cover_round<F: Future<Output = Option<String>>>(
                     Err(_) => candidate.failed = true,
                 }
             }
-            if candidate.urls.is_empty()
-                && let Some(fallback) = candidate.fallback.take()
-            {
-                let fallback_deadline = deadline.min(tokio::time::Instant::now() + PHOTO_LOOKUP_LIMIT);
-                match tokio::time::timeout_at(fallback_deadline, fallback).await {
-                    Ok(Some(source)) => {
-                        let url = thumb(&source, px);
-                        candidate.urls.push_back((url, false));
+            // A definite miss can start its fallback while unrelated covers are still downloading.
+            for _ in 0..2 {
+                if candidate.urls.is_empty()
+                    && let Some(fallback) = candidate.fallback.take()
+                {
+                    let fallback_deadline = deadline.min(tokio::time::Instant::now() + PHOTO_LOOKUP_LIMIT);
+                    match tokio::time::timeout_at(fallback_deadline, fallback).await {
+                        Ok(Some(source)) => {
+                            let url = thumb(&source, px);
+                            candidate.urls.push_back((url, false));
+                        }
+                        Ok(None) => {}
+                        Err(_) => candidate.failed = true,
                     }
-                    Ok(None) => {}
-                    Err(_) => candidate.failed = true,
                 }
-            }
-            if let Some((url, retry)) = candidate.urls.pop_front() {
-                let limit = if retry { COVER_TIMEOUT } else { COVER_ATTEMPT_LIMIT };
-                let attempt_deadline = deadline.min(tokio::time::Instant::now() + limit);
-                match tokio::time::timeout_at(attempt_deadline, cache.get(lb, url.clone(), px)).await {
-                    Ok(CoverResult::Image(image)) => candidate.tile.image = Some(image),
-                    Ok(CoverResult::Missing) => {}
-                    Ok(CoverResult::Unavailable) => candidate.failed = true,
-                    Err(_) => {
-                        candidate.failed = true;
-                        // Fallbacks before the retry: a slow cover that ends up failing must not use up the deadline
-                        // its fallbacks need. shortcut: a slow cover that does arrive was fetched twice (prod, Dec
-                        // 2026: 169 requests for ~85 cold tiles); retry first only if the deadline can cover both.
-                        if !retry {
-                            candidate.urls.push_back((url, true));
+                if let Some((url, retry)) = candidate.urls.pop_front() {
+                    let limit = if retry { COVER_TIMEOUT } else { COVER_ATTEMPT_LIMIT };
+                    let attempt_deadline = deadline.min(tokio::time::Instant::now() + limit);
+                    match tokio::time::timeout_at(attempt_deadline, cache.get(lb, url.clone(), px)).await {
+                        Ok(CoverResult::Image(image)) => candidate.tile.image = Some(image),
+                        Ok(CoverResult::Missing) if !skip_missing && !retry && candidate.has_fallback() => continue,
+                        Ok(CoverResult::Missing) => {}
+                        Ok(CoverResult::Unavailable) => candidate.failed = true,
+                        Err(_) => {
+                            candidate.failed = true;
+                            // Fallbacks before the retry: a slow cover that ends up failing must not use up the deadline
+                            // its fallbacks need. shortcut: a slow cover that does arrive was fetched twice (prod, Dec
+                            // 2026: 169 requests for ~85 cold tiles); retry first only if the deadline can cover both.
+                            if !retry {
+                                candidate.urls.push_back((url, true));
+                            }
                         }
                     }
                 }
+                break;
             }
         }
         (index, candidate)
@@ -539,6 +544,24 @@ mod tests {
         for px in tile.pixels.data().as_chunks::<4>().0 {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "invalid premultiplied pixel {px:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn missing_cover_starts_fallback_in_the_same_round() {
+        let (addr, server) = crate::lb::tests::fake_lb(&[(404, 30, "")]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
+        let candidate = CoverCandidate::new(
+            Tile { lines: Vec::new(), plays: 1, image: None }, std::future::ready(None),
+            [Some(format!("http://{addr}/missing"))], 16,
+        ).with_fallback(Some(Box::pin(async { None })));
+        let plan = CoverPlan {
+            px: 16, skip_missing: false, needed: 1,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+        };
+        let result = cover_round(&lb, &CoverCache::default(), stream::iter([candidate]), plan).await;
+        assert!(result[0].fallback.is_none());
+        assert!(!result[0].failed);
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[tokio::test]

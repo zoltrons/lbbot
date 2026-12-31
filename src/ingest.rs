@@ -24,10 +24,6 @@ const REFRESH_TTL: Duration = Duration::from_secs(30);
 const COMMAND_FETCH_LIMIT: Duration = Duration::from_secs(5);
 const SCHEDULED_FETCH_LIMIT: Duration = Duration::from_secs(15);
 const MAX_INCREMENTAL_PAGES: usize = 10;
-/// ListenBrainz recommends direct `/listens` paging up to ~10 pages (10,000 listens) instead of queuing an export.
-pub(crate) const DIRECT_IMPORT_LIMIT: i64 = 10_000;
-/// Two extra pages cover boundary-second overlap when paging up to `DIRECT_IMPORT_LIMIT`.
-const DIRECT_IMPORT_MAX_PAGES: usize = MAX_INCREMENTAL_PAGES + 2;
 const EXPORT_POLL_BUDGET: Duration = Duration::from_secs(2 * 3600);
 const EXPORT_DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
 const EXPORT_VERIFICATION_BUDGET: Duration = Duration::from_secs(60);
@@ -399,22 +395,6 @@ impl Ingest {
         }
         let span = tracing::info_span!("ingest", label = "full_import", mode = ?mode);
         let run = async {
-            if !matches!(mode, IndexMode::FullFresh)
-                && first_attempt
-                && user.export_id.is_none()
-                && user.export_requested_at.is_none()
-            {
-                // Record pending import state before direct import so a restart marks it interrupted.
-                self.db.begin_export_request(user_id).await?;
-                match self.try_direct_import(&user, verification_budget).await {
-                    Ok(Some(total)) => return Ok(Some(total)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = self.db.set_export_id(user_id, None).await;
-                        return Err(e);
-                    }
-                }
-            }
             let export_deadline = tokio::time::Instant::now() + export_budget;
             let mut pending_id = user.export_id;
             // Reuse any completed unexpired full export (LB keeps them ~30 days) and catch up via `/listens` (up to
@@ -546,59 +526,6 @@ impl Ingest {
         Ok((entries, feedback, verified_boundary, permit))
     }
 
-    /// Imports small accounts (≤ `DIRECT_IMPORT_LIMIT` listens) directly via `/listens` + `/get-feedback` instead of
-    /// queuing an export archive. Returns `Ok(None)` to fall back to the Export API whenever the account is larger
-    /// or paging hits a boundary/page limit.
-    async fn try_direct_import(&self, user: &User, budget: Duration) -> Result<Option<i32>> {
-        let count = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-        if count > DIRECT_IMPORT_LIMIT {
-            return Ok(None);
-        }
-        self.set_phase(user.id, Phase::Queued);
-        let _permit = self.heavy_waits.acquire(&self.heavy).await?;
-        let direct_span = tracing::info_span!("ingest", label = "direct_import");
-        let run = async {
-            let deadline = tokio::time::Instant::now() + budget;
-            self.set_phase(user.id, Phase::Downloading);
-            let mut entries = if count == 0 {
-                Vec::new()
-            } else {
-                let (entries, complete) = self.read_pages(
-                    &user.lb_name, 0, false, Prio::Background, Some(deadline), &mut None, DIRECT_IMPORT_MAX_PAGES,
-                ).await;
-                match complete {
-                    Ok(true) => entries,
-                    Ok(false) => return Ok(None),
-                    Err(e) if e.is::<PagingLimit>() => return Ok(None),
-                    Err(e) => return Err(e),
-                }
-            };
-            entries.sort_by_key(|e| e.ts);
-            let feedback = match tokio::time::timeout_at(deadline, self.lb.all_feedback(&user.lb_name, Prio::Background)).await {
-                Ok(Ok(fb)) => fb,
-                Ok(Err(e)) if e.is::<crate::lb::FeedbackIncomplete>() => return Ok(None),
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(None),
-            };
-            self.set_phase(user.id, Phase::Verifying);
-            let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-            let verified_boundary = if after == count && entries.len() >= usize::try_from(after)? {
-                false
-            } else {
-                match tokio::time::timeout_at(deadline, self.verify_import(user, &mut entries, false)).await {
-                    Ok(Ok(Some(verified))) => verified,
-                    Ok(Ok(None)) => return Ok(None),
-                    Ok(Err(e)) if e.is::<PagingLimit>() => return Ok(None),
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Ok(None),
-                }
-            };
-            let total = self.commit_import(user.id, entries, Some(&feedback), verified_boundary).await?;
-            Ok(Some(total))
-        };
-        tracing::Instrument::instrument(run, direct_span).await
-    }
-
     async fn verify_import(&self, user: &User, entries: &mut Vec<Entry>, reused: bool) -> Result<Option<bool>> {
         for _ in 0..2 {
             let last_ts = entries.last().map_or(0, |e| e.ts);
@@ -657,7 +584,7 @@ impl Ingest {
             let before = self.lb.listen_count(&fresh.lb_name, prio).await?;
             let (entries, complete) = self.read_pages(
                 &fresh.lb_name, incremental_cursor(&fresh), fresh.export_boundary_verified, prio,
-                Some(tokio::time::Instant::now() + SCHEDULED_FETCH_LIMIT), &mut None, MAX_INCREMENTAL_PAGES,
+                Some(tokio::time::Instant::now() + SCHEDULED_FETCH_LIMIT), &mut None,
             ).await;
             added += self.store_new(fresh.id, entries).await?;
             match complete {
@@ -783,7 +710,6 @@ impl Ingest {
         let mut last_failure = None;
         let (entries, complete) = self.read_pages(
             &user.lb_name, incremental_cursor(user), user.export_boundary_verified, prio, Some(deadline), &mut last_failure,
-            MAX_INCREMENTAL_PAGES,
         ).await;
         let n = self.store_new(user.id, entries).await?;
         match complete {
@@ -854,21 +780,20 @@ impl Ingest {
     }
 
     async fn pages(&self, lb_name: &str, after: i64, prio: Prio) -> Result<Vec<Entry>> {
-        let (entries, complete) = self.read_pages(lb_name, after.saturating_sub(1), false, prio, None, &mut None, MAX_INCREMENTAL_PAGES).await;
+        let (entries, complete) = self.read_pages(lb_name, after.saturating_sub(1), false, prio, None, &mut None).await;
         complete?;
         Ok(entries)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn read_pages(
         &self, lb_name: &str, cursor: i64, verified: bool, prio: Prio, deadline: Option<tokio::time::Instant>,
-        last_failure: &mut Option<RequestFailure>, max_pages: usize,
+        last_failure: &mut Option<RequestFailure>,
     ) -> (Vec<Entry>, Result<bool>) {
         let mut entries = Vec::new();
         let mut safe_through = cursor;
         let fetch = async {
             let mut pager = Pager::new(cursor);
-            for _ in 0..max_pages {
+            for _ in 0..MAX_INCREMENTAL_PAGES {
                 let page = self.lb.listens_after(lb_name, pager.cursor, prio, last_failure).await?;
                 let (fresh, done) = match pager.take(page) {
                     // The API accepts whole-second bounds. Fractional rows from the verified
@@ -1275,7 +1200,8 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
     if zip.len() > MAX_EXPORT_ENTRIES {
         return Err(anyhow::anyhow!("export archive has too many entries").context(InvalidExport));
     }
-    let mut batch = Vec::with_capacity(5000);
+    const IMPORT_BATCH: usize = 5000;
+    let mut batch = Vec::with_capacity(IMPORT_BATCH);
     let mut months = Vec::new();
     let mut seen_months = foldhash::HashSet::default();
     let mut feedback_idx = None;
@@ -1296,11 +1222,11 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
     }
     months.sort_unstable();
     let mut total_bytes = 0;
+    let mut line = Vec::new();
     for (_, i) in months {
         let file = zip.by_index(i)?;
         let name = file.name()?.into_owned();
         let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut line = Vec::new();
         let mut month = Vec::new();
         loop {
             line.clear();
@@ -1321,8 +1247,8 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
         month.sort_by(|a, b| a.listened_at.total_cmp(&b.listened_at));
         for listen in month {
             batch.push(listen);
-            if batch.len() == 5000 {
-                tx.blocking_send(std::mem::take(&mut batch)).context("receiver gone")?;
+            if batch.len() == IMPORT_BATCH {
+                tx.blocking_send(std::mem::replace(&mut batch, Vec::with_capacity(IMPORT_BATCH))).context("receiver gone")?;
             }
         }
     }
@@ -2119,7 +2045,6 @@ mod tests {
     async fn index_does_not_page_when_export_fails() -> anyhow::Result<()> {
         let url = crate::db::test_database_url();
         let (addr, server) = crate::lb::tests::fake_lb(&[
-            (200, 20, r#"{"payload":{"count":20000}}"#),
             (404, 20, "{}"),
         ]).await;
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
@@ -2129,42 +2054,7 @@ mod tests {
         assert!(ingest.index_now(id, Some(102), guard).await.is_err());
         let user = db.user(id).await?;
         assert!(!user.indexed && user.lb_token.is_some());
-        assert_eq!(server.await?.len(), 2);
-        db.delete_user(id).await?;
-        Ok(())
-    }
-
-    #[cfg(feature = "db-tests")]
-    #[tokio::test]
-    async fn small_account_imports_directly_without_queuing_export() -> anyhow::Result<()> {
-        let url = crate::db::test_database_url();
-        let rec = "5da64f24-f9a1-4800-aaee-000000000911";
-        let listens: &'static str = Box::leak(serde_json::json!({
-            "payload": {"listens": [
-                {"listened_at": 200, "recording_msid": "m2", "track_metadata": {"artist_name": "Direct", "track_name": "Two"}},
-                {"listened_at": 100, "recording_msid": "m1", "track_metadata": {"artist_name": "Direct", "track_name": "One"}},
-            ]}
-        }).to_string().into_boxed_str());
-        let feedback: &'static str = Box::leak(serde_json::json!({
-            "count": 1, "offset": 0, "total_count": 1,
-            "feedback": [{"recording_mbid": rec, "score": 1, "created": 300}]
-        }).to_string().into_boxed_str());
-        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
-            (200, 20, r#"{"payload":{"count":2}}"#),
-            (200, 19, listens),
-            (200, 18, feedback),
-            (200, 17, r#"{"payload":{"count":2}}"#),
-        ]))).await;
-        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(109, "direct-small", "token").await?;
-        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
-        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
-        assert_eq!(ingest.index_now(id, Some(109), guard).await?, Some(2));
-        let user = db.user(id).await?;
-        assert!(user.indexed && user.listens == 2 && user.export_id.is_none() && user.lb_token.is_none());
-        assert_eq!(db.stored_feedback(id, rec).await?, Some(1));
-        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
-        assert!(!paths.iter().any(|p| p.contains("/export")), "small account must not touch export API: {paths:?}");
+        assert_eq!(server.await?[0].1, "/1/export/list");
         db.delete_user(id).await?;
         Ok(())
     }
@@ -2182,7 +2072,6 @@ mod tests {
             "export_id": 99, "status": "completed", "available_until": until
         }).to_string().into_boxed_str());
         let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
-            (200, 20, r#"{"payload":{"count":20000}}"#),
             (200, 19, list),
             (200, 18, status),
             (404, 17, "{}"),
@@ -2200,7 +2089,6 @@ mod tests {
         assert!(super::failure_reason(&err).unwrap().contains("accept your token"));
         let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, [
-            "/1/user/reuse-retry/listen-count",
             "/1/export/list",
             "/1/export/99",
             "/1/export/99/download",
@@ -2237,8 +2125,7 @@ mod tests {
         let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
             let replies = [
-                ("GET /1/user/stale-reuse/listen-count ", 200u16, "application/json", br#"{"payload":{"count":20000}}"#.to_vec()),
-                ("GET /1/export/list ", 200, "application/json", list.clone()),
+                ("GET /1/export/list ", 200u16, "application/json", list.clone()),
                 ("GET /1/export/88 ", 200, "application/json", status),
                 ("GET /1/export/88/download ", 200, "application/zip", archive),
                 ("GET /1/user/stale-reuse/listen-count ", 200, "application/json", br#"{"payload":{"count":20000}}"#.to_vec()),
@@ -2299,7 +2186,6 @@ mod tests {
         let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
             let replies = [
-                ("GET /1/user/older-reuse-ok/listen-count ", "application/json", br#"{"payload":{"count":10002}}"#.to_vec()),
                 ("GET /1/export/list ", "application/json", list),
                 ("GET /1/export/77 ", "application/json", status),
                 ("GET /1/export/77/download ", "application/zip", archive),
@@ -2363,15 +2249,14 @@ mod tests {
         let server = tokio::spawn(async move {
             let replies = [
                 // 1) index_full(..., fresh = false): reuses export #55, no POST /1/export/.
-                ("GET /1/user/full-vs-fresh/listen-count ", 200u16, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
-                ("GET /1/export/list ", 200, "application/json", list.clone()),
+                ("GET /1/export/list ", 200u16, "application/json", list.clone()),
                 ("GET /1/export/55 ", 200, "application/json", status),
                 ("GET /1/export/55/download ", 200, "application/zip", archive),
                 ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/user/full-vs-fresh/listens?count=1000&min_ts=600059 ", 200, "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
                 ("GET /1/user/full-vs-fresh/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/feedback/user/full-vs-fresh/get-feedback?count=100&offset=0 ", 200, "application/json", br#"{"feedback":[],"total_count":0}"#.to_vec()),
-                // 2) index_full(..., fresh = true): bypasses direct import and completed export #55, calling POST /1/export/.
+                // 2) index_full(..., fresh = true): bypasses completed export #55, calling POST /1/export/.
                 ("GET /1/export/list ", 200, "application/json", list),
                 ("POST /1/export/ ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
                 ("GET /1/export/list ", 401, "application/json", br#"{"error":"stop"}"#.to_vec()),
@@ -2437,8 +2322,7 @@ mod tests {
         let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
             let replies = [
-                ("GET /1/user/excess-reuse/listen-count ", 200u16, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
-                ("GET /1/export/list ", 200, "application/json", list.clone()),
+                ("GET /1/export/list ", 200u16, "application/json", list.clone()),
                 ("GET /1/export/66 ", 200, "application/json", status),
                 ("GET /1/export/66/download ", 200, "application/zip", archive),
                 ("GET /1/user/excess-reuse/listen-count ", 200, "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
@@ -2475,41 +2359,8 @@ mod tests {
 
     #[cfg(feature = "db-tests")]
     #[tokio::test]
-    async fn direct_import_falls_back_to_export_on_paging_limit() -> anyhow::Result<()> {
-        let url = crate::db::test_database_url();
-        let saturated: &'static str = Box::leak(serde_json::json!({
-            "payload": {"listens": (0..crate::lb::PAGE).map(|i| serde_json::json!({
-                "listened_at": 100, "recording_msid": format!("m{i}"),
-                "track_metadata": {"artist_name": "A", "track_name": format!("T{i}")}
-            })).collect::<Vec<_>>()}
-        }).to_string().into_boxed_str());
-        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
-            (200, 20, r#"{"payload":{"count":1000}}"#),
-            (200, 19, saturated),
-            (200, 18, saturated),
-            (401, 17, r#"{"error":"invalid token"}"#),
-        ]))).await;
-        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(111, "direct-fallback", "token").await?;
-        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
-        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
-        let err = ingest.index_now(id, Some(111), guard).await.unwrap_err();
-        assert!(super::failure_reason(&err).unwrap().contains("accept your token"));
-        let paths: Vec<String> = server.await?.into_iter().map(|(_, p)| p).collect();
-        assert_eq!(paths, [
-            "/1/user/direct-fallback/listen-count",
-            "/1/user/direct-fallback/listens?count=1000&min_ts=1",
-            "/1/user/direct-fallback/listens?count=1000&min_ts=99",
-            "/1/export/list",
-        ]);
-        db.delete_user(id).await?;
-        Ok(())
-    }
-
-    #[cfg(feature = "db-tests")]
-    #[tokio::test]
     async fn export_lookup_timeout_keeps_the_request_timestamp() -> anyhow::Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
 
         let url = crate::db::test_database_url();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -2520,11 +2371,6 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await?;
             let mut request = [0; 2048];
-            let n = socket.read(&mut request).await?;
-            assert!(request[..n].starts_with(b"GET /1/user/export-lookup-deadline/listen-count "));
-            let body = r#"{"payload":{"count":20000}}"#;
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
-            let (mut socket, _) = listener.accept().await?;
             let n = socket.read(&mut request).await?;
             assert!(request[..n].starts_with(b"GET /1/export/list "));
             assert_eq!(socket.read(&mut request).await?, 0);
