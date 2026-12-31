@@ -2866,7 +2866,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let entries = db.intern(&[make("spotify")]).await?;
+        let entries = db.intern(&[make("Spotify")]).await?;
         let initial_service = entries[0].service;
         let mut tx = db.begin_import(id).await?;
         crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
@@ -2875,7 +2875,7 @@ mod tests {
 
         let user = db.user(id).await?;
         let ingest = super::Ingest::new(db.clone(), super::Lb::new(String::new()));
-        let status = ingest.check_recent(&user, 1, vec![make("navidrome")]).await?;
+        let status = ingest.check_recent(&user, 1, vec![make("Navidrome")]).await?;
         assert_eq!(status, Some(super::SyncStatus::Reconciled));
         let updated = db.raw_since(id, 0).await?;
         assert_eq!(updated.len(), 1);

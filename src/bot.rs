@@ -5677,13 +5677,17 @@ pub(crate) mod tests {
         let sample: crate::lb::Listen = serde_json::from_str(
             r#"{"listened_at":60,"recording_msid":"m1","track_metadata":{"artist_name":"A","track_name":"T"}}"#,
         )?;
-        let raw_listens: Vec<crate::lb::Listen> = (1..=10_001_i64)
+        let mut raw_listens: Vec<crate::lb::Listen> = (1..=10_001_i64)
             .map(|i| crate::lb::Listen {
                 listened_at: (i * 60) as f64,
                 recording_msid: Some(format!("m{i}")),
                 track_metadata: sample.track_metadata.clone(),
             })
             .collect();
+        // Only older listens need backfilling. The newest page already matches the export.
+        for listen in &mut raw_listens[9_001..] {
+            listen.track_metadata.service = Some("Navidrome".into());
+        }
         db.store(id, db.intern(&raw_listens).await?, false).await?;
         db.finish_index(id).await?;
         // Simulate an already-indexed >10k account from before `HISTORY_VERSION = 1`.
@@ -5695,7 +5699,7 @@ pub(crate) mod tests {
                 "listens": (9_002..=10_001_i64).rev().map(|i| serde_json::json!({
                     "listened_at": i * 60,
                     "recording_msid": format!("m{i}"),
-                    "track_metadata": { "artist_name": "A", "track_name": "T" }
+                    "track_metadata": { "artist_name": "A", "track_name": "T", "additional_info": {"music_service_name": "navidrome"} }
                 })).collect::<Vec<_>>()
             }
         }).to_string().into_bytes();
@@ -5741,6 +5745,8 @@ pub(crate) mod tests {
                 ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
                 ("GET /1/user/auto-backfill-user/listens?count=1000&min_ts=600059 ", "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
                 ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
+                ("GET /1/feedback/user/auto-backfill-user/get-feedback?count=100&offset=0 ", "application/json",
+                    br#"{"feedback":[{"recording_mbid":"5da64f24-f9a1-4800-aaee-000000000901","score":1,"created":600060}],"total_count":1}"#.to_vec()),
                 // Silent auto-backfill sends no DM on completion.
                 // Pass 3: now at HISTORY_VERSION -> does NOT call /1/export/list at all.
                 ("GET /1/user/auto-backfill-user/listen-count ", "application/json", br#"{"payload":{"count":10001}}"#.to_vec()),
@@ -5800,6 +5806,7 @@ pub(crate) mod tests {
         assert_eq!(db.user(id).await?.history_version, crate::db::HISTORY_VERSION);
         let backfilled = db.raw_since(id, 0).await?;
         assert!(backfilled.len() == 10_001 && backfilled.iter().all(|e| e.service != 0));
+        assert_eq!(db.stored_feedback(id, "5da64f24-f9a1-4800-aaee-000000000901").await?, Some(1));
 
         let pass3 = bot.update_cmd(&ctx, &db.user(id).await?, UpdateKind::Normal).await?;
         let d3 = pass3.embed.description.unwrap();
