@@ -186,6 +186,14 @@ pub struct CrownStatus {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrownSeedResult {
+    pub created: i64,
+    pub updated: i64,
+    pub total: i64,
+    pub min_plays: i32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ServerSort {
     #[default]
@@ -2700,6 +2708,202 @@ impl Db {
         ).bind(self.1.id(guild)).bind(limit).fetch_all(&self.0).await?)
     }
 
+    /// Seeds and updates all qualifying artist crowns for a server from indexed members' counters.
+    /// Returns `None` when crowns are disabled for the server.
+    pub async fn seed_crowns(&self, guild: i64) -> Result<Option<CrownSeedResult>> {
+        let gh = self.1.id(guild);
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut *tx).await?;
+        let settings: GuildSettings = sqlx::query_as("SELECT crown_min_plays, crowns_enabled FROM guilds WHERE guild_hash = $1")
+            .bind(gh).fetch_optional(&mut *tx).await?.unwrap_or_default();
+        if !settings.crowns_enabled {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let (created, updated, _touched): (i64, i64, i64) = sqlx::query_as(
+            "WITH eligible AS MATERIALIZED (
+                 SELECT gm.user_id
+                 FROM ranked_members gm
+                 JOIN users u ON u.id = gm.user_id
+                 WHERE gm.guild_hash = $1
+                   AND u.indexed
+                   AND NOT EXISTS (
+                       SELECT 1 FROM guild_blocks gb
+                       WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id
+                   )
+             ),
+             guild_plays AS MATERIALIZED (
+                 SELECT c.user_id, c.artist_id, c.mbid, c.plays
+                 FROM eligible e
+                 JOIN user_resolved_artists c ON c.user_id = e.user_id
+             ),
+             artist_groups AS (
+                 SELECT
+                     mbid,
+                     CASE WHEN mbid IS NULL THEN artist_id END AS raw_artist_id,
+                     min(artist_id) AS fallback_artist_id,
+                     max(plays) AS top_plays
+                 FROM guild_plays
+                 GROUP BY mbid, CASE WHEN mbid IS NULL THEN artist_id END
+                 HAVING count(*) >= 2 AND max(plays) >= $2
+             ),
+             canonical_groups AS (
+                 SELECT
+                     g.mbid,
+                     g.raw_artist_id,
+                     g.top_plays,
+                     CASE
+                         WHEN g.mbid IS NULL THEN g.raw_artist_id
+                         ELSE coalesce(
+                             (SELECT min(a.id)
+                              FROM artists a
+                              WHERE a.mbid = g.mbid
+                                AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id))),
+                             g.fallback_artist_id
+                         )
+                     END AS canonical_id
+                 FROM artist_groups g
+             ),
+             existing_mapped AS (
+                 SELECT
+                     gc.artist_id,
+                     gc.user_id,
+                     gc.plays,
+                     gc.claimed_at,
+                     CASE
+                         WHEN a.mbid IS NOT NULL
+                              AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id))
+                         THEN coalesce(
+                             (SELECT min(a2.id)
+                              FROM artists a2
+                              WHERE a2.mbid = a.mbid
+                                AND (a2.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a2.id))),
+                             gc.artist_id
+                         )
+                         ELSE gc.artist_id
+                     END AS canonical_id
+                 FROM guild_crowns gc
+                 JOIN artists a ON a.id = gc.artist_id
+                 WHERE gc.guild_hash = $1
+             ),
+             existing_best AS (
+                 SELECT DISTINCT ON (canonical_id)
+                     canonical_id,
+                     artist_id AS stored_artist_id,
+                     user_id AS incumbent_id,
+                     plays AS incumbent_plays,
+                     claimed_at AS incumbent_claimed_at
+                 FROM existing_mapped
+                 ORDER BY canonical_id, (artist_id = canonical_id) DESC, claimed_at DESC
+             ),
+             top_candidates AS (
+                 SELECT cg.canonical_id, gp.user_id, cg.top_plays
+                 FROM canonical_groups cg
+                 JOIN guild_plays gp
+                   ON cg.mbid IS NOT NULL AND gp.mbid = cg.mbid AND gp.plays = cg.top_plays
+                 UNION ALL
+                 SELECT cg.canonical_id, gp.user_id, cg.top_plays
+                 FROM canonical_groups cg
+                 JOIN guild_plays gp
+                   ON cg.mbid IS NULL AND gp.mbid IS NULL AND gp.artist_id = cg.raw_artist_id AND gp.plays = cg.top_plays
+             ),
+             winners AS (
+                 SELECT DISTINCT ON (tc.canonical_id)
+                     tc.canonical_id,
+                     tc.user_id AS winner_id,
+                     tc.top_plays AS winner_plays,
+                     eb.incumbent_id,
+                     eb.incumbent_plays,
+                     eb.stored_artist_id,
+                     eb.incumbent_claimed_at
+                 FROM top_candidates tc
+                 LEFT JOIN existing_best eb ON eb.canonical_id = tc.canonical_id
+                 ORDER BY tc.canonical_id, (tc.user_id = eb.incumbent_id) DESC NULLS LAST, tc.user_id ASC
+             ),
+             del_aliases AS (
+                 DELETE FROM guild_crowns gc
+                 WHERE gc.guild_hash = $1
+                   AND gc.artist_id IN (
+                       SELECT em.artist_id
+                       FROM existing_mapped em
+                       JOIN winners w ON w.canonical_id = em.canonical_id
+                       WHERE em.artist_id <> em.canonical_id
+                   )
+                 RETURNING gc.artist_id
+             ),
+             upserted AS (
+                 INSERT INTO guild_crowns (guild_hash, artist_id, user_id, plays, claimed_at)
+                 SELECT
+                     $1,
+                     w.canonical_id,
+                     w.winner_id,
+                     w.winner_plays,
+                     CASE
+                         WHEN w.incumbent_id = w.winner_id THEN coalesce(w.incumbent_claimed_at, now())
+                         ELSE now()
+                     END
+                 FROM winners w
+                 WHERE w.incumbent_id IS NULL
+                    OR w.incumbent_id <> w.winner_id
+                    OR w.incumbent_plays <> w.winner_plays
+                    OR w.stored_artist_id <> w.canonical_id
+                 ON CONFLICT (guild_hash, artist_id) DO UPDATE SET
+                     user_id = EXCLUDED.user_id,
+                     plays = EXCLUDED.plays,
+                     claimed_at = CASE
+                         WHEN guild_crowns.user_id = EXCLUDED.user_id THEN guild_crowns.claimed_at
+                         ELSE now()
+                     END
+                 RETURNING artist_id
+             )
+             SELECT
+                 count(*) FILTER (WHERE w.incumbent_id IS NULL)::bigint,
+                 count(*) FILTER (WHERE w.incumbent_id IS NOT NULL
+                                    AND (w.incumbent_id <> w.winner_id
+                                      OR w.incumbent_plays <> w.winner_plays
+                                      OR w.stored_artist_id <> w.canonical_id))::bigint,
+                 (SELECT count(*) FROM del_aliases) + (SELECT count(*) FROM upserted)
+             FROM winners w",
+        )
+        .bind(gh)
+        .bind(settings.crown_min_plays)
+        .fetch_one(&mut *tx)
+        .await?;
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM ranked_crowns WHERE guild_hash = $1")
+            .bind(gh)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(CrownSeedResult {
+            created,
+            updated,
+            total,
+            min_plays: settings.crown_min_plays,
+        }))
+    }
+
+    /// Total stored crowns in a server.
+    pub async fn guild_crown_count(&self, guild: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT count(*) FROM guild_crowns WHERE guild_hash = $1")
+            .bind(self.1.id(guild))
+            .fetch_one(&self.0)
+            .await?)
+    }
+
+    /// Removes all crowns for a server atomically and returns how many were removed.
+    pub async fn reset_crowns(&self, guild: i64) -> Result<i64> {
+        let gh = self.1.id(guild);
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(gh).execute(&mut *tx).await?;
+        let removed = sqlx::query("DELETE FROM guild_crowns WHERE guild_hash = $1")
+            .bind(gh)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() as i64;
+        tx.commit().await?;
+        Ok(removed)
+    }
+
     /// All-time top artists, albums or tracks across non-blocked server members: (id, display_name, total_plays, listeners).
     pub async fn server_top_alltime(&self, guild: i64, kind: Kind, sort: ServerSort, limit: i64) -> Result<Vec<(i32, String, i64, i64)>> {
         let gh = self.1.id(guild);
@@ -4436,6 +4640,128 @@ mod tests {
         db.forget_guild(guild).await?;
         db.delete_user(u1).await?;
         db.delete_user(u2).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn seed_crowns_respects_rules_ties_and_aliases() -> Result<()> {
+        let url = crate::db::test_database_url();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let tag = std::process::id();
+        let guild = 890_000 + i64::from(tag);
+        let d1 = 890_001 + i64::from(tag);
+        let d2 = 890_002 + i64::from(tag);
+        let d3 = 890_003 + i64::from(tag);
+        let u1 = db.upsert_user(d1, &format!("seed-a-{tag}"), "tok").await?;
+        let u2 = db.upsert_user(d2, &format!("seed-b-{tag}"), "tok").await?;
+        let u3 = db.upsert_user(d3, &format!("seed-c-{tag}"), "tok").await?;
+        db.add_members(guild, &[
+            (d1, "Alice".into()),
+            (d2, "Bob".into()),
+            (d3, "Cara".into()),
+        ]).await?;
+
+        // 1. MBID-aliased artist: u2 leads (35) over u1 (30) across two spellings.
+        let mbid = "5da64f24-f9a1-4800-aaee-000000000888";
+        let mut a1 = listen(100, &format!("Seed Alias One {tag}"), "Track A", Some("Alb"));
+        a1.track_metadata.artist_mbid = Some(mbid.into());
+        let mut a2 = listen(100, &format!("Seed Alias Two {tag}"), "Track B", Some("Alb"));
+        a2.track_metadata.artist_mbid = Some(mbid.into());
+        let e1 = db.intern(&[a1]).await?[0];
+        let e2 = db.intern(&[a2]).await?[0];
+
+        // 2. Non-MBID artist: u1 has 40, u2 has 5 -> u1 wins.
+        let e_plain = db.intern(&[listen(100, &format!("Seed Plain {tag}"), "Song", Some("Alb"))]).await?[0];
+        // 3. Single-listener artist: u1 has 50, nobody else -> must NOT be seeded.
+        let e_solo = db.intern(&[listen(100, &format!("Seed Solo {tag}"), "Solo", Some("Alb"))]).await?[0];
+        // 4. Below min_plays artist: u1 has 20, u2 has 10 (default min 30) -> must NOT be seeded.
+        let e_low = db.intern(&[listen(100, &format!("Seed Low {tag}"), "Low", Some("Alb"))]).await?[0];
+        // 5. Artist where u3 (unindexed) has 60 and u1 has 10 -> must NOT be seeded until u3 is indexed.
+        let e_unidx = db.intern(&[listen(100, &format!("Seed Unindexed {tag}"), "Wait", Some("Alb"))]).await?[0];
+
+        db.store(u1, spaced(
+            vec![e1; 30].into_iter()
+                .chain(vec![e_plain; 40])
+                .chain(vec![e_solo; 50])
+                .chain(vec![e_low; 20])
+                .chain(vec![e_unidx; 10])
+                .collect(),
+        ), true).await?;
+        db.store(u2, spaced(
+            vec![e1; 20].into_iter()
+                .chain(vec![e2; 15])
+                .chain(vec![e_plain; 5])
+                .chain(vec![e_low; 10])
+                .collect(),
+        ), true).await?;
+        db.store(u3, spaced(vec![e_unidx; 60]), true).await?;
+
+        db.finish_index(u1).await?;
+        db.finish_index(u2).await?;
+        // u3 intentionally stays unindexed.
+
+        let r1 = db.seed_crowns(guild).await?.expect("crowns enabled");
+        assert_eq!(r1, CrownSeedResult { created: 2, updated: 0, total: 2, min_plays: 30 });
+        assert_eq!(db.user_crown_count(guild, u1).await?, 1);
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+        assert_eq!(db.user_crown_count(guild, u3).await?, 0);
+
+        // Running again with no changes is a no-op.
+        let r2 = db.seed_crowns(guild).await?.expect("crowns enabled");
+        assert_eq!(r2, CrownSeedResult { created: 0, updated: 0, total: 2, min_plays: 30 });
+
+        // Tie test: u1 (lower user_id) ties incumbent u2 at 35 -> incumbent u2 keeps the crown!
+        db.append_listens(u1, spaced((0..5).map(|i| Entry { ts: 500_000 + i * 60, ..e1 }).collect())).await?;
+        let r_tie = db.seed_crowns(guild).await?.expect("crowns enabled");
+        assert_eq!(r_tie, CrownSeedResult { created: 0, updated: 0, total: 2, min_plays: 30 });
+        assert_eq!(db.user_crown_count(guild, u2).await?, 1);
+
+        // u1 passes u2 at 36 -> u1 takes the crown.
+        db.append_listens(u1, vec![Entry { ts: 600_000, ..e1 }]).await?;
+        let r_steal = db.seed_crowns(guild).await?.expect("crowns enabled");
+        assert_eq!(r_steal, CrownSeedResult { created: 0, updated: 1, total: 2, min_plays: 30 });
+        assert_eq!(db.user_crown_count(guild, u1).await?, 2);
+        assert_eq!(db.user_crown_count(guild, u2).await?, 0);
+
+        // Indexing u3 unlocks the unindexed artist crown, unless u3 is blocked.
+        db.finish_index(u3).await?;
+        db.block_member(guild, u3, false).await?;
+        let r_blocked = db.seed_crowns(guild).await?.expect("crowns enabled");
+        assert_eq!(r_blocked, CrownSeedResult { created: 0, updated: 0, total: 2, min_plays: 30 });
+        db.unblock_member(guild, u3, false).await?;
+        let r_unblocked = db.seed_crowns(guild).await?.expect("crowns enabled");
+        assert_eq!(r_unblocked, CrownSeedResult { created: 1, updated: 0, total: 3, min_plays: 30 });
+        assert_eq!(db.user_crown_count(guild, u3).await?, 1);
+
+        // Resetting crowns clears all server crowns and returns the removed count.
+        assert_eq!(db.guild_crown_count(guild).await?, 3);
+        assert_eq!(db.reset_crowns(guild).await?, 3);
+        assert_eq!(db.guild_crown_count(guild).await?, 0);
+        assert_eq!(db.reset_crowns(guild).await?, 0);
+
+        // Pre-existing non-canonical alias crown is consolidated onto the canonical artist_id without duplicates.
+        let alias_two = db.find(Kind::Artist, &format!("Seed Alias Two {tag}"), None).await?.unwrap().0;
+        let alias_one = db.find(Kind::Artist, &format!("Seed Alias One {tag}"), None).await?.unwrap().0;
+        let canonical = alias_one.min(alias_two);
+        let non_canonical = alias_one.max(alias_two);
+        sqlx::query("INSERT INTO guild_crowns (guild_hash, artist_id, user_id, plays) VALUES ($1, $2, $3, $4)")
+            .bind(db.1.id(guild)).bind(non_canonical).bind(u1).bind(36).execute(&db.0).await?;
+        let r_consol = db.seed_crowns(guild).await?.expect("crowns enabled");
+        assert_eq!(r_consol, CrownSeedResult { created: 2, updated: 1, total: 3, min_plays: 30 });
+        let alias_crown_ids: Vec<i32> = sqlx::query_scalar(
+            "SELECT artist_id FROM guild_crowns WHERE guild_hash = $1 AND artist_id = ANY($2)",
+        ).bind(db.1.id(guild)).bind([canonical, non_canonical]).fetch_all(&db.0).await?;
+        assert_eq!(alias_crown_ids, [canonical]);
+
+        // Disabling crowns returns None.
+        db.set_crown_settings(guild, None, Some(false)).await?;
+        assert!(db.seed_crowns(guild).await?.is_none());
+
+        db.forget_guild(guild).await?;
+        db.delete_user(u1).await?;
+        db.delete_user(u2).await?;
+        db.delete_user(u3).await?;
         Ok(())
     }
 

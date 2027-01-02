@@ -45,7 +45,7 @@ pub(crate) const COLOR: u32 = 0xEC6544;
 /// Passes WCAG UI contrast on all four Discord themes (Ash 3.85, Dark 5.30, Onyx 6.42, Light 3.16).
 pub(crate) const ARCHIVE_COLOR: u32 = 0x937DEF;
 /// Errors get Discord's red, so they don't look like answers.
-const ERROR_COLOR: u32 = 0xED4245;
+pub(crate) const ERROR_COLOR: u32 = 0xED4245;
 
 pub struct Bot {
     /// This bot, for work that must outlive the command that started it (see `art`). Empty in most tests.
@@ -140,6 +140,8 @@ enum Cmd {
     Block { target: Option<i64>, unblock: bool },
     SelfBlock { unblock: bool },
     CrownSettings { min_plays: Option<i32>, enabled: Option<bool> },
+    CrownSeeder,
+    ResetCrowns { confirm: bool },
     Persona { arg: String },
     Sessions { arg: String },
     Loyalty { arg: String },
@@ -536,6 +538,8 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
         "selfblock" => Some(Cmd::SelfBlock { unblock: false }),
         "selfunblock" => Some(Cmd::SelfBlock { unblock: true }),
         "crownsettings" | "wksettings" => Some(Cmd::CrownSettings { min_plays: None, enabled: None }),
+        "crownseeder" | "crownseed" | "seedcrowns" => Some(Cmd::CrownSeeder),
+        "killallcrowns" | "removeallcrowns" | "resetcrowns" | "clearcrowns" => Some(Cmd::ResetCrowns { confirm: false }),
         "persona" | "vibe" | "personality" => Some(Cmd::Persona { arg: rest.to_owned() }),
         "sources" | "src" | "platforms" | "players" | "apps" => Some(Cmd::Sources { arg: rest.to_owned() }),
         "sessions" | "marathon" | "marathons" => Some(Cmd::Sessions { arg: rest.to_owned() }),
@@ -709,6 +713,8 @@ pub fn slash_commands(user_install: bool) -> Vec<Command> {
                     .option(IntegerBuilder::new("min-plays", "Minimum plays needed for a crown").min_value(1).max_value(10_000).required(false))
                     .option(BooleanBuilder::new("enabled", "Turn crowns on or off").required(false)),
             )
+            .option(SubCommandBuilder::new("crownseeder", "Automatically seed or update all server crowns"))
+            .option(SubCommandBuilder::new("resetcrowns", "Remove all crowns from this server"))
             .option(
                 SubCommandBuilder::new("prefix", "Change this server's text prefix")
                     .option(StringBuilder::new("prefix", "New prefix (1 to 5 characters)").min_length(1).max_length(5).required(true)),
@@ -1033,6 +1039,8 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                     min_plays: int_in(opts, "min-plays").map(|n| n as i32),
                     enabled: bool_in(opts, "enabled"),
                 }),
+                "crownseeder" => Some(Cmd::CrownSeeder),
+                "resetcrowns" => Some(Cmd::ResetCrowns { confirm: false }),
                 "prefix" => Some(Cmd::Prefix(string_in(opts, "prefix"))),
                 "refreshmembers" => Some(Cmd::RefreshMembers),
                 _ => None,
@@ -1173,7 +1181,7 @@ impl Cmd {
             self,
             Cmd::Login | Cmd::Help { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers
                 | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
-                | Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::Awards | Cmd::FeaturedBlock
+                | Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::CrownSeeder | Cmd::ResetCrowns { .. } | Cmd::Awards | Cmd::FeaturedBlock
                 | Cmd::Featured
                 | Cmd::FeaturedLog { view: crate::featured::FeaturedView::Server | crate::featured::FeaturedView::Global, .. }
                 | Cmd::Explore(
@@ -1187,7 +1195,7 @@ impl Cmd {
 
     /// Whether this command requires Manage Server when invoked via slash command.
     fn requires_manage_guild(&self) -> bool {
-        matches!(self, Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers)
+        matches!(self, Cmd::Block { .. } | Cmd::CrownSettings { .. } | Cmd::CrownSeeder | Cmd::ResetCrowns { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers)
     }
 }
 
@@ -1318,7 +1326,7 @@ impl Bot {
             !matches!(
                 cmd,
                 Cmd::Login | Cmd::Remove { .. } | Cmd::Privacy { .. } | Cmd::FeaturedBlock | Cmd::Timezone(Some(_))
-                    | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
+                    | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. } | Cmd::CrownSeeder | Cmd::ResetCrowns { .. }
             ),
             "{word:?} changes the owner's account or settings; run it in Discord"
         );
@@ -1395,6 +1403,10 @@ impl Bot {
             Cmd::RefreshMembers => reply(format!("Use {} to reload the member list (needs Manage Server).", self.cmd_mention("admin refreshmembers"))).into(),
             Cmd::CrownSettings { .. } if ctx.guild.is_none() => reply("This command only works in servers.").into(),
             Cmd::CrownSettings { .. } => reply(format!("Use {} to view or change crown settings (needs Manage Server).", self.cmd_mention("admin crownsettings"))).into(),
+            Cmd::CrownSeeder if ctx.guild.is_none() => reply("This command only works in servers.").into(),
+            Cmd::CrownSeeder => reply(format!("Use {} to seed or update server crowns (needs Manage Server).", self.cmd_mention("admin crownseeder"))).into(),
+            Cmd::ResetCrowns { .. } if ctx.guild.is_none() => reply("This command only works in servers.").into(),
+            Cmd::ResetCrowns { .. } => reply(format!("Use {} to remove all crowns from this server (needs Manage Server).", self.cmd_mention("admin resetcrowns"))).into(),
             Cmd::FeaturedBlock => self.featured_block(ctx).await.unwrap_or_else(error_reply).into(),
             cmd => self.run_with_member_tracking(ctx, cmd, remember_member).await.unwrap_or_else(failed),
         }
@@ -1488,7 +1500,7 @@ impl Bot {
         let ephemeral = matches!(
             cmd,
             Cmd::Privacy { .. } | Cmd::Remove { .. } | Cmd::Prefix(_) | Cmd::Chart { private: true, .. }
-                | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
+                | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. } | Cmd::ResetCrowns { .. }
         );
         let sending = Instant::now();
         self.respond(i.id, &i.token, ephemeral, received, self.run(ctx, cmd)).await?;
@@ -1547,12 +1559,24 @@ impl Bot {
                 Ok(self.import_progress_card(ctx.discord_id, &user))
             })).await;
         }
-        if let Some((action, owner)) = parse_remove_button(&data.custom_id) {
+        if let Some((action, owner)) = parse_confirm_button(&data.custom_id, "rm:") {
             return self.redraw(i, ctx, owner, "confirm this", Box::pin(async {
                 if action == "confirm" {
                     self.run(ctx, Cmd::Remove { confirm: true, interactive: false }).await
                 } else {
                     Ok(reply("Cancelled. Your account and data were kept.").into())
+                }
+            })).await;
+        }
+        if let Some((action, owner)) = parse_confirm_button(&data.custom_id, "rc:") {
+            if !has_manage_guild(i) {
+                return self.ephemeral(i, "You need the **Manage Server** permission to run this command.").await;
+            }
+            return self.redraw(i, ctx, owner, "confirm this", Box::pin(async {
+                if action == "confirm" {
+                    self.run(ctx, Cmd::ResetCrowns { confirm: true }).await
+                } else {
+                    Ok(reply("Cancelled. All server crowns were kept.").into())
                 }
             })).await;
         }
@@ -2333,6 +2357,8 @@ impl Bot {
                 None => Ok(login_first()),
             },
             Cmd::CrownSettings { min_plays, enabled } => self.crown_settings(ctx, min_plays, enabled).await,
+            Cmd::CrownSeeder => self.crown_seeder(ctx).await,
+            Cmd::ResetCrowns { confirm } => self.reset_crowns(ctx, confirm).await,
             Cmd::Persona { arg } => match caller {
                 Some(user) => self.persona_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
@@ -2715,7 +2741,7 @@ impl Bot {
             }
             Cmd::Wk { .. } | Cmd::Np { .. } | Cmd::Recent { .. } | Cmd::Top { .. } | Cmd::Info { .. } | Cmd::Plays { .. } | Cmd::Search(_) | Cmd::Cover(_)
             | Cmd::Profile { .. } | Cmd::Sources { .. } | Cmd::Feedback { .. } | Cmd::Pins { .. } | Cmd::Explore(_) | Cmd::Crowns { .. } | Cmd::CrownLeaderboard | Cmd::ServerTop { .. } | Cmd::Members { .. }
-            | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. }
+            | Cmd::Block { .. } | Cmd::SelfBlock { .. } | Cmd::CrownSettings { .. } | Cmd::CrownSeeder | Cmd::ResetCrowns { .. }
             | Cmd::Persona { .. } | Cmd::Sessions { .. } | Cmd::Loyalty { .. } | Cmd::Roast { .. } | Cmd::Roulette { .. } | Cmd::Awards
             | Cmd::Login | Cmd::Update(_) | Cmd::Help { .. } | Cmd::Privacy { .. } | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::Featured | Cmd::FeaturedLog { .. } | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
                 unreachable!("handled above")
@@ -3591,13 +3617,15 @@ enum ReexportPlan {
 }
 
 /// Parses `rm:confirm:{owner}` or `rm:cancel:{owner}`.
-fn parse_remove_button(id: &str) -> Option<(&str, i64)> {
-    let mut parts = id.strip_prefix("rm:")?.split(':');
+/// Parses `{prefix}{confirm|cancel}:{owner}` for confirmation buttons (`rm:`, `rc:`).
+fn parse_confirm_button<'a>(id: &'a str, prefix: &str) -> Option<(&'a str, i64)> {
+    let mut parts = id.strip_prefix(prefix)?.split(':');
     let action = parts.next()?;
     if !matches!(action, "confirm" | "cancel") {
         return None;
     }
-    Some((action, parts.next()?.parse().ok()?))
+    let owner = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((action, owner))
 }
 
 /// Parses `priv:{owner}`.
@@ -3757,12 +3785,12 @@ impl Bot {
                      {}: sync latest listens · {}: set your time zone\n\
                      {}: global visibility & saved token · {} / {}: server visibility\n\
                      {}: delete your account and data\n\
-                     {} · {} · {} · {} · {}: server settings (Manage Server)",
+                     {} · {} · {} · {} · {} · {} · {}: server settings (Manage Server)",
                     m("login"),
                     m("update"), m("timezone"),
                     m("privacy"), m("selfblock"), m("selfunblock"),
                     m("remove"),
-                    m("admin block"), m("admin unblock"), m("admin crownsettings"), m("admin prefix"), m("admin refreshmembers"),
+                    m("admin block"), m("admin unblock"), m("admin crownsettings"), m("admin crownseeder"), m("admin resetcrowns"), m("admin prefix"), m("admin refreshmembers"),
                 ),
                 "Pick another category below for more commands",
             ),
@@ -4975,6 +5003,14 @@ pub(crate) mod tests {
             parse_slash(&data("server", vec![("awards", CommandOptionValue::SubCommand(Vec::new()))])),
             Some(Cmd::Awards)
         );
+        assert_eq!(
+            parse_slash(&data("admin", vec![("crownseeder", CommandOptionValue::SubCommand(Vec::new()))])),
+            Some(Cmd::CrownSeeder)
+        );
+        assert_eq!(
+            parse_slash(&data("admin", vec![("resetcrowns", CommandOptionValue::SubCommand(Vec::new()))])),
+            Some(Cmd::ResetCrowns { confirm: false })
+        );
         assert_eq!(parse_slash(&data("privacy", vec![("visibility", s("hidden"))])), Some(Cmd::Privacy { set: Some(true), delete_token: false, interactive: true }));
         assert_eq!(parse_slash(&data("privacy", vec![("token", s("delete"))])), Some(Cmd::Privacy { set: None, delete_token: true, interactive: true }));
         assert_eq!(parse_slash(&data("privacy", Vec::new())), Some(Cmd::Privacy { set: None, delete_token: false, interactive: true }));
@@ -4999,9 +5035,9 @@ pub(crate) mod tests {
             Some(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: Some(5) })
         );
         assert_eq!(parse_slash(&data("remove", Vec::new())), Some(Cmd::Remove { confirm: false, interactive: true }));
-        assert_eq!(parse_remove_button("rm:confirm:42"), Some(("confirm", 42)));
-        assert_eq!(parse_remove_button("rm:cancel:42"), Some(("cancel", 42)));
-        assert_eq!(parse_remove_button("rm:other:42"), None);
+        assert_eq!(parse_confirm_button("rm:confirm:42", "rm:"), Some(("confirm", 42)));
+        assert_eq!(parse_confirm_button("rm:cancel:42", "rm:"), Some(("cancel", 42)));
+        assert_eq!(parse_confirm_button("rm:other:42", "rm:"), None);
         assert_eq!(parse_privacy_button("priv:42"), Some(42));
         assert_eq!(parse_delete_token_button("deltok:42"), Some(42));
         assert_eq!(parse_help_select("help:42"), Some(42));
@@ -5348,6 +5384,20 @@ pub(crate) mod tests {
         assert!(!Cmd::FeaturedLog { view: crate::featured::FeaturedView::Global, target: None }.requires_account());
         assert!(!Cmd::FeaturedLog { view: crate::featured::FeaturedView::Server, target: None }.requires_account());
         assert!(Cmd::FeaturedLog { view: crate::featured::FeaturedView::User, target: None }.requires_account());
+        assert!(!Cmd::CrownSeeder.requires_account());
+        assert!(Cmd::CrownSeeder.requires_manage_guild());
+        for alias in ["crownseeder", "crownseed", "seedcrowns"] {
+            assert_eq!(parse_text(alias, ""), Some(Cmd::CrownSeeder));
+        }
+        assert!(!Cmd::ResetCrowns { confirm: false }.requires_account());
+        assert!(Cmd::ResetCrowns { confirm: false }.requires_manage_guild());
+        for alias in ["killallcrowns", "removeallcrowns", "resetcrowns", "clearcrowns"] {
+            assert_eq!(parse_text(alias, ""), Some(Cmd::ResetCrowns { confirm: false }));
+        }
+        assert_eq!(parse_confirm_button("rc:confirm:42", "rc:"), Some(("confirm", 42)));
+        assert_eq!(parse_confirm_button("rc:cancel:42", "rc:"), Some(("cancel", 42)));
+        assert_eq!(parse_confirm_button("rc:other:42", "rc:"), None);
+        assert_eq!(parse_confirm_button("rc:confirm:42:extra", "rc:"), None);
     }
 
     #[cfg(feature = "db-tests")]
@@ -5365,6 +5415,10 @@ pub(crate) mod tests {
         assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("/admin prefix"));
         assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("only works in servers"));
         assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("/admin refreshmembers"));
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::CrownSeeder).await.embed.description.unwrap().contains("only works in servers"));
+        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::CrownSeeder).await.embed.description.unwrap().contains("/admin crownseeder"));
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::ResetCrowns { confirm: false }).await.embed.description.unwrap().contains("only works in servers"));
+        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::ResetCrowns { confirm: false }).await.embed.description.unwrap().contains("/admin resetcrowns"));
 
         let empty_prefix = bot.run(&server, Cmd::Prefix(None)).await.unwrap().embed.description.unwrap();
         assert!(empty_prefix.contains("1 to 5"));

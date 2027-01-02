@@ -1689,6 +1689,106 @@ impl Bot {
         Ok(embed("Server crown settings".into(), text).color(COLOR).build().into())
     }
 
+    /// `/admin crownseeder` — seed and update all qualifying server crowns at once.
+    pub(crate) async fn crown_seeder(&self, ctx: &Ctx) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Crownseeder only works in servers.").into());
+        };
+        if self.roster_ticket(guild).is_none() {
+            return Ok(roster_pending().into());
+        }
+        let Some(seeded) = self.db().seed_crowns(guild).await? else {
+            return Ok(reply(format!(
+                "Crowns are disabled in this server. Enable them with {} first.",
+                self.cmd_mention("admin crownsettings")
+            )).into());
+        };
+        let mut text = match (seeded.created, seeded.updated) {
+            (0, 0) => format!("All crowns are already up to date ({} total).", bold_count(seeded.total, "crown")),
+            (c, 0) => format!("Seeded {} ({} total).", bold_count(c, "crown"), bold_count(seeded.total, "crown")),
+            (0, u) => format!("Updated {} ({} total).", bold_count(u, "crown"), bold_count(seeded.total, "crown")),
+            (c, u) => format!(
+                "Seeded {} and updated {} ({} total).",
+                bold_count(c, "crown"),
+                bold_count(u, "crown"),
+                bold_count(seeded.total, "crown"),
+            ),
+        };
+        text.push_str(&format!(
+            "\n\nCheck {} or {} to see the standings.",
+            self.cmd_mention("crownleaderboard"),
+            self.cmd_mention("crowns"),
+        ));
+        let e = embed("👑 Crownseeder".into(), text)
+            .footer(EmbedFooterBuilder::new(format!(
+                "Minimum {} · requires 2+ listeners per artist",
+                count(seeded.min_plays, "play"),
+            )))
+            .build();
+        Ok(e.into())
+    }
+
+    /// `/admin resetcrowns` — remove all crowns in this server (with confirmation).
+    pub(crate) async fn reset_crowns(&self, ctx: &Ctx, confirm: bool) -> Result<Out> {
+        let Some(guild) = ctx.guild else {
+            return Ok(reply("Resetting crowns only works in servers.").into());
+        };
+        if !confirm {
+            let total = self.db().guild_crown_count(guild).await?;
+            if total == 0 {
+                return Ok(reply("This server doesn't have any crowns.").into());
+            }
+            let e = EmbedBuilder::new()
+                .color(crate::bot::ERROR_COLOR)
+                .title("Reset all server crowns?")
+                .description(format!(
+                    "This will permanently remove all {} from this server. You can re-seed them later with {}.",
+                    bold_count(total, "crown"),
+                    self.cmd_mention("admin crownseeder"),
+                ))
+                .build();
+            let confirm_btn = Component::Button(Button {
+                custom_id: Some(format!("rc:confirm:{}", ctx.discord_id)),
+                disabled: false,
+                emoji: None,
+                id: None,
+                label: Some("Reset all crowns".into()),
+                sku_id: None,
+                style: ButtonStyle::Danger,
+                url: None,
+            });
+            let cancel_btn = Component::Button(Button {
+                custom_id: Some(format!("rc:cancel:{}", ctx.discord_id)),
+                disabled: false,
+                emoji: None,
+                id: None,
+                label: Some("Cancel".into()),
+                sku_id: None,
+                style: ButtonStyle::Secondary,
+                url: None,
+            });
+            return Ok(Out {
+                embed: e,
+                components: vec![Component::ActionRow(ActionRow { components: vec![confirm_btn, cancel_btn], id: None })],
+                below: Vec::new(),
+                overflow: None,
+                files: Vec::new(),
+                reexport_owner: None,
+            });
+        }
+        let removed = self.db().reset_crowns(guild).await?;
+        let text = if removed == 0 {
+            "This server didn't have any crowns to remove.".to_owned()
+        } else {
+            format!(
+                "Removed {} from this server. Run {} anytime to re-seed them.",
+                bold_count(removed, "crown"),
+                self.cmd_mention("admin crownseeder"),
+            )
+        };
+        Ok(reply(text).into())
+    }
+
     /// `/sources` (`,sources`, `,src`, `,platforms`, `,players`, `,apps`): share of plays by music service / player.
     /// Uses stored `history` (format 4) when populated for the requested period, falling back to the user's
     /// last 1,000 listens on ListenBrainz for unindexed/pre-v4 histories and `lb-user` outsiders.
@@ -2195,7 +2295,20 @@ mod tests {
         assert_eq!(db.user_crown_count(guild, u1_id).await?, 0);
         assert!(bot.crowns(&ctx, &u1, "").await?.embed.description.unwrap().contains("disabled"));
         assert!(bot.crown_leaderboard(&ctx).await?.embed.description.unwrap().contains("disabled"));
+        assert!(bot.crown_seeder(&ctx).await?.embed.description.unwrap().contains("disabled"));
         db.set_crown_settings(guild, None, Some(true)).await?;
+
+        // Crownseeder seeds the cleared crown, reset_crowns prompts with a valid V2 card, and confirming clears it.
+        let seeded = bot.crown_seeder(&ctx).await?;
+        assert!(seeded.embed.description.unwrap().contains("**1** crown"));
+        assert_eq!(db.user_crown_count(guild, u1_id).await?, 1);
+        let confirm_card = bot.reset_crowns(&ctx, false).await?;
+        twilight_validate::message::components(&confirm_card.card(), true)?;
+        assert!(confirm_card.embed.description.unwrap().contains("**1** crown"));
+        let cleared = bot.reset_crowns(&ctx, true).await?;
+        assert!(cleared.embed.description.unwrap().contains("Removed **1** crown"));
+        assert_eq!(db.user_crown_count(guild, u1_id).await?, 0);
+        assert!(bot.reset_crowns(&ctx, false).await?.embed.description.unwrap().contains("doesn't have any crowns"));
 
         // Departed user on crowns_turn returns member_missing instead of caller's name (Bug #6).
         db.remove_member(guild, d2).await?;
