@@ -518,6 +518,10 @@ impl<K: std::hash::Hash + Eq + Send + Sync + 'static, V: Clone + Send + Sync + '
         }
     }
 
+    pub(crate) fn invalidate_all(&self) {
+        self.inner.invalidate_all();
+    }
+
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,

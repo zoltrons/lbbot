@@ -1416,8 +1416,18 @@ impl Bot {
         let buttons = vec![server_sort_row(ctx.discord_id, kind, period_days, sort)];
 
         if from == i64::MIN {
-            let Some(rows) = self.roster_read(Some(guild), self.db().server_top_alltime(guild, kind, sort, 15)).await? else {
+            if self.roster_ticket(guild).is_none() {
                 return Ok(roster_pending().into());
+            }
+            let key = (guild, kind, sort);
+            let rows = if let Some(cached) = self.server_top_cache.get(&key) {
+                cached
+            } else {
+                let Some(rows) = self.roster_read(Some(guild), self.db().server_top_alltime(guild, kind, sort, 15)).await? else {
+                    return Ok(roster_pending().into());
+                };
+                self.server_top_cache.insert(key, rows.clone());
+                rows
             };
             let lines = rows.iter().map(|(_, name, plays, listeners)| {
                 let avg = if *listeners > 1 {

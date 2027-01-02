@@ -283,6 +283,7 @@ impl Dev {
                 "links": self.bot.links_cache.stats(),
                 "np_overflow": self.bot.np_overflow_cache.stats(),
                 "popularity": self.bot.popularity_cache.stats(),
+                "server_top": self.bot.server_top_cache.stats(),
                 "chart": self.bot.chart_cache.stats(),
                 "suggest": suggest,
                 "profiles": profiles,

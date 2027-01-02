@@ -186,7 +186,7 @@ pub struct CrownStatus {
     pub note: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ServerSort {
     #[default]
     Plays,

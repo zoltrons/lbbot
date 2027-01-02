@@ -117,6 +117,7 @@ async fn main() -> Result<()> {
         np_overflow_cache: Default::default(),
         platform_emojis,
         popularity_cache: Default::default(),
+        server_top_cache: crate::art::TtlCache::with_ttl(64, std::time::Duration::from_secs(60)),
         featured,
         owner,
         chart_uses: Default::default(),
