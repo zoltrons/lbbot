@@ -1392,7 +1392,14 @@ impl Bot {
         let e = embed(format!("👑 Crown leaderboard in {server}"), numbered(lines))
             .footer(EmbedFooterBuilder::new(footer))
             .build();
-        Ok(e.into())
+        let row = Component::ActionRow(ActionRow {
+            components: vec![
+                crate::bot::action_button("cr:me", "My crowns", ButtonStyle::Secondary),
+                crate::bot::action_button("clb:refresh", "Refresh", ButtonStyle::Secondary),
+            ],
+            id: None,
+        });
+        Ok(Out::with_row(e, row))
     }
 
     /// `,serverartists` / `,serveralbums` / `,servertracks` — all-time or windowed period server leaderboards.
@@ -1664,6 +1671,12 @@ impl Bot {
     }
 
     pub(crate) async fn crown_settings(&self, ctx: &Ctx, min_plays: Option<i32>, enabled: Option<bool>) -> Result<Out> {
+        self.crown_settings_panel(ctx, min_plays, enabled, None).await
+    }
+
+    pub(crate) async fn crown_settings_panel(
+        &self, ctx: &Ctx, min_plays: Option<i32>, enabled: Option<bool>, notice: Option<&str>,
+    ) -> Result<Out> {
         let Some(guild) = ctx.guild else {
             return Ok(reply("Crown settings only work in servers.").into());
         };
@@ -1672,11 +1685,17 @@ impl Bot {
         } else {
             self.db().guild_settings(guild).await?
         };
-        let state = if settings.crowns_enabled { "enabled" } else { "disabled" };
-        let blocked = self.db().blocked_members(guild).await?;
+        let (blocked, total) = tokio::try_join!(
+            self.db().blocked_members(guild),
+            self.db().guild_crown_count(guild),
+        )?;
+        let state = if settings.crowns_enabled { "Enabled" } else { "Disabled" };
         let mut text = format!(
-            "Crowns are **{state}** · minimum plays to claim: **{}**.",
-            settings.crown_min_plays
+            "**Status:** {state}\n\
+             **Minimum plays to claim:** **{}** *(requires 2+ listeners)*\n\
+             **Active crowns:** {}",
+            num(settings.crown_min_plays),
+            bold_count(total, "crown"),
         );
         if !blocked.is_empty() {
             let names: Vec<String> = blocked
@@ -1686,7 +1705,34 @@ impl Bot {
                 .collect();
             text.push_str(&format!("\n\n**Blocked from server lists ({})**: {}", blocked.len(), names.join(", ")));
         }
-        Ok(embed("Server crown settings".into(), text).color(COLOR).build().into())
+        if let Some(note) = notice {
+            text.push_str(&format!("\n\n{note}"));
+        }
+        let owner = ctx.discord_id;
+        let (toggle_label, toggle_style) = if settings.crowns_enabled {
+            ("Disable crowns", ButtonStyle::Secondary)
+        } else {
+            ("Enable crowns", ButtonStyle::Success)
+        };
+        let mut seed_btn = crate::bot::action_button(format!("cs:seed:{owner}"), "Run crownseeder", ButtonStyle::Primary);
+        if let Component::Button(b) = &mut seed_btn {
+            b.disabled = !settings.crowns_enabled;
+        }
+        let mut reset_btn = crate::bot::action_button(format!("cs:reset:{owner}"), "Reset crowns", ButtonStyle::Danger);
+        if let Component::Button(b) = &mut reset_btn {
+            b.disabled = total == 0;
+        }
+        let row = Component::ActionRow(ActionRow {
+            components: vec![
+                crate::bot::action_button(format!("cs:toggle:{owner}"), toggle_label, toggle_style),
+                crate::bot::action_button(format!("cs:min:{owner}"), "Set min plays", ButtonStyle::Secondary),
+                seed_btn,
+                reset_btn,
+            ],
+            id: None,
+        });
+        let e = embed("👑 Server crown settings".into(), text).color(COLOR).build();
+        Ok(Out::with_row(e, row))
     }
 
     /// `/admin crownseeder` — seed and update all qualifying server crowns at once.
@@ -1698,12 +1744,37 @@ impl Bot {
             return Ok(roster_pending().into());
         }
         let Some(seeded) = self.db().seed_crowns(guild).await? else {
-            return Ok(reply(format!(
-                "Crowns are disabled in this server. Enable them with {} first.",
+            let e = reply(format!(
+                "Crowns are disabled in this server. Enable them in {} first.",
                 self.cmd_mention("admin crownsettings")
-            )).into());
+            ));
+            let row = Component::ActionRow(ActionRow {
+                components: vec![crate::bot::action_button("cs:open", "Crown settings", ButtonStyle::Primary)],
+                id: None,
+            });
+            return Ok(Out::with_row(e, row));
         };
-        let mut text = match (seeded.created, seeded.updated) {
+        let text = Self::seed_summary(&seeded);
+        let e = embed("👑 Crownseeder".into(), text)
+            .footer(EmbedFooterBuilder::new(format!(
+                "Minimum {} · requires 2+ listeners per artist",
+                count(seeded.min_plays, "play"),
+            )))
+            .build();
+        let row = Component::ActionRow(ActionRow {
+            components: vec![
+                crate::bot::action_button(format!("cs:run:{}", ctx.discord_id), "Seed again", ButtonStyle::Primary),
+                crate::bot::action_button("clb:show", "Crown leaderboard", ButtonStyle::Secondary),
+                crate::bot::action_button("cr:me", "My crowns", ButtonStyle::Secondary),
+                crate::bot::action_button("cs:open", "Crown settings", ButtonStyle::Secondary),
+            ],
+            id: None,
+        });
+        Ok(Out::with_row(e, row))
+    }
+
+    pub(crate) fn seed_summary(seeded: &crate::db::CrownSeedResult) -> String {
+        match (seeded.created, seeded.updated) {
             (0, 0) => format!("All crowns are already up to date ({} total).", bold_count(seeded.total, "crown")),
             (c, 0) => format!("Seeded {} ({} total).", bold_count(c, "crown"), bold_count(seeded.total, "crown")),
             (0, u) => format!("Updated {} ({} total).", bold_count(u, "crown"), bold_count(seeded.total, "crown")),
@@ -1713,30 +1784,23 @@ impl Bot {
                 bold_count(u, "crown"),
                 bold_count(seeded.total, "crown"),
             ),
-        };
-        text.push_str(&format!(
-            "\n\nCheck {} or {} to see the standings.",
-            self.cmd_mention("crownleaderboard"),
-            self.cmd_mention("crowns"),
-        ));
-        let e = embed("👑 Crownseeder".into(), text)
-            .footer(EmbedFooterBuilder::new(format!(
-                "Minimum {} · requires 2+ listeners per artist",
-                count(seeded.min_plays, "play"),
-            )))
-            .build();
-        Ok(e.into())
+        }
     }
 
     /// `/admin resetcrowns` — remove all crowns in this server (with confirmation).
-    pub(crate) async fn reset_crowns(&self, ctx: &Ctx, confirm: bool) -> Result<Out> {
+    pub(crate) async fn reset_crowns(&self, ctx: &Ctx, confirm: bool, from_panel: bool) -> Result<Out> {
         let Some(guild) = ctx.guild else {
             return Ok(reply("Resetting crowns only works in servers.").into());
         };
+        let owner = ctx.discord_id;
         if !confirm {
             let total = self.db().guild_crown_count(guild).await?;
             if total == 0 {
-                return Ok(reply("This server doesn't have any crowns.").into());
+                return if from_panel {
+                    self.crown_settings_panel(ctx, None, None, Some("This server doesn't have any crowns.")).await
+                } else {
+                    Ok(reply("This server doesn't have any crowns.").into())
+                };
             }
             let e = EmbedBuilder::new()
                 .color(crate::bot::ERROR_COLOR)
@@ -1747,46 +1811,37 @@ impl Bot {
                     self.cmd_mention("admin crownseeder"),
                 ))
                 .build();
-            let confirm_btn = Component::Button(Button {
-                custom_id: Some(format!("rc:confirm:{}", ctx.discord_id)),
-                disabled: false,
-                emoji: None,
+            let (confirm_id, cancel_id, cancel_label) = if from_panel {
+                (format!("rc:panel:{owner}"), format!("cs:back:{owner}"), "Back")
+            } else {
+                (format!("rc:confirm:{owner}"), format!("rc:cancel:{owner}"), "Cancel")
+            };
+            let row = Component::ActionRow(ActionRow {
+                components: vec![
+                    crate::bot::action_button(confirm_id, "Reset all crowns", ButtonStyle::Danger),
+                    crate::bot::action_button(cancel_id, cancel_label, ButtonStyle::Secondary),
+                ],
                 id: None,
-                label: Some("Reset all crowns".into()),
-                sku_id: None,
-                style: ButtonStyle::Danger,
-                url: None,
             });
-            let cancel_btn = Component::Button(Button {
-                custom_id: Some(format!("rc:cancel:{}", ctx.discord_id)),
-                disabled: false,
-                emoji: None,
-                id: None,
-                label: Some("Cancel".into()),
-                sku_id: None,
-                style: ButtonStyle::Secondary,
-                url: None,
-            });
-            return Ok(Out {
-                embed: e,
-                components: vec![Component::ActionRow(ActionRow { components: vec![confirm_btn, cancel_btn], id: None })],
-                below: Vec::new(),
-                overflow: None,
-                files: Vec::new(),
-                reexport_owner: None,
-            });
+            return Ok(Out::with_row(e, row));
         }
         let removed = self.db().reset_crowns(guild).await?;
         let text = if removed == 0 {
             "This server didn't have any crowns to remove.".to_owned()
         } else {
-            format!(
-                "Removed {} from this server. Run {} anytime to re-seed them.",
-                bold_count(removed, "crown"),
-                self.cmd_mention("admin crownseeder"),
-            )
+            format!("Removed {} from this server.", bold_count(removed, "crown"))
         };
-        Ok(reply(text).into())
+        if from_panel {
+            return self.crown_settings_panel(ctx, None, None, Some(&text)).await;
+        }
+        let row = Component::ActionRow(ActionRow {
+            components: vec![
+                crate::bot::action_button(format!("cs:seed:{owner}"), "Run crownseeder", ButtonStyle::Primary),
+                crate::bot::action_button(format!("cs:back:{owner}"), "Crown settings", ButtonStyle::Secondary),
+            ],
+            id: None,
+        });
+        Ok(Out::with_row(reply(text), row))
     }
 
     /// `/sources` (`,sources`, `,src`, `,platforms`, `,players`, `,apps`): share of plays by music service / player.
@@ -2299,16 +2354,31 @@ mod tests {
         db.set_crown_settings(guild, None, Some(true)).await?;
 
         // Crownseeder seeds the cleared crown, reset_crowns prompts with a valid V2 card, and confirming clears it.
+        let panel = bot.crown_settings(&ctx, None, None).await?;
+        twilight_validate::message::components(&panel.card(), true)?;
         let seeded = bot.crown_seeder(&ctx).await?;
+        twilight_validate::message::components(&seeded.card(), true)?;
         assert!(seeded.embed.description.unwrap().contains("**1** crown"));
         assert_eq!(db.user_crown_count(guild, u1_id).await?, 1);
-        let confirm_card = bot.reset_crowns(&ctx, false).await?;
+        let lb = bot.crown_leaderboard(&ctx).await?;
+        twilight_validate::message::components(&lb.card(), true)?;
+        let confirm_card = bot.reset_crowns(&ctx, false, false).await?;
         twilight_validate::message::components(&confirm_card.card(), true)?;
         assert!(confirm_card.embed.description.unwrap().contains("**1** crown"));
-        let cleared = bot.reset_crowns(&ctx, true).await?;
-        assert!(cleared.embed.description.unwrap().contains("Removed **1** crown"));
+        let panel_confirm = bot.reset_crowns(&ctx, false, true).await?;
+        twilight_validate::message::components(&panel_confirm.card(), true)?;
+        let panel_cleared = bot.reset_crowns(&ctx, true, true).await?;
+        twilight_validate::message::components(&panel_cleared.card(), true)?;
+        assert!(panel_cleared.embed.description.unwrap().contains("Removed **1** crown"));
         assert_eq!(db.user_crown_count(guild, u1_id).await?, 0);
-        assert!(bot.reset_crowns(&ctx, false).await?.embed.description.unwrap().contains("doesn't have any crowns"));
+        assert!(bot.reset_crowns(&ctx, false, false).await?.embed.description.unwrap().contains("doesn't have any crowns"));
+        let disabled_panel = bot.crown_settings(&ctx, None, Some(false)).await?;
+        twilight_validate::message::components(&disabled_panel.card(), true)?;
+        if let Component::ActionRow(row) = &disabled_panel.components[0] {
+            let seed_disabled = row.components.iter().any(|c| matches!(c, Component::Button(b) if b.label.as_deref() == Some("Run crownseeder") && b.disabled));
+            assert!(seed_disabled, "Run crownseeder button must be disabled when crowns are off");
+        }
+        db.set_crown_settings(guild, None, Some(true)).await?;
 
         // Departed user on crowns_turn returns member_missing instead of caller's name (Bug #6).
         db.remove_member(guild, d2).await?;

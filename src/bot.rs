@@ -235,7 +235,7 @@ impl From<Embed> for Out {
 }
 
 impl Out {
-    fn with_row(embed: Embed, row: Component) -> Self {
+    pub(crate) fn with_row(embed: Embed, row: Component) -> Self {
         Self { embed, components: vec![row], below: Vec::new(), overflow: None, files: Vec::new(), reexport_owner: None }
     }
 
@@ -259,7 +259,7 @@ fn failed(e: anyhow::Error) -> Out {
     error_reply(e).into()
 }
 
-fn action_button(custom_id: impl Into<String>, label: impl Into<String>, style: ButtonStyle) -> Component {
+pub(crate) fn action_button(custom_id: impl Into<String>, label: impl Into<String>, style: ButtonStyle) -> Component {
     Component::Button(Button {
         custom_id: Some(custom_id.into()),
         disabled: false,
@@ -1580,6 +1580,86 @@ impl Bot {
                 }
             })).await;
         }
+        if let Some(owner) = data.custom_id.strip_prefix("rc:panel:").and_then(|s| s.parse::<i64>().ok()) {
+            if !has_manage_guild(i) {
+                return self.ephemeral(i, "You need the **Manage Server** permission to run this command.").await;
+            }
+            return self.redraw(i, ctx, owner, "confirm this", Box::pin(async {
+                self.reset_crowns(ctx, true, true).await
+            })).await;
+        }
+        if data.custom_id == "cs:open" {
+            if !has_manage_guild(i) {
+                return self.ephemeral(i, "You need the **Manage Server** permission to manage crown settings.").await;
+            }
+            self.respond(i.id, &i.token, true, ctx.received, self.crown_settings_panel(ctx, None, None, None)).await?;
+            return Ok(());
+        }
+        if data.custom_id == "clb:show" {
+            self.respond(i.id, &i.token, true, ctx.received, self.crown_leaderboard(ctx)).await?;
+            return Ok(());
+        }
+        if data.custom_id == "clb:refresh" {
+            let resp = InteractionResponse { kind: InteractionResponseType::DeferredUpdateMessage, data: None };
+            client.create_response(i.id, &i.token, &resp).await?;
+            let out = self.crown_leaderboard(ctx).await.unwrap_or_else(failed);
+            crate::card::send_with_overflow::<twilight_model::channel::Message>(
+                &self.http,
+                client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&out.card())),
+                out.overflow.as_ref(),
+            ).await?;
+            return Ok(());
+        }
+        if data.custom_id == "cr:me" {
+            if !self.db().is_registered(ctx.discord_id) {
+                return self.ephemeral_out(i, &login_first()).await;
+            }
+            self.respond(i.id, &i.token, true, ctx.received, self.run(ctx, Cmd::Crowns { arg: String::new() })).await?;
+            return Ok(());
+        }
+        if let Some((action, owner)) = parse_crown_settings_button(&data.custom_id) {
+            if !has_manage_guild(i) {
+                return self.ephemeral(i, "You need the **Manage Server** permission to manage crowns.").await;
+            }
+            if action == "min" {
+                if owner != ctx.discord_id {
+                    return self.ephemeral(i, "Only the person who opened this panel can edit it.").await;
+                }
+                let current = match ctx.guild {
+                    Some(g) => self.db().guild_settings(g).await?.crown_min_plays,
+                    None => return self.ephemeral(i, "Crown settings only work in servers.").await,
+                };
+                client.create_response(i.id, &i.token, &crown_min_plays_modal(owner, current)).await?;
+                return Ok(());
+            }
+            return self.redraw(i, ctx, owner, "use this button", Box::pin(async move {
+                let Some(guild) = ctx.guild else {
+                    return Ok(reply("Crown settings only work in servers.").into());
+                };
+                match action {
+                    "toggle" => {
+                        let cur = self.db().guild_settings(guild).await?;
+                        let next = !cur.crowns_enabled;
+                        let note = if next { "Crowns are now **enabled**." } else { "Crowns are now **disabled**." };
+                        self.crown_settings_panel(ctx, None, Some(next), Some(note)).await
+                    }
+                    "seed" => {
+                        if self.roster_ticket(guild).is_none() {
+                            return self.crown_settings_panel(ctx, None, None, Some("Still loading this server's member list — try again in a few seconds.")).await;
+                        }
+                        let note = match self.db().seed_crowns(guild).await? {
+                            Some(seeded) => Self::seed_summary(&seeded),
+                            None => "Crowns are disabled in this server.".to_owned(),
+                        };
+                        self.crown_settings_panel(ctx, None, None, Some(&note)).await
+                    }
+                    "reset" => self.reset_crowns(ctx, false, true).await,
+                    "back" => self.crown_settings_panel(ctx, None, None, None).await,
+                    "run" => self.crown_seeder(ctx).await,
+                    _ => Ok(reply("This button is no longer supported.").into()),
+                }
+            })).await;
+        }
         if let Some(owner) = parse_privacy_button(&data.custom_id) {
             return self.redraw(i, ctx, owner, "change this setting", Box::pin(async {
                 let Some(user) = self.registered(ctx).await? else { return Ok(login_first()) };
@@ -1847,6 +1927,28 @@ impl Bot {
             update.keep_attachment_ids(&[]).attachments(&out.files).await?;
             tracing::debug!(elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "chart edit delivered");
             return Ok(());
+        }
+        if let Some(owner) = data.custom_id.strip_prefix("csm:").and_then(|s| s.parse::<i64>().ok()) {
+            if !has_manage_guild(i) {
+                return self.ephemeral(i, "You need the **Manage Server** permission to change crown settings.").await;
+            }
+            if owner != ctx.discord_id {
+                return self.ephemeral(i, "Only the person who opened this panel can edit it.").await;
+            }
+            let raw = data.components.iter()
+                .find_map(|c| modal_values(c, "min_plays"))
+                .and_then(|v| v.into_iter().next())
+                .unwrap_or_default();
+            let Ok(min_plays) = raw.trim().replace(',', "").parse::<i32>() else {
+                return self.ephemeral(i, "Enter a whole number between **1** and **10,000**.").await;
+            };
+            if !(1..=10_000).contains(&min_plays) {
+                return self.ephemeral(i, "Minimum plays must be between **1** and **10,000**.").await;
+            }
+            return self.redraw(i, ctx, owner, "edit this panel", Box::pin(async move {
+                let note = format!("Minimum plays updated to **{}**.", num(min_plays));
+                self.crown_settings_panel(ctx, Some(min_plays), None, Some(&note)).await
+            })).await;
         }
         if data.custom_id == "login" || data.custom_id == "login:fresh" {
             let fresh = data.custom_id == "login:fresh";
@@ -2358,7 +2460,7 @@ impl Bot {
             },
             Cmd::CrownSettings { min_plays, enabled } => self.crown_settings(ctx, min_plays, enabled).await,
             Cmd::CrownSeeder => self.crown_seeder(ctx).await,
-            Cmd::ResetCrowns { confirm } => self.reset_crowns(ctx, confirm).await,
+            Cmd::ResetCrowns { confirm } => self.reset_crowns(ctx, confirm, false).await,
             Cmd::Persona { arg } => match caller {
                 Some(user) => self.persona_cmd(ctx, &user, &arg).await,
                 None => Ok(login_first()),
@@ -3344,6 +3446,29 @@ fn token_modal(renew: bool) -> InteractionResponse {
     ModalBuilder::new(TOKEN_BUTTON, title, [help, token_input_label()]).build()
 }
 
+/// Modal opened from the Crown Settings panel to update `crown_min_plays`.
+fn crown_min_plays_modal(owner: i64, current: i32) -> InteractionResponse {
+    #[allow(deprecated)] // `label` now lives on the Label component
+    let input = TextInput {
+        custom_id: "min_plays".into(),
+        id: None,
+        label: None,
+        max_length: Some(6),
+        min_length: Some(1),
+        placeholder: Some("e.g. 30".into()),
+        required: Some(true),
+        style: TextInputStyle::Short,
+        value: Some(current.to_string()),
+    };
+    let field = Component::Label(Label {
+        component: Box::new(Component::TextInput(input)),
+        description: Some("Whole number from 1 to 10,000. Crowns below the new threshold are cleared.".into()),
+        id: None,
+        label: "Minimum plays to claim a crown".into(),
+    });
+    ModalBuilder::new(format!("csm:{owner}"), "Crown Minimum Plays", [field]).build()
+}
+
 /// The answer of the form field `id`: a text, or the picked options.
 fn modal_values(c: &ModalInteractionComponent, id: &str) -> Option<Vec<String>> {
     match c {
@@ -3622,6 +3747,17 @@ fn parse_confirm_button<'a>(id: &'a str, prefix: &str) -> Option<(&'a str, i64)>
     let mut parts = id.strip_prefix(prefix)?.split(':');
     let action = parts.next()?;
     if !matches!(action, "confirm" | "cancel") {
+        return None;
+    }
+    let owner = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((action, owner))
+}
+
+/// Parses `cs:{toggle|min|seed|reset|back|run}:{owner}` for interactive crown panel buttons.
+fn parse_crown_settings_button(id: &str) -> Option<(&str, i64)> {
+    let mut parts = id.strip_prefix("cs:")?.split(':');
+    let action = parts.next()?;
+    if !matches!(action, "toggle" | "min" | "seed" | "reset" | "back" | "run") {
         return None;
     }
     let owner = parts.next()?.parse().ok()?;
@@ -5398,6 +5534,18 @@ pub(crate) mod tests {
         assert_eq!(parse_confirm_button("rc:cancel:42", "rc:"), Some(("cancel", 42)));
         assert_eq!(parse_confirm_button("rc:other:42", "rc:"), None);
         assert_eq!(parse_confirm_button("rc:confirm:42:extra", "rc:"), None);
+        for action in ["toggle", "min", "seed", "reset", "back", "run"] {
+            assert_eq!(parse_crown_settings_button(&format!("cs:{action}:42")), Some((action, 42)));
+        }
+        assert_eq!(parse_crown_settings_button("cs:unknown:42"), None);
+        assert_eq!(parse_crown_settings_button("cs:toggle:42:extra"), None);
+        let modal = crown_min_plays_modal(42, 30);
+        let mdata = modal.data.expect("crown modal data");
+        assert_eq!(mdata.custom_id.as_deref(), Some("csm:42"));
+        assert!(mdata.title.as_deref().unwrap().chars().count() <= 45);
+        for comp in mdata.components.expect("crown modal components") {
+            twilight_validate::component::component_v2(&comp).expect("valid crown modal component");
+        }
     }
 
     #[cfg(feature = "db-tests")]
