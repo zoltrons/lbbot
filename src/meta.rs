@@ -519,7 +519,6 @@ pub(crate) mod tests {
             np_overflow_cache: Default::default(),
             platform_emojis: Default::default(),
             popularity_cache: Default::default(),
-            server_top_cache: crate::art::TtlCache::with_ttl(64, std::time::Duration::from_secs(60)),
             chart_uses: Default::default(),
             featured: Default::default(),
             owner: None,

@@ -817,17 +817,46 @@ impl Db {
             .map(String::as_str).collect();
         artist_names.sort_unstable();
         artist_names.dedup();
-        sqlx::query(
-            "INSERT INTO artists (name)
-             SELECT DISTINCT ON (lower(x)) x FROM unnest($1::text[]) x
-             WHERE NOT EXISTS (SELECT 1 FROM artists a WHERE a.base_id IS NULL AND lower(a.name) = lower(x))
-             ORDER BY lower(x), x ON CONFLICT DO NOTHING",
-        )
-        .bind(&artist_names).execute(&self.0).await?;
-        let artists: foldhash::HashMap<String, i32> = sqlx::query_as(
-            "SELECT x, a.id FROM unnest($1::text[]) x JOIN artists a ON a.base_id IS NULL AND lower(a.name) = lower(x)",
-        )
-        .bind(&artist_names).fetch_all(&self.0).await?.into_iter().collect();
+        let mut service_names: Vec<&str> = listens.iter()
+            .filter_map(|l| l.track_metadata.service.as_deref())
+            .filter(|s| !s.is_empty())
+            .collect();
+        service_names.sort_unstable();
+        service_names.dedup();
+
+        let (artists, services) = tokio::try_join!(
+            async {
+                sqlx::query(
+                    "INSERT INTO artists (name)
+                     SELECT DISTINCT ON (lower(x)) x FROM unnest($1::text[]) x
+                     WHERE NOT EXISTS (SELECT 1 FROM artists a WHERE a.base_id IS NULL AND lower(a.name) = lower(x))
+                     ORDER BY lower(x), x ON CONFLICT DO NOTHING",
+                )
+                .bind(&artist_names).execute(&self.0).await?;
+                let rows: Vec<(String, i32)> = sqlx::query_as(
+                    "SELECT x, a.id FROM unnest($1::text[]) x JOIN artists a ON a.base_id IS NULL AND lower(a.name) = lower(x)",
+                )
+                .bind(&artist_names).fetch_all(&self.0).await?;
+                Ok::<foldhash::HashMap<String, i32>, anyhow::Error>(rows.into_iter().collect())
+            },
+            async {
+                if service_names.is_empty() {
+                    return Ok(foldhash::HashMap::default());
+                }
+                sqlx::query(
+                    "INSERT INTO services (name)
+                     SELECT DISTINCT ON (lower(x)) x FROM unnest($1::text[]) x
+                     WHERE NOT EXISTS (SELECT 1 FROM services s WHERE lower(s.name) = lower(x))
+                     ORDER BY lower(x), x ON CONFLICT DO NOTHING",
+                )
+                .bind(&service_names).execute(&self.0).await?;
+                let rows: Vec<(String, i32)> = sqlx::query_as(
+                    "SELECT x, s.id FROM unnest($1::text[]) x JOIN services s ON lower(s.name) = lower(x)",
+                )
+                .bind(&service_names).fetch_all(&self.0).await?;
+                Ok::<foldhash::HashMap<String, i32>, anyhow::Error>(rows.into_iter().collect())
+            },
+        )?;
 
         let artist_of = |l: &Listen| artists[&l.track_metadata.artist_name];
         let (albums, tracks) = tokio::try_join!(
@@ -858,45 +887,12 @@ impl Db {
         let artist_ids = self.intern_identities("artists", artist_mbids.into_iter()).await?;
         let (_, track_ids) = tokio::try_join!(
             self.save_credits(listens, &artists, &artist_ids),
-            self.intern_identities("tracks", listens.iter().filter_map(|l| {
+            self.intern_track_identities(listens.iter().filter_map(|l| {
                 let m = &l.track_metadata;
                 let base = nested_get(&tracks, artist_of(l), &m.track_name)?;
-                m.recording_mbid.as_deref().map(|mbid| (base, mbid))
+                m.recording_mbid.as_deref().map(|mbid| (base, mbid, m.length_ms))
             })),
         )?;
-
-        let lengths: std::collections::BTreeMap<i32, i32> = listens.iter().filter_map(|l| {
-            let m = &l.track_metadata;
-            let base = nested_get(&tracks, artist_of(l), &m.track_name)?;
-            Some((nested_get(&track_ids, base, m.recording_mbid.as_deref()?)?, m.length_ms?))
-        }).collect();
-        if !lengths.is_empty() {
-            let (ids, lengths): (Vec<_>, Vec<_>) = lengths.into_iter().unzip();
-            sqlx::query("UPDATE tracks t SET length_ms = x.len
-                         FROM unnest($1::int[], $2::int[]) x(id, len) WHERE t.id = x.id AND coalesce(t.length_ms, 0) = 0")
-                .bind(ids).bind(lengths).execute(&self.0).await?;
-        }
-        let mut service_names: Vec<&str> = listens.iter()
-            .filter_map(|l| l.track_metadata.service.as_deref())
-            .filter(|s| !s.is_empty())
-            .collect();
-        service_names.sort_unstable();
-        service_names.dedup();
-        let services: foldhash::HashMap<String, i32> = if service_names.is_empty() {
-            foldhash::HashMap::default()
-        } else {
-            sqlx::query(
-                "INSERT INTO services (name)
-                 SELECT DISTINCT ON (lower(x)) x FROM unnest($1::text[]) x
-                 WHERE NOT EXISTS (SELECT 1 FROM services s WHERE lower(s.name) = lower(x))
-                 ORDER BY lower(x), x ON CONFLICT DO NOTHING",
-            )
-            .bind(&service_names).execute(&self.0).await?;
-            sqlx::query_as(
-                "SELECT x, s.id FROM unnest($1::text[]) x JOIN services s ON lower(s.name) = lower(x)",
-            )
-            .bind(&service_names).fetch_all(&self.0).await?.into_iter().collect()
-        };
 
         Ok(listens
             .iter()
@@ -986,11 +982,13 @@ impl Db {
     async fn intern_identities<'a>(
         &self, table: &str, pairs: impl Iterator<Item = (i32, &'a str)>,
     ) -> Result<NestedIdMap> {
-        let set: foldhash::HashSet<_> = pairs.collect();
-        if set.is_empty() {
+        let mut sorted: Vec<(i32, &str)> = pairs.collect();
+        if sorted.is_empty() {
             return Ok(NestedIdMap::default());
         }
-        let (ids, mbids): (Vec<_>, Vec<_>) = set.into_iter().unzip();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let (ids, mbids): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
         let extra = if table == "tracks" { ", artist_id" } else { "" };
         let select_extra = if table == "tracks" { ", t.artist_id" } else { "" };
         sqlx::query(AssertSqlSafe(format!(
@@ -1005,6 +1003,64 @@ impl Db {
              JOIN {table} t ON t.base_id = x.id AND t.mbid = x.mbid::uuid"
         ))).bind(&ids).bind(&mbids).fetch_all(&self.0).await?;
         Ok(to_nested(rows))
+    }
+
+    /// Interns recording identities (`tracks` rows with `base_id IS NOT NULL`), storing `length_ms` on insert so
+    /// new recordings never need a follow-up UPDATE, and only updating pre-existing rows whose `length_ms` is unset.
+    async fn intern_track_identities<'a>(
+        &self, triples: impl Iterator<Item = (i32, &'a str, Option<i32>)>,
+    ) -> Result<NestedIdMap> {
+        let mut map: std::collections::BTreeMap<(i32, &str), Option<i32>> = Default::default();
+        for (base, mbid, len) in triples {
+            let entry = map.entry((base, mbid)).or_insert(None);
+            if entry.is_none() && len.is_some() {
+                *entry = len;
+            }
+        }
+        if map.is_empty() {
+            return Ok(NestedIdMap::default());
+        }
+        let mut ids = Vec::with_capacity(map.len());
+        let mut mbids = Vec::with_capacity(map.len());
+        let mut lengths = Vec::with_capacity(map.len());
+        for ((id, mbid), len) in &map {
+            ids.push(*id);
+            mbids.push(*mbid);
+            lengths.push(*len);
+        }
+        sqlx::query(
+            "INSERT INTO tracks (base_id, mbid, name, artist_id, length_ms)
+             SELECT x.id, x.mbid::uuid, t.name, t.artist_id, x.len
+             FROM unnest($1::int[], $2::text[], $3::int[]) x(id, mbid, len) JOIN tracks t ON t.id = x.id
+             WHERE NOT EXISTS (SELECT 1 FROM tracks v WHERE v.base_id = x.id AND v.mbid = x.mbid::uuid)
+             ORDER BY x.id, x.mbid ON CONFLICT DO NOTHING",
+        ).bind(&ids).bind(&mbids).bind(&lengths).execute(&self.0).await?;
+        let rows: Vec<(i32, String, i32, i32)> = sqlx::query_as(
+            "SELECT t.base_id, t.mbid::text, t.id, coalesce(t.length_ms, 0)
+             FROM unnest($1::int[], $2::text[]) x(id, mbid)
+             JOIN tracks t ON t.base_id = x.id AND t.mbid = x.mbid::uuid",
+        ).bind(&ids).bind(&mbids).fetch_all(&self.0).await?;
+        let mut missing_lens: Vec<(i32, i32)> = Vec::new();
+        let mut out = NestedIdMap::default();
+        for (base, mbid, id, cur_len) in rows {
+            if cur_len == 0
+                && let Some(Some(len)) = map.get(&(base, mbid.as_str()))
+                && *len > 0
+            {
+                missing_lens.push((id, *len));
+            }
+            out.entry(base).or_default().insert(mbid, id);
+        }
+        if !missing_lens.is_empty() {
+            missing_lens.sort_unstable_by_key(|(id, _)| *id);
+            let (missing_len_ids, missing_len_vals): (Vec<i32>, Vec<i32>) = missing_lens.into_iter().unzip();
+            sqlx::query(
+                "UPDATE tracks t SET length_ms = x.len
+                 FROM unnest($1::int[], $2::int[]) x(id, len)
+                 WHERE t.id = x.id AND coalesce(t.length_ms, 0) = 0",
+            ).bind(&missing_len_ids).bind(&missing_len_vals).execute(&self.0).await?;
+        }
+        Ok(out)
     }
 
     /// MusicBrainz ids and lengths that came with the listens. Authoritative LB `mbid_mapping` ids
@@ -1045,7 +1101,10 @@ impl Db {
                 row.2 = row.2.or(m.length_ms);
             }
         }
-        if !artist_ids.is_empty() {
+        let artist_fut = async {
+            if artist_ids.is_empty() {
+                return Ok::<(), sqlx::Error>(());
+            }
             let ids: Vec<i32> = artist_ids.keys().copied().collect();
             let mbids: Vec<&str> = ids.iter().map(|i| artist_ids[i].0).collect();
             let mapped: Vec<bool> = ids.iter().map(|i| artist_ids[i].1).collect();
@@ -1055,28 +1114,33 @@ impl Db {
                  WHERE a.id = x.id AND (a.mbid IS NULL OR (a.mbid_fuzzy AND x.mapped))",
             )
             .bind(&ids).bind(&mbids).bind(&mapped).execute(&self.0).await?;
-        }
-        if track_rows.is_empty() {
-            return Ok(());
-        }
-        let ids: Vec<i32> = track_rows.keys().copied().collect();
-        let mbids: Vec<Option<&str>> = ids.iter().map(|i| track_rows[i].0).collect();
-        let mapped: Vec<bool> = ids.iter().map(|i| track_rows[i].1).collect();
-        let lengths: Vec<Option<i32>> = ids.iter().map(|i| track_rows[i].2).collect();
-        sqlx::query(
-            "UPDATE tracks t SET
-                 mbid = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)) THEN x.m::uuid ELSE t.mbid END,
-                 mbid_fuzzy = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)) THEN NOT x.mapped ELSE t.mbid_fuzzy END,
-                 released = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped AND t.mbid IS DISTINCT FROM x.m::uuid)) THEN NULL ELSE t.released END,
-                 facts_retry_after = CASE WHEN x.m IS NOT NULL AND t.mbid_fuzzy AND x.mapped AND t.mbid IS DISTINCT FROM x.m::uuid THEN NULL ELSE t.facts_retry_after END,
-                 length_ms = CASE WHEN coalesce(t.length_ms, 0) = 0 THEN coalesce(x.l, t.length_ms) ELSE t.length_ms END
-             FROM unnest($1::int[], $2::text[], $3::boolean[], $4::int[]) x(id, m, mapped, l)
-             WHERE t.id = x.id AND (
-                 (x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)))
-                 OR (coalesce(t.length_ms, 0) = 0 AND x.l IS NOT NULL)
-             )",
-        )
-        .bind(&ids).bind(&mbids).bind(&mapped).bind(&lengths).execute(&self.0).await?;
+            Ok(())
+        };
+        let track_fut = async {
+            if track_rows.is_empty() {
+                return Ok::<(), sqlx::Error>(());
+            }
+            let ids: Vec<i32> = track_rows.keys().copied().collect();
+            let mbids: Vec<Option<&str>> = ids.iter().map(|i| track_rows[i].0).collect();
+            let mapped: Vec<bool> = ids.iter().map(|i| track_rows[i].1).collect();
+            let lengths: Vec<Option<i32>> = ids.iter().map(|i| track_rows[i].2).collect();
+            sqlx::query(
+                "UPDATE tracks t SET
+                     mbid = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)) THEN x.m::uuid ELSE t.mbid END,
+                     mbid_fuzzy = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)) THEN NOT x.mapped ELSE t.mbid_fuzzy END,
+                     released = CASE WHEN x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped AND t.mbid IS DISTINCT FROM x.m::uuid)) THEN NULL ELSE t.released END,
+                     facts_retry_after = CASE WHEN x.m IS NOT NULL AND t.mbid_fuzzy AND x.mapped AND t.mbid IS DISTINCT FROM x.m::uuid THEN NULL ELSE t.facts_retry_after END,
+                     length_ms = CASE WHEN coalesce(t.length_ms, 0) = 0 THEN coalesce(x.l, t.length_ms) ELSE t.length_ms END
+                 FROM unnest($1::int[], $2::text[], $3::boolean[], $4::int[]) x(id, m, mapped, l)
+                 WHERE t.id = x.id AND (
+                     (x.m IS NOT NULL AND (t.mbid IS NULL OR (t.mbid_fuzzy AND x.mapped)))
+                     OR (coalesce(t.length_ms, 0) = 0 AND x.l IS NOT NULL)
+                 )",
+            )
+            .bind(&ids).bind(&mbids).bind(&mapped).bind(&lengths).execute(&self.0).await?;
+            Ok(())
+        };
+        tokio::try_join!(artist_fut, track_fut)?;
         Ok(())
     }
 
@@ -1278,39 +1342,18 @@ impl Db {
         Ok(())
     }
 
-    /// The server's most played artists, from the members' counters: (artist, plays).
+    /// The server's most played artists, from the members' pre-resolved counters: (artist, plays).
     pub async fn server_artist_counts(&self, guild: i64) -> Result<Vec<(i32, i64)>> {
         Ok(sqlx::query_as(
             "WITH eligible AS MATERIALIZED (
                  SELECT gm.user_id FROM ranked_members gm
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-             ), exact AS MATERIALIZED (
-                 SELECT c.artist_id, sum(c.plays)::bigint AS plays, a.base_id, a.mbid
-                 FROM eligible e
-                 JOIN artist_identity_plays_cache c ON c.user_id = e.user_id
-                 JOIN artists a ON a.id = c.artist_id
-                 GROUP BY c.artist_id, a.base_id, a.mbid
-             ), named AS (
-                 SELECT c.artist_id, sum(c.plays)::bigint AS plays
-                 FROM eligible e JOIN artist_plays_cache c ON c.user_id = e.user_id
-                 GROUP BY c.artist_id
-             ), known AS (
-                 SELECT base_id, sum(plays)::bigint AS plays
-                 FROM exact GROUP BY base_id
-             ), resolved AS (
-                 SELECT artist_id, plays, mbid FROM exact
-                 UNION ALL
-                 SELECT n.artist_id, n.plays - coalesce(k.plays, 0),
-                        CASE WHEN aa.base_id IS NULL THEN a.mbid END AS mbid
-                 FROM named n
-                 LEFT JOIN known k ON k.base_id = n.artist_id
-                 JOIN artists a ON a.id = n.artist_id
-                 LEFT JOIN ambiguous_artists aa ON aa.base_id = a.id
-                 WHERE n.plays > coalesce(k.plays, 0)
              )
-             SELECT min(artist_id), sum(plays)::bigint FROM resolved
-             GROUP BY mbid, CASE WHEN mbid IS NULL THEN artist_id END
+             SELECT min(c.artist_id), sum(c.plays)::bigint
+             FROM eligible e
+             JOIN user_resolved_artists c ON c.user_id = e.user_id
+             GROUP BY c.mbid, CASE WHEN c.mbid IS NULL THEN c.artist_id END
              ORDER BY 2 DESC, 1",
         )
         .bind(self.1.id(guild)).fetch_all(&self.0).await?)
@@ -1343,11 +1386,13 @@ impl Db {
         table: &str,
         pairs: impl Iterator<Item = (i32, &'a str)>,
     ) -> Result<NestedIdMap> {
-        let set: foldhash::HashSet<(i32, &str)> = pairs.collect();
-        if set.is_empty() {
+        let mut sorted: Vec<(i32, &str)> = pairs.collect();
+        if sorted.is_empty() {
             return Ok(NestedIdMap::default());
         }
-        let (ids, names): (Vec<i32>, Vec<&str>) = set.into_iter().unzip();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let (ids, names): (Vec<i32>, Vec<&str>) = sorted.into_iter().unzip();
         let base_only = if table == "tracks" { " AND t.base_id IS NULL" } else { "" };
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (artist_id, name)
@@ -1531,6 +1576,9 @@ impl Db {
                 *albums.entry(e.album).or_default() += 1;
             }
         }
+        if !overlap {
+            sqlx::query("SET LOCAL lbbot.defer_resolved = 'on'").execute(&mut **tx).await?;
+        }
         if !tracks.is_empty() {
             bump(tx, "user_tracks", "track_id", user_id, &tracks).await?;
         }
@@ -1543,15 +1591,23 @@ impl Db {
         if !identities.is_empty() {
             bump(tx, "user_artist_identities", "artist_id", user_id, &identities).await?;
         }
-        let track_ids: Vec<i32> = tracks.keys().copied().collect();
-        let track_plays: Vec<i32> = track_ids.iter().map(|t| tracks[t]).collect();
-        sqlx::query(
-            "INSERT INTO user_artists (artist_id, user_id, plays)
-             SELECT t.artist_id, $1, sum(x.p) FROM unnest($2::int[], $3::int[]) x(t, p) JOIN tracks t ON t.id = x.t
-             GROUP BY t.artist_id
-             ON CONFLICT (artist_id, user_id) DO UPDATE SET plays = user_artists.plays + EXCLUDED.plays",
-        )
-        .bind(user_id).bind(&track_ids).bind(&track_plays).execute(&mut **tx).await?;
+        if !tracks.is_empty() {
+            let mut sorted_tracks: Vec<(i32, i32)> = tracks.into_iter().collect();
+            sorted_tracks.sort_unstable_by_key(|(id, _)| *id);
+            let (track_ids, track_plays): (Vec<i32>, Vec<i32>) = sorted_tracks.into_iter().unzip();
+            sqlx::query(
+                "INSERT INTO user_artists (artist_id, user_id, plays)
+                 SELECT t.artist_id, $1, sum(x.p) FROM unnest($2::int[], $3::int[]) x(t, p) JOIN tracks t ON t.id = x.t
+                 GROUP BY t.artist_id
+                 ORDER BY t.artist_id
+                 ON CONFLICT (artist_id, user_id) DO UPDATE SET plays = user_artists.plays + EXCLUDED.plays",
+            )
+            .bind(user_id).bind(&track_ids).bind(&track_plays).execute(&mut **tx).await?;
+        }
+        if !overlap {
+            sqlx::query("SET LOCAL lbbot.defer_resolved = 'off'").execute(&mut **tx).await?;
+            sqlx::query("SELECT refresh_user_resolved_artists_full($1)").bind(user_id).execute(&mut **tx).await?;
+        }
 
         let newest = entries.last().map(|e| e.ts).unwrap_or(0);
         let counted = entries.len() as i32 - skipped - duplicates;
@@ -2658,38 +2714,16 @@ impl Db {
                      SELECT gm.user_id FROM ranked_members gm
                      WHERE gm.guild_hash = $1
                        AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 ), exact AS MATERIALIZED (
-                     SELECT c.user_id, c.artist_id, c.plays::bigint AS plays, a.base_id, a.mbid
-                     FROM eligible e
-                     JOIN artist_identity_plays_cache c ON c.user_id = e.user_id
-                     JOIN artists a ON a.id = c.artist_id
-                 ), known AS (
-                     SELECT user_id, base_id, sum(plays)::bigint AS plays
-                     FROM exact
-                     GROUP BY user_id, base_id
-                 ), named_rem AS (
-                     SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce(k.plays, 0) AS plays
-                     FROM eligible e
-                     JOIN artist_plays_cache c ON c.user_id = e.user_id
-                     LEFT JOIN known k ON k.user_id = c.user_id AND k.base_id = c.artist_id
-                     WHERE c.plays::bigint > coalesce(k.plays, 0)
-                 ), resolved AS (
-                     SELECT user_id, artist_id, plays, mbid FROM exact
-                     UNION ALL
-                     SELECT n.user_id, n.artist_id, n.plays,
-                            CASE WHEN x.base_id IS NULL THEN a.mbid END AS mbid
-                     FROM named_rem n
-                     JOIN artists a ON a.id = n.artist_id
-                     LEFT JOIN ambiguous_artists x ON x.base_id = a.id
                  ), ranked AS (
-                     SELECT min(artist_id) AS artist_id, sum(plays)::bigint AS plays, count(DISTINCT user_id) AS listeners
-                     FROM resolved
-                     GROUP BY mbid, CASE WHEN mbid IS NULL THEN artist_id END
+                     SELECT min(c.artist_id) AS artist_id, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
+                     FROM eligible e
+                     JOIN user_resolved_artists c ON c.user_id = e.user_id
+                     GROUP BY c.mbid, CASE WHEN c.mbid IS NULL THEN c.artist_id END
                      ORDER BY CASE $3
-                         WHEN 1 THEN count(DISTINCT user_id)::double precision
-                         WHEN 2 THEN sum(plays)::double precision / GREATEST(count(DISTINCT user_id), 1)
-                         ELSE sum(plays)::double precision
-                     END DESC, plays DESC, listeners DESC, min(artist_id) LIMIT $2
+                         WHEN 1 THEN count(*)::double precision
+                         WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
+                         ELSE sum(c.plays)::double precision
+                     END DESC, plays DESC, listeners DESC, min(c.artist_id) LIMIT $2
                  )
                  SELECT r.artist_id, a.name, r.plays, r.listeners
                  FROM ranked r JOIN artists a ON a.id = r.artist_id
@@ -2915,7 +2949,9 @@ fn to_nested(rows: Vec<(i32, String, i32)>) -> NestedIdMap {
 async fn bump<S: std::hash::BuildHasher>(
     tx: &mut Tx<'_>, table: &str, col: &str, user_id: i32, counts: &HashMap<i32, i32, S>,
 ) -> Result<()> {
-    let (ids, plays): (Vec<i32>, Vec<i32>) = counts.iter().map(|(k, v)| (*k, *v)).unzip();
+    let mut sorted: Vec<(i32, i32)> = counts.iter().map(|(k, v)| (*k, *v)).collect();
+    sorted.sort_unstable_by_key(|(id, _)| *id);
+    let (ids, plays): (Vec<i32>, Vec<i32>) = sorted.into_iter().unzip();
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {table} ({col}, user_id, plays) SELECT x.i, $1, x.p FROM unnest($2::int[], $3::int[]) x(i, p)
          ON CONFLICT ({col}, user_id) DO UPDATE SET plays = {table}.plays + EXCLUDED.plays"
@@ -2927,12 +2963,18 @@ async fn bump<S: std::hash::BuildHasher>(
 /// The history and its counters, also before a rebuild writes them again. What a rebuild can't bring back
 /// (feedback, the obscurity score) is cleared by the callers that mean to.
 async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
+    sqlx::query("SET LOCAL lbbot.skip_cache_triggers = 'on'").execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_recording_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_tracks WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_albums WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artist_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artists WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM artist_plays_cache WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM artist_identity_plays_cache WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM user_credited_totals WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM user_resolved_artists WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("SET LOCAL lbbot.skip_cache_triggers = 'off'").execute(&mut **tx).await?;
     sqlx::query("UPDATE users SET listens = 0, skipped = 0, duplicates = 0, last_ts = 0, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
 }
@@ -4885,25 +4927,84 @@ mod tests {
             let cached_cr: i64 = sqlx::query_scalar("SELECT coalesce(sum(plays), 0)::bigint FROM user_credited_totals WHERE user_id = $1")
                 .bind(uid).fetch_one(&pool).await?;
             assert_eq!(cached_cr, raw_cr, "user_credited_totals out of sync");
+
+            let resolved_diff: i64 = sqlx::query_scalar(
+                "WITH exact AS (
+                     SELECT c.user_id, c.artist_id, c.plays, a.base_id, a.mbid
+                     FROM artist_identity_plays_cache c JOIN artists a ON a.id = c.artist_id
+                     WHERE c.user_id = $1
+                 ), known AS (
+                     SELECT user_id, base_id, sum(plays)::int AS plays FROM exact GROUP BY user_id, base_id
+                 ), named_rem AS (
+                     SELECT c.user_id, c.artist_id, c.plays - coalesce(k.plays, 0) AS plays,
+                            CASE WHEN x.base_id IS NULL THEN a.mbid END AS mbid
+                     FROM artist_plays_cache c
+                     LEFT JOIN known k ON k.user_id = c.user_id AND k.base_id = c.artist_id
+                     JOIN artists a ON a.id = c.artist_id
+                     LEFT JOIN ambiguous_artists x ON x.base_id = a.id
+                     WHERE c.user_id = $1 AND c.plays > coalesce(k.plays, 0)
+                 ), raw AS (
+                     SELECT user_id, min(artist_id) AS artist_id, mbid, sum(plays)::int AS plays
+                     FROM (
+                         SELECT user_id, mbid, artist_id, plays FROM exact
+                         UNION ALL
+                         SELECT user_id, mbid, artist_id, plays FROM named_rem
+                     ) u
+                     GROUP BY user_id, mbid, CASE WHEN mbid IS NULL THEN artist_id END
+                 )
+                 SELECT count(*) FROM (
+                     (SELECT user_id, artist_id, mbid, plays FROM raw EXCEPT SELECT user_id, artist_id, mbid, plays FROM user_resolved_artists WHERE user_id = $1)
+                     UNION ALL
+                     (SELECT user_id, artist_id, mbid, plays FROM user_resolved_artists WHERE user_id = $1 EXCEPT SELECT user_id, artist_id, mbid, plays FROM raw)
+                 ) d",
+            ).bind(uid).fetch_one(&pool).await?;
+            assert_eq!(resolved_diff, 0, "user_resolved_artists out of sync");
             Ok::<_, anyhow::Error>(())
         };
         assert_in_sync(db.0.clone()).await?;
 
-        // 3. Ambiguous artist transition: insert second MBID -> ambiguous; update base MBID to match -> unambiguous.
+        // 3. Ambiguous artist transition + 2-hop MBID alias update: insert second MBID -> ambiguous;
+        //    update another base artist to share m1 -> merges in user_resolved_artists; delete second MBID -> unambiguous.
         let base_id: i32 = sqlx::query_scalar("SELECT id FROM artists WHERE base_id IS NULL AND lower(name) = 'cachemain'")
             .fetch_one(&db.0).await?;
         assert!(!db.ambiguous_name(Kind::Artist, base_id).await?);
         let alt_id: i32 = sqlx::query_scalar("INSERT INTO artists (base_id, mbid, name) VALUES ($1, $2::uuid, 'CacheMain') RETURNING id")
             .bind(base_id).bind(m2).fetch_one(&db.0).await?;
         assert!(db.ambiguous_name(Kind::Artist, base_id).await?);
+        assert_in_sync(db.0.clone()).await?;
+
+        let mut l3 = listen(1400, "CacheAlias", "AliasSong", None);
+        l3.track_metadata.length_ms = Some(215_000);
+        l3.track_metadata.recording_mbid = Some("00000000-0000-0000-0000-00000000c035".into());
+        let e3 = db.intern(&[l3]).await?;
+        let rec3_len: Option<i32> = sqlx::query_scalar("SELECT length_ms FROM tracks WHERE id = $1")
+            .bind(e3[0].recording).fetch_one(&db.0).await?;
+        assert_eq!(rec3_len, Some(215_000), "intern_track_identities should store length_ms on insert");
+        db.append_listens(uid, e3.clone()).await?;
+        assert_in_sync(db.0.clone()).await?;
+
+        // Linking CacheAlias to m1 merges it with CacheMain's exact identity via trg_artists_ambig_upd.
+        let alias_base: i32 = sqlx::query_scalar("SELECT id FROM artists WHERE base_id IS NULL AND lower(name) = 'cachealias'")
+            .fetch_one(&db.0).await?;
+        sqlx::query("UPDATE artists SET mbid = $2::uuid WHERE id = $1").bind(alias_base).bind(m1).execute(&db.0).await?;
+        assert_in_sync(db.0.clone()).await?;
+        // Clearing CacheAlias's MBID splits it back cleanly.
+        sqlx::query("UPDATE artists SET mbid = NULL WHERE id = $1").bind(alias_base).execute(&db.0).await?;
+        assert_in_sync(db.0.clone()).await?;
+
         sqlx::query("DELETE FROM artists WHERE id = $1").bind(alt_id).execute(&db.0).await?;
         assert!(!db.ambiguous_name(Kind::Artist, base_id).await?);
+        assert_in_sync(db.0.clone()).await?;
 
         // 4. Deleting track_credits decrements and prunes credited cache entries cleanly.
         sqlx::query("DELETE FROM track_credits WHERE recording = $1::uuid").bind(rec).execute(&db.0).await?;
         assert_in_sync(db.0.clone()).await?;
 
-        // 5. Deleting the user clears all cache rows cleanly via CASCADE + DELETE triggers.
+        // 5. Full replace import (clear_listening_data + defer_resolved + refresh_user_resolved_artists_full) stays in sync.
+        db.store(uid, e3, true).await?;
+        assert_in_sync(db.0.clone()).await?;
+
+        // 6. Deleting the user clears all cache rows cleanly via CASCADE + DELETE triggers.
         db.delete_user(uid).await?;
         assert_in_sync(db.0.clone()).await?;
         Ok(())

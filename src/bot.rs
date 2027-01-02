@@ -66,8 +66,6 @@ pub struct Bot {
     pub platform_emojis: HashMap<crate::platforms::Platform, twilight_model::channel::message::EmojiReactionType>,
     /// LB popularity by (entity, mbid): `None` = LB has no stats for it yet (see `meta`).
     pub popularity_cache: PopularityCache,
-    /// Short-lived all-time server top cache so sort button flips don't re-run full aggregations.
-    pub server_top_cache: crate::art::TtlCache<(i64, Kind, crate::db::ServerSort), Vec<(i32, String, i64, i64)>>,
     pub featured: Arc<crate::featured::Featured>,
     /// Discord id of the application owner, for owner-only commands.
     pub owner: Option<i64>,
@@ -2711,7 +2709,6 @@ impl Bot {
                 };
                 self.db().delete_user(user.id).await?;
                 self.ingest.lb.profiles.invalidate(&user.lb_name).await;
-                self.server_top_cache.invalidate_all();
                 self.forget_suggestions(user.id);
                 self.forget_member_cache(ctx.discord_id).await;
                 Ok(reply("Your account and all your data were deleted."))
