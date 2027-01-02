@@ -17,9 +17,9 @@ use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
 /// How long logs and spans are kept, across restarts (30 days).
 pub const RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
-// Memory guards across the 30-day retention window: a span takes ~250 bytes, so at most ~100 MB.
-const MAX_LOGS: usize = 100_000;
-const MAX_SPANS: usize = 400_000;
+// Memory guards across the 30-day retention window: a span takes ~250 bytes, so at most ~30 MB on small hosts.
+const MAX_LOGS: usize = 30_000;
+const MAX_SPANS: usize = 120_000;
 /// What the recorder keeps, independent of RUST_LOG: sqlx logs every query and pool acquire at debug.
 pub const FILTER: &str = "info,sqlx::query=debug,sqlx::pool::acquire=debug,rmcp=warn";
 

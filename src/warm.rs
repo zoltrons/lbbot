@@ -46,16 +46,14 @@ pub async fn run(bot: Arc<Bot>) {
                         Ok(Some((t, mapping))) => {
                             let key = format!("{}\u{1f}{}", t.artist_name, t.track_name);
                             let changed = playing.lock().unwrap().insert(user.id, key.clone()).as_ref() != Some(&key);
-                            let mapping = Bot::with_spotify(mapping, &t);
-                            tokio::join!(
-                                bot.warm_art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()),
-                                bot.warm_art(Kind::Artist, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping),
-                                async {
-                                    if changed {
-                                        bot.ingest.refresh_background(&user).await;
-                                    }
-                                },
-                            );
+                            if changed {
+                                let mapping = Bot::with_spotify(mapping, &t);
+                                tokio::join!(
+                                    bot.warm_art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone()),
+                                    bot.warm_art(Kind::Artist, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping),
+                                    bot.ingest.refresh_background(&user),
+                                );
+                            }
                         }
                         Ok(None) => {
                             let stopped = playing.lock().unwrap().remove(&user.id).is_some();

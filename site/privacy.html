@@ -127,7 +127,7 @@
   <p>The operator can use the optional MCP server to read recent log lines and see how long recent commands and requests took. These records include the same information as the logs, plus command names, request routes and the first words of database queries. The routes use placeholders for IDs, usernames and tokens. They are kept for up to 30 days. When the operator sets <code>TELEMETRY_FILE</code>, as the default <code>docker-compose.yml</code> does, they are saved to disk every 5 minutes so a restart keeps them; otherwise a restart clears them.</p>
 
   <h2 id="kept">How long the bot keeps data</h2>
-  <p>The bot keeps your account data until you delete it, even if you stop using it. When a server removes the bot, the bot deletes that server's member list and prefix.</p>
+  <p>The bot keeps your account data while you use it. Accounts that have not run any bot command for 90 days are automatically deleted during the daily cleanup, including listening history, play counts, tokens and server memberships. When a server removes the bot, the bot deletes that server's member list and prefix.</p>
   <p>The bot downloads exports to an unlinked temporary file. The operating system reclaims it when the bot closes the file or exits. Covers, photos and tags stay in memory for up to 24 hours, or until the bot restarts. Slash command suggestions show your top artists, albums and tracks with play counts. The bot keeps those suggestions in memory for up to 20 minutes and clears them right away if you run <code>/remove</code> or log in again with <code>/login</code>.</p>
 
   <h2 id="delete">How to delete your data</h2>

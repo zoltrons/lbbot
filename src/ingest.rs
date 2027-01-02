@@ -1045,6 +1045,9 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
         let wait = secs_until_refresh(now);
         tokio::time::sleep(Duration::from_secs(wait)).await;
         let morning = (now + wait) % 86_400 == 6 * 3600;
+        if morning {
+            ingest.prune_inactive_users().await;
+        }
         let users = match ingest.db.scheduled_users(morning).await {
             Ok(users) => users,
             Err(e) => {
@@ -1079,6 +1082,31 @@ impl Ingest {
     async fn refresh_users(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize) {
         let (completed, added, _, _) = self.refresh_users_with_stats(users, check_edits).await;
         (completed, added)
+    }
+
+    pub(crate) async fn prune_inactive_users(self: &Arc<Self>) -> usize {
+        let cutoff = crate::hist::now() - crate::db::INACTIVE_USER_TTL_SECS;
+        let candidates = match self.db.inactive_users(cutoff).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %crate::bot::redacted(e.as_ref()), "inactive user lookup failed");
+                return 0;
+            }
+        };
+        let mut deleted = 0;
+        for (id, discord_hash, lb_name) in candidates {
+            let Some(_guard) = self.claim(discord_hash) else { continue };
+            match self.db.delete_if_inactive(id, cutoff).await {
+                Ok(true) => {
+                    self.lb.profiles.invalidate(&lb_name).await;
+                    deleted += 1;
+                    tracing::info!(user_id = id, "deleted inactive user");
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(user_id = id, error = %crate::bot::redacted(e.as_ref()), "failed to delete inactive user"),
+            }
+        }
+        deleted
     }
 
     async fn refresh_users_with_stats(self: &Arc<Self>, users: Vec<User>, check_edits: bool) -> (usize, usize, u64, u64) {

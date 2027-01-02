@@ -15,8 +15,9 @@ use crate::lb::Listen;
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
 /// Methods take raw Discord ids and hash them here (see `Crypto::id`); the database never sees a raw id.
+/// The map tracks registered `discord_hash -> last_command_at` so command touches skip Postgres within an hour.
 #[derive(Clone)]
-pub struct Db(pub PgPool, pub Arc<Crypto>, pub(crate) Arc<RwLock<HashSet<i64>>>);
+pub struct Db(pub PgPool, pub Arc<Crypto>, pub(crate) Arc<RwLock<HashMap<i64, i64>>>);
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct User {
@@ -45,6 +46,9 @@ pub struct User {
     /// Set when sync detects drastic history divergence and a fresh ListenBrainz export is recommended.
     pub reexport_needed: bool,
 }
+
+/// Accounts with no bot commands for 90 days are deleted during the daily cleanup.
+pub const INACTIVE_USER_TTL_SECS: i64 = 90 * 86_400;
 
 /// Bumped when the rules that decide which rows count change; older histories are rebuilt.
 pub const COUNTING_VERSION: i16 = 2;
@@ -241,7 +245,7 @@ pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     db.migrate_hashed_ids().await?;
     db.backfill_recording_counts().await?;
     db.trim_stored_sources().await?;
-    let registered: Vec<i64> = sqlx::query_scalar("SELECT discord_hash FROM users").fetch_all(&db.0).await?;
+    let registered: Vec<(i64, i64)> = sqlx::query_as("SELECT discord_hash, last_command_at FROM users").fetch_all(&db.0).await?;
     db.2 = Arc::new(RwLock::new(registered.into_iter().collect()));
     Ok(db)
 }
@@ -267,7 +271,7 @@ async fn refuse_unconverted_ids(pool: &PgPool) -> Result<()> {
 
 impl Db {
     pub fn is_registered(&self, discord_id: i64) -> bool {
-        self.2.read().unwrap().contains(&self.1.id(discord_id))
+        self.2.read().unwrap().contains_key(&self.1.id(discord_id))
     }
 
     /// Histories written before `trim_sources` keep every listen's source; drop the ones never read, once. One
@@ -467,20 +471,61 @@ impl Db {
             }
         };
         tx.commit().await?;
-        self.2.write().unwrap().insert(hash);
+        self.2.write().unwrap().insert(hash, crate::hist::now());
         Ok(id)
     }
 
+    pub async fn touch_command(&self, discord_id: i64, now: i64) -> Result<()> {
+        let hash = self.1.id(discord_id);
+        match self.2.read().unwrap().get(&hash).copied() {
+            None => return Ok(()),
+            Some(last) if now - last < 3600 => return Ok(()),
+            Some(_) => {}
+        }
+        sqlx::query("UPDATE users SET last_command_at = $2 WHERE discord_hash = $1 AND last_command_at < $2 - 3600")
+            .bind(hash)
+            .bind(now)
+            .execute(&self.0)
+            .await?;
+        self.2.write().unwrap().insert(hash, now);
+        Ok(())
+    }
+
+    pub async fn inactive_users(&self, cutoff: i64) -> Result<Vec<(i32, i64, String)>> {
+        Ok(sqlx::query_as("SELECT id, discord_hash, lb_name FROM users WHERE last_command_at < $1")
+            .bind(cutoff)
+            .fetch_all(&self.0)
+            .await?)
+    }
+
+    pub async fn delete_if_inactive(&self, id: i32, cutoff: i64) -> Result<bool> {
+        self.delete_user_if(id, Some(cutoff)).await
+    }
+
     pub async fn delete_user(&self, id: i32) -> Result<()> {
+        self.delete_user_if(id, None).await?;
+        Ok(())
+    }
+
+    async fn delete_user_if(&self, id: i32, inactive_before: Option<i64>) -> Result<bool> {
         let mut tx = self.0.begin().await?;
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
+        let row: Option<i32> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE id = $1 AND ($2::bigint IS NULL OR last_command_at < $2) FOR UPDATE",
+        )
+        .bind(id)
+        .bind(inactive_before)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if row.is_none() {
+            return Ok(false);
+        }
         sqlx::query("DELETE FROM user_feedback WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
         clear_listening_data(&mut tx, id).await?;
         let hash: i64 = sqlx::query_scalar("DELETE FROM users WHERE id = $1 RETURNING discord_hash")
             .bind(id).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         self.2.write().unwrap().remove(&hash);
-        Ok(())
+        Ok(true)
     }
 
     /// The morning run also checks dormant and empty accounts so a returning listener is discovered.
@@ -2602,16 +2647,33 @@ impl Db {
         sqlx::query("SET LOCAL max_parallel_workers_per_gather = 0").execute(&mut *tx).await?;
         let rows = match kind {
             Kind::Artist => sqlx::query_as(
-                "WITH eligible AS (
+                "WITH eligible AS MATERIALIZED (
                      SELECT gm.user_id FROM ranked_members gm
                      WHERE gm.guild_hash = $1
                        AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
+                 ), credited AS MATERIALIZED (
+                     SELECT c.artist_id, c.identity_id, p.user_id, p.plays
+                     FROM eligible e
+                     JOIN user_recording_identities p ON p.user_id = e.user_id
+                     JOIN tracks r ON r.id = p.track_id AND r.base_id IS NOT NULL
+                     JOIN tracks b ON b.id = r.base_id
+                     JOIN track_credits c ON c.recording = r.mbid AND b.artist_id <> c.artist_id
                  ), exact AS (
-                     SELECT c.user_id, c.artist_id, c.plays::bigint AS plays
-                     FROM eligible e JOIN artist_identity_plays c ON c.user_id = e.user_id
+                     SELECT user_id, artist_id, sum(plays)::bigint AS plays
+                     FROM (
+                         SELECT c.user_id, c.artist_id, c.plays FROM eligible e JOIN user_artist_identities c ON c.user_id = e.user_id
+                         UNION ALL
+                         SELECT user_id, identity_id AS artist_id, plays FROM credited WHERE identity_id IS NOT NULL
+                     ) x
+                     GROUP BY user_id, artist_id
                  ), named AS (
-                     SELECT c.user_id, c.artist_id, c.plays::bigint AS plays
-                     FROM eligible e JOIN artist_plays c ON c.user_id = e.user_id
+                     SELECT user_id, artist_id, sum(plays)::bigint AS plays
+                     FROM (
+                         SELECT c.user_id, c.artist_id, c.plays FROM eligible e JOIN user_artists c ON c.user_id = e.user_id
+                         UNION ALL
+                         SELECT user_id, artist_id, plays FROM credited
+                     ) x
+                     GROUP BY user_id, artist_id
                  ), known AS (
                      SELECT ex.user_id, a.base_id, sum(ex.plays)::bigint AS plays
                      FROM exact ex JOIN artists a ON a.id = ex.artist_id
@@ -2634,6 +2696,11 @@ impl Db {
                      SELECT min(artist_id) AS artist_id, sum(plays)::bigint AS plays, count(DISTINCT user_id) AS listeners
                      FROM resolved
                      GROUP BY mbid, CASE WHEN mbid IS NULL THEN artist_id END
+                     ORDER BY CASE $3
+                         WHEN 1 THEN count(DISTINCT user_id)::double precision
+                         WHEN 2 THEN sum(plays)::double precision / GREATEST(count(DISTINCT user_id), 1)
+                         ELSE sum(plays)::double precision
+                     END DESC, plays DESC, listeners DESC, min(artist_id) LIMIT $2
                  )
                  SELECT r.artist_id, a.name, r.plays, r.listeners
                  FROM ranked r JOIN artists a ON a.id = r.artist_id
@@ -2641,33 +2708,53 @@ impl Db {
                      WHEN 1 THEN r.listeners::double precision
                      WHEN 2 THEN r.plays::double precision / GREATEST(r.listeners, 1)
                      ELSE r.plays::double precision
-                 END DESC, r.plays DESC, r.listeners DESC, r.artist_id LIMIT $2",
+                 END DESC, r.plays DESC, r.listeners DESC, r.artist_id",
             ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
             Kind::Album => sqlx::query_as(
-                "SELECT al.id, a.name || ' - ' || al.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
-                 FROM ranked_members gm JOIN user_albums c ON c.user_id = gm.user_id
-                 JOIN albums al ON al.id = c.album_id JOIN artists a ON a.id = al.artist_id
-                 WHERE gm.guild_hash = $1
-                   AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 GROUP BY al.id, a.name, al.name
+                "WITH eligible AS MATERIALIZED (
+                     SELECT gm.user_id FROM ranked_members gm
+                     WHERE gm.guild_hash = $1
+                       AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
+                 ), top AS (
+                     SELECT c.album_id, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
+                     FROM eligible e JOIN user_albums c ON c.user_id = e.user_id
+                     GROUP BY c.album_id
+                     ORDER BY CASE $3
+                         WHEN 1 THEN count(*)::double precision
+                         WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
+                         ELSE sum(c.plays)::double precision
+                     END DESC, plays DESC, listeners DESC, c.album_id LIMIT $2
+                 )
+                 SELECT al.id, a.name || ' - ' || al.name, top.plays, top.listeners
+                 FROM top JOIN albums al ON al.id = top.album_id JOIN artists a ON a.id = al.artist_id
                  ORDER BY CASE $3
-                     WHEN 1 THEN count(*)::double precision
-                     WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
-                     ELSE sum(c.plays)::double precision
-                 END DESC, plays DESC, listeners DESC, al.id LIMIT $2",
+                     WHEN 1 THEN top.listeners::double precision
+                     WHEN 2 THEN top.plays::double precision / GREATEST(top.listeners, 1)
+                     ELSE top.plays::double precision
+                 END DESC, top.plays DESC, top.listeners DESC, al.id",
             ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
             Kind::Track => sqlx::query_as(
-                "SELECT t.id, a.name || ' - ' || t.name, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
-                 FROM ranked_members gm JOIN user_tracks c ON c.user_id = gm.user_id
-                 JOIN tracks t ON t.id = c.track_id JOIN artists a ON a.id = t.artist_id
-                 WHERE gm.guild_hash = $1
-                   AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 GROUP BY t.id, a.name, t.name
+                "WITH eligible AS MATERIALIZED (
+                     SELECT gm.user_id FROM ranked_members gm
+                     WHERE gm.guild_hash = $1
+                       AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
+                 ), top AS (
+                     SELECT c.track_id, sum(c.plays)::bigint AS plays, count(*)::bigint AS listeners
+                     FROM eligible e JOIN user_tracks c ON c.user_id = e.user_id
+                     GROUP BY c.track_id
+                     ORDER BY CASE $3
+                         WHEN 1 THEN count(*)::double precision
+                         WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
+                         ELSE sum(c.plays)::double precision
+                     END DESC, plays DESC, listeners DESC, c.track_id LIMIT $2
+                 )
+                 SELECT t.id, a.name || ' - ' || t.name, top.plays, top.listeners
+                 FROM top JOIN tracks t ON t.id = top.track_id JOIN artists a ON a.id = t.artist_id
                  ORDER BY CASE $3
-                     WHEN 1 THEN count(*)::double precision
-                     WHEN 2 THEN sum(c.plays)::double precision / GREATEST(count(*), 1)
-                     ELSE sum(c.plays)::double precision
-                 END DESC, plays DESC, listeners DESC, t.id LIMIT $2",
+                     WHEN 1 THEN top.listeners::double precision
+                     WHEN 2 THEN top.plays::double precision / GREATEST(top.listeners, 1)
+                     ELSE top.plays::double precision
+                 END DESC, top.plays DESC, top.listeners DESC, t.id",
             ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
         };
         tx.commit().await?;
@@ -4709,6 +4796,38 @@ mod tests {
         assert_eq!(db.stored_feedback(id, rec).await?, Some(1));
 
         db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn inactive_users_respects_command_touch_and_cutoff() -> Result<()> {
+        let url = crate::db::test_database_url();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let active = db.upsert_user_opt(91404, "inactive-active", "tok", true).await?;
+        let stale = db.upsert_user_opt(91405, "inactive-stale", "tok", true).await?;
+        let now = crate::hist::now();
+        let cutoff = now - INACTIVE_USER_TTL_SECS;
+
+        // Backdate both past the cutoff, then touch only `active` (past the 1-hour in-memory throttle).
+        sqlx::query("UPDATE users SET last_command_at = $1 WHERE id = ANY($2)")
+            .bind(cutoff - 10)
+            .bind([active, stale].as_slice())
+            .execute(&db.0)
+            .await?;
+        db.touch_command(91404, now + 3601).await?;
+
+        let found = db.inactive_users(cutoff).await?;
+        assert!(found.iter().any(|(id, _, _)| *id == stale));
+        assert!(!found.iter().any(|(id, _, _)| *id == active));
+
+        // Active user is spared even if targeted; stale user is deleted.
+        assert!(!db.delete_if_inactive(active, cutoff).await?);
+        assert!(db.delete_if_inactive(stale, cutoff).await?);
+        assert!(db.user_by_discord(91405).await?.is_none());
+        assert!(db.user_by_discord(91404).await?.is_some());
+
+        db.delete_user(active).await?;
         Ok(())
     }
 }

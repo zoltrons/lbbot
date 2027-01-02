@@ -24,7 +24,8 @@ pub(crate) const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(4);
 /// The retry's limit; it joins the download the first attempt left running.
 pub(crate) const COVER_TIMEOUT: Duration = Duration::from_secs(8);
 /// Compressed covers (~50 KB each at 500 px) plus the decoded tiles still held; tiles go first when it fills.
-pub(crate) const COVER_CACHE_BYTES: usize = 48 << 20;
+/// Kept at 16 MiB so small 256 MiB hosts don't swap out decoded tiles (~2 ms to re-decode).
+pub(crate) const COVER_CACHE_BYTES: usize = 16 << 20;
 const COVER_ENTRIES: usize = 1024;
 
 pub(crate) struct CoverImage {

@@ -868,7 +868,7 @@ impl Lb {
             let reset_in = header("x-ratelimit-reset-in").or_else(|| {
                 let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
                 Some(header("x-ratelimit-reset")?.saturating_sub(epoch))
-            }).unwrap_or(10);
+            }).or_else(|| header("retry-after")).unwrap_or(10);
             // A corrupt or huge interval must not block every command for hours; 15 minutes covers real waits.
             let reset = Instant::now() + Duration::from_secs(reset_in.clamp(1, MAX_RESET_SECS));
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -887,14 +887,23 @@ impl Lb {
                 .min(u64::from(u32::MAX)) as u32;
             self.gate.lock().unwrap().observe(window, remaining, reset, is_probe);
             self.quota_changed.notify_waiters();
-            match status {
-                s if s.is_server_error() && attempt + 1 < attempts => {
-                    self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(retry_backoff(attempt)).await;
-                    continue;
-                }
-                _ => return Ok(resp),
+            // LB 500s are often deterministic per-input errors; retry once at most, reserving full retries for 502/503/504.
+            let retry_5xx = match status {
+                StatusCode::INTERNAL_SERVER_ERROR => attempt < 1 && attempt + 1 < attempts,
+                s if s.is_server_error() => attempt + 1 < attempts,
+                _ => false,
+            };
+            if retry_5xx {
+                self.quota_stats.lb_retries.fetch_add(1, Ordering::Relaxed);
+                let wait = if status == StatusCode::SERVICE_UNAVAILABLE {
+                    header("retry-after").map(|s| Duration::from_secs(s.clamp(1, 10))).unwrap_or_else(|| retry_backoff(attempt))
+                } else {
+                    retry_backoff(attempt)
+                };
+                tokio::time::sleep(wait).await;
+                continue;
             }
+            return Ok(resp);
         }
         bail!("listenbrainz: retries exhausted")
     }
@@ -1147,14 +1156,16 @@ impl Lb {
 
     async fn wait_for_musicbrainz_slot(&self) -> Result<()> {
         use tracing::Instrument as _;
+        // 100 ms margin over MusicBrainz's 1 req/s rule so jitter doesn't trigger 503s.
+        const MB_SPACING: Duration = Duration::from_millis(1100);
         let now = Instant::now();
         if let Ok(mut next) = self.mb_next.try_lock()
             && *next <= now
         {
-            *next = now + Duration::from_secs(1);
+            *next = now + MB_SPACING;
             return Ok(());
         }
-        let deadline = now + Duration::from_secs(2);
+        let deadline = now + Duration::from_secs(4);
         let span = tracing::info_span!("quota_wait", label = "musicbrainz");
         let result = tokio::time::timeout_at(deadline, async {
             let mut next = self.mb_next.lock().await;
@@ -1163,7 +1174,7 @@ impl Lb {
             }
             tokio::time::sleep_until(*next).await;
             // A caller canceled while waiting never reserves a slot.
-            *next = Instant::now() + Duration::from_secs(1);
+            *next = Instant::now() + MB_SPACING;
             Ok(())
         }.instrument(span)).await;
         match result {
@@ -1188,8 +1199,20 @@ impl Lb {
         url.path_segments_mut().expect("has path").pop_if_empty().extend(path);
         url.query_pairs_mut().extend_pairs(query).append_pair("fmt", "json");
         self.wait_for_musicbrainz_slot().await?;
-        let resp = timed(self.http.get(url)).await?;
+        let resp = timed(self.http.get(url)).await.context("musicbrainz request failed")?;
         let status = resp.status();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            let wait = resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(2, |s| s.clamp(2, 10));
+            let mut next = self.mb_next.lock().await;
+            let until = Instant::now() + Duration::from_secs(wait);
+            if until > *next {
+                *next = until;
+            }
+        }
         // Only the status: MusicBrainz's error text can repeat the query, which holds what the user typed.
         anyhow::ensure!(status.is_success(), "musicbrainz {status}");
         let bytes = read_body(resp, 2 << 20).await?;
@@ -1975,15 +1998,42 @@ fn is_mzstatic_url(url: &Url) -> bool {
         && url.host_str().is_some_and(|h| h == "mzstatic.com" || h.ends_with(".mzstatic.com"))
 }
 
-/// The first listen of a `playing-now` or `listens` payload, with its time and mapping.
-/// ListenBrainz (or another service the bot reads) is down, slow, rate limiting or behind its bot check:
+/// Which upstream service failed transiently, so commands can tell users the bot itself is fine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outage {
+    ListenBrainz,
+    MusicBrainz,
+}
+
+/// ListenBrainz or MusicBrainz is down, slow, rate limiting or behind its bot check:
 /// trying again later helps, unlike a bug.
+pub fn outage(error: &anyhow::Error) -> Option<Outage> {
+    let mut lb_transient = false;
+    for c in error.chain() {
+        if c.is::<Busy>() {
+            lb_transient = true;
+            continue;
+        }
+        if let Some(e) = c.downcast_ref::<reqwest::Error>()
+            && (e.is_timeout() || e.is_connect() || e.status().is_some_and(|s| s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS))
+        {
+            lb_transient = true;
+        }
+        let msg = c.to_string();
+        if let Some(rest) = msg.strip_prefix("musicbrainz ")
+            && (rest == "queue full" || rest == "request failed" || rest.starts_with('5') || rest.starts_with("429"))
+        {
+            return Some(Outage::MusicBrainz);
+        }
+        if msg.contains("returned non-json") || msg.starts_with("listenbrainz 5") || msg.starts_with("listenbrainz 429") {
+            lb_transient = true;
+        }
+    }
+    lb_transient.then_some(Outage::ListenBrainz)
+}
+
 pub fn unavailable(error: &anyhow::Error) -> bool {
-    error.chain().any(|c| {
-        c.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-            e.is_timeout() || e.is_connect() || e.status().is_some_and(|s| s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS)
-        }) || c.is::<Busy>() || matches!(c.to_string().as_str(), m if m.contains("returned non-json"))
-    })
+    outage(error).is_some()
 }
 
 // Keep the HTTP status available to every waiter on a coalesced request.
@@ -2771,6 +2821,27 @@ pub(crate) mod tests {
         assert_eq!(lb.listen_count("x", super::Prio::Command).await.unwrap(), 5);
         let seen = server.await.unwrap();
         assert!(seen[1].0 - seen[0].0 >= std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn outage_distinguishes_listenbrainz_and_musicbrainz() {
+        assert_eq!(super::outage(&anyhow::Error::new(super::Busy)), Some(super::Outage::ListenBrainz));
+        assert_eq!(super::outage(&anyhow::anyhow!("listenbrainz 502 Bad Gateway: bad")), Some(super::Outage::ListenBrainz));
+        assert_eq!(super::outage(&anyhow::anyhow!("listenbrainz 200 OK returned non-json")), Some(super::Outage::ListenBrainz));
+        assert_eq!(super::outage(&anyhow::anyhow!("musicbrainz 503 Service Unavailable")), Some(super::Outage::MusicBrainz));
+        assert_eq!(super::outage(&anyhow::anyhow!("musicbrainz queue full")), Some(super::Outage::MusicBrainz));
+        assert_eq!(super::outage(&anyhow::anyhow!("musicbrainz request failed")), Some(super::Outage::MusicBrainz));
+        assert_eq!(super::outage(&anyhow::anyhow!("musicbrainz 404 Not Found")), None);
+        assert_eq!(super::outage(&anyhow::anyhow!("listenbrainz 400 Bad Request: bad prompt")), None);
+    }
+
+    #[tokio::test]
+    async fn background_500_retries_at_most_once() {
+        let (addr, server) = fake_lb(&[(500, 30, r#"{"error":"boom"}"#); 2]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let err = lb.listen_count("x", super::Prio::Background).await.unwrap_err();
+        assert!(err.to_string().contains("500"), "{err:#}");
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 
     #[tokio::test]

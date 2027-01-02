@@ -56,7 +56,7 @@ The bot writes logs to standard output, and the person running it decides how lo
 
 ## How long data is kept
 
-Your data stays until you delete it. Nothing expires on its own, including for users who stopped using the bot. When the bot is removed from a server, it deletes that server's member list and prefix.
+Your account data stays while you use the bot. Accounts that haven't run any bot command for 90 days are automatically deleted during the daily cleanup (including listening history, play counts, tokens and server memberships). When the bot is removed from a server, it deletes that server's member list and prefix.
 
 Export downloads use an unlinked temporary file. The operating system reclaims it when the bot closes it or exits. Cover images, photos and tags are cached in memory for up to 24 hours and are gone when the bot restarts. The suggestions shown while you type a slash command (your top artists, albums and tracks with play counts) are kept in memory for up to 20 minutes, and dropped at once when you run `/remove` or `/login` again.
 

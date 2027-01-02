@@ -1383,6 +1383,7 @@ impl Bot {
     }
 
     async fn run_text_with_member_tracking(&self, ctx: &Ctx, prefix: &str, cmd: Cmd, remember_member: bool) -> Out {
+        let _ = self.db().touch_command(ctx.discord_id, crate::hist::now()).await;
         match cmd {
             Cmd::Login => match self.db().user_by_discord(ctx.discord_id).await {
                 Ok(user) => login_card(ctx.discord_id, user.as_ref()),
@@ -1419,6 +1420,9 @@ impl Bot {
             guild: interaction_guild(i),
             name: display_name(user, i.member.as_ref().and_then(|m| m.nick.as_deref())),
         };
+        if i.kind != InteractionType::ApplicationCommandAutocomplete {
+            let _ = self.db().touch_command(ctx.discord_id, crate::hist::now()).await;
+        }
         match &i.data {
             Some(InteractionData::ApplicationCommand(data)) if i.kind == InteractionType::ApplicationCommandAutocomplete => {
                 self.autocomplete(i, data, received).await
@@ -2899,7 +2903,7 @@ impl Bot {
             }
             SyncStatus::Unverified => {
                 components.push(retry_update_row(ctx.discord_id));
-                "Couldn't check your total with ListenBrainz right now. Try again!".to_owned()
+                "ListenBrainz couldn't be reached right now to check your total. The bot is fine, try again in a minute.".to_owned()
             }
         };
         let embed = reply(format!("{summary}\n{status_text}{uncounted}"));
@@ -3358,11 +3362,17 @@ pub(crate) fn escape(s: &str) -> String {
 fn error_reply(e: anyhow::Error) -> Embed {
     tracing::error!(error = %redacted(e.as_ref()), "command failed");
     let text = if e.chain().any(|c| c.is::<crate::lb::Busy>()) {
-        "ListenBrainz is slow or many requests are queued right now. Nothing was lost; try again in a few seconds."
-    } else if crate::lb::unavailable(&e) {
-        "ListenBrainz isn't answering right now: it may be busy or down. Nothing was lost; try again in a minute."
+        "ListenBrainz is taking too long to respond right now. The bot is fine and nothing was lost. Please try again in a few seconds."
     } else {
-        "Something went wrong. Try again in a bit."
+        match crate::lb::outage(&e) {
+            Some(crate::lb::Outage::ListenBrainz) => {
+                "ListenBrainz can't be reached right now (it may be busy or down). The bot is fine and nothing was lost. Please try again in a minute."
+            }
+            Some(crate::lb::Outage::MusicBrainz) => {
+                "MusicBrainz can't be reached right now (it may be busy or down). The bot is fine and nothing was lost. Please try again in a minute."
+            }
+            None => "Something went wrong. Try again in a bit.",
+        }
     };
     EmbedBuilder::new().color(ERROR_COLOR).description(text).build()
 }
@@ -4771,6 +4781,18 @@ pub(crate) mod tests {
         assert_eq!(np_details(&custom, None, None), "\n-# Feishin · 3:43");
         let raw_url = track(serde_json::json!({"music_service": "https://music.example.com", "duration_ms": 251000}));
         assert_eq!(np_details(&raw_url, None, None), "\n-# 4:11");
+    }
+
+    #[test]
+    fn error_reply_explains_lb_and_mb_outages_plainly() {
+        let busy = error_reply(anyhow::Error::new(crate::lb::Busy)).description.unwrap();
+        assert!(busy.contains("ListenBrainz") && busy.contains("The bot is fine"), "{busy}");
+        let lb = error_reply(anyhow::anyhow!("listenbrainz 500 Internal Server Error: err")).description.unwrap();
+        assert!(lb.contains("ListenBrainz can't be reached") && lb.contains("The bot is fine"), "{lb}");
+        let mb = error_reply(anyhow::anyhow!("musicbrainz 503 Service Unavailable")).description.unwrap();
+        assert!(mb.contains("MusicBrainz can't be reached") && mb.contains("The bot is fine"), "{mb}");
+        let other = error_reply(anyhow::anyhow!("unexpected parse failure")).description.unwrap();
+        assert_eq!(other, "Something went wrong. Try again in a bit.");
     }
 
     #[test]
