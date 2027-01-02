@@ -222,7 +222,7 @@ pub enum Kind {
 
 /// SQL predicate: whether `tracks` row `t` belongs to an artist name that matches multiple MusicBrainz artists.
 macro_rules! ambiguous_track_artist {
-    () => { "(SELECT count(DISTINCT a.mbid) > 1 FROM artists a WHERE a.id = t.artist_id OR a.base_id = t.artist_id)" };
+    () => { "EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = t.artist_id)" };
 }
 
 #[derive(Debug, PartialEq)]
@@ -236,6 +236,14 @@ pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     let pool = PgPoolOptions::new()
         .max_connections(8)
         .acquire_time_level(tracing::log::LevelFilter::Debug)
+        .after_connect(|conn, _meta| Box::pin(async move {
+            // Small-host defaults: avoid LLVM JIT startup latency, prevent parallel hash workers from
+            // exhausting small /dev/shm mounts, and prefer index-only scans for cached/SSD working sets.
+            sqlx::raw_sql("SET jit = off; SET max_parallel_workers_per_gather = 0; SET random_page_cost = 1.1;")
+                .execute(conn)
+                .await?;
+            Ok(())
+        }))
         .connect(url)
         .await?;
     // Before migrating: a migration this release adds would stop 92c089e, the release that converts them, from starting.
@@ -965,8 +973,8 @@ impl Db {
     pub async fn track_credits(&self, recordings: &[i32]) -> Result<HashMap<i32, Vec<(i32, i32)>>> {
         let rows: Vec<(i32, i32, i32)> = sqlx::query_as(
             "SELECT r.id, c.artist_id, coalesce(c.identity_id, c.artist_id)
-             FROM tracks r JOIN track_credits c ON c.recording = r.mbid JOIN tracks b ON b.id = r.base_id
-             WHERE r.id = ANY($1) AND b.artist_id <> c.artist_id ORDER BY r.id, c.artist_id",
+             FROM tracks r JOIN track_credits c ON c.recording = r.mbid
+             WHERE r.id = ANY($1) AND r.base_id IS NOT NULL AND r.artist_id <> c.artist_id ORDER BY r.id, c.artist_id",
         ).bind(recordings).fetch_all(&self.0).await?;
         let mut out: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
         for (recording, artist, identity) in rows {
@@ -1167,7 +1175,7 @@ impl Db {
 
     pub async fn artist_mbids(&self, ids: &[i32]) -> Result<HashMap<i32, String>> {
         Ok(sqlx::query_as("SELECT a.id, a.mbid::text FROM artists a WHERE a.id = ANY($1) AND a.mbid IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)")
+             AND NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id)")
             .bind(ids).fetch_all(&self.0).await?.into_iter().collect())
     }
 
@@ -1183,7 +1191,7 @@ impl Db {
              WHERE a.base_id IS NULL AND t.base_id IS NULL
                AND lower(a.name) = lower($1) AND lower(t.name) = lower($2)
                AND a.mbid IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
+               AND NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id)
                AND (t.mbid IS NOT NULL OR EXISTS (SELECT 1 FROM tracks v WHERE v.base_id = t.id))",
         )
         .bind(&artist)
@@ -1273,32 +1281,33 @@ impl Db {
     /// The server's most played artists, from the members' counters: (artist, plays).
     pub async fn server_artist_counts(&self, guild: i64) -> Result<Vec<(i32, i64)>> {
         Ok(sqlx::query_as(
-            "WITH exact AS (
-                 SELECT c.artist_id, sum(c.plays)::bigint AS plays
-                 FROM ranked_members gm JOIN artist_identity_plays c ON c.user_id = gm.user_id
+            "WITH eligible AS MATERIALIZED (
+                 SELECT gm.user_id FROM ranked_members gm
                  WHERE gm.guild_hash = $1
                    AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 GROUP BY c.artist_id
+             ), exact AS MATERIALIZED (
+                 SELECT c.artist_id, sum(c.plays)::bigint AS plays, a.base_id, a.mbid
+                 FROM eligible e
+                 JOIN artist_identity_plays_cache c ON c.user_id = e.user_id
+                 JOIN artists a ON a.id = c.artist_id
+                 GROUP BY c.artist_id, a.base_id, a.mbid
              ), named AS (
                  SELECT c.artist_id, sum(c.plays)::bigint AS plays
-                 FROM ranked_members gm JOIN artist_plays c ON c.user_id = gm.user_id
-                 WHERE gm.guild_hash = $1
-                   AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
+                 FROM eligible e JOIN artist_plays_cache c ON c.user_id = e.user_id
                  GROUP BY c.artist_id
              ), known AS (
-                 SELECT a.base_id, sum(e.plays)::bigint AS plays
-                 FROM exact e JOIN artists a ON a.id = e.artist_id GROUP BY a.base_id
-             ), totals AS (
-                 SELECT artist_id, plays FROM exact
-                 UNION ALL
-                 SELECT n.artist_id, n.plays - coalesce(k.plays, 0)
-                 FROM named n LEFT JOIN known k ON k.base_id = n.artist_id
-                 WHERE n.plays > coalesce(k.plays, 0)
+                 SELECT base_id, sum(plays)::bigint AS plays
+                 FROM exact GROUP BY base_id
              ), resolved AS (
-                 SELECT t.*, CASE WHEN NOT EXISTS (
-                     SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid
-                 ) THEN a.mbid END AS mbid
-                 FROM totals t JOIN artists a ON a.id = t.artist_id
+                 SELECT artist_id, plays, mbid FROM exact
+                 UNION ALL
+                 SELECT n.artist_id, n.plays - coalesce(k.plays, 0),
+                        CASE WHEN aa.base_id IS NULL THEN a.mbid END AS mbid
+                 FROM named n
+                 LEFT JOIN known k ON k.base_id = n.artist_id
+                 JOIN artists a ON a.id = n.artist_id
+                 LEFT JOIN ambiguous_artists aa ON aa.base_id = a.id
+                 WHERE n.plays > coalesce(k.plays, 0)
              )
              SELECT min(artist_id), sum(plays)::bigint FROM resolved
              GROUP BY mbid, CASE WHEN mbid IS NULL THEN artist_id END
@@ -1687,16 +1696,15 @@ impl Db {
             return Ok(HashMap::new());
         }
         let sql = match kind {
-            Kind::Artist => "SELECT v.id, CASE WHEN EXISTS (SELECT 1 FROM artists other
-                     WHERE (other.base_id = v.base_id OR other.id = v.base_id) AND other.mbid <> v.mbid)
+            Kind::Artist => "SELECT v.id, CASE WHEN EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = v.base_id)
                      THEN v.id ELSE v.base_id END
                  FROM artists v WHERE v.id = ANY($1) AND v.base_id IS NOT NULL",
             // Different recordings of one artist's title (remasters, album vs single edits) are one track;
             // only keep recording identities separate when the artist name itself matches multiple artists.
             Kind::Track => concat!(
-                "SELECT t.id, CASE WHEN EXISTS (SELECT 1 FROM tracks other
+                "SELECT t.id, CASE WHEN ", ambiguous_track_artist!(), "
+                     AND EXISTS (SELECT 1 FROM tracks other
                      WHERE (other.base_id = t.base_id OR other.id = t.base_id) AND other.mbid <> t.mbid)
-                     AND ", ambiguous_track_artist!(), "
                      THEN t.id ELSE t.base_id END
                  FROM tracks t WHERE t.id = ANY($1) AND t.base_id IS NOT NULL"
             ),
@@ -1709,11 +1717,11 @@ impl Db {
         match kind {
             Kind::Album => Ok(false),
             Kind::Artist => Ok(sqlx::query_scalar(
-                "SELECT count(DISTINCT mbid) > 1 FROM artists WHERE id = $1 OR base_id = $1",
+                "SELECT EXISTS (SELECT 1 FROM ambiguous_artists WHERE base_id = $1)",
             ).bind(id).fetch_one(&self.0).await?),
             Kind::Track => Ok(sqlx::query_scalar(concat!(
-                "SELECT (SELECT count(DISTINCT mbid) > 1 FROM tracks WHERE id = $1 OR base_id = $1)
-                    AND EXISTS (SELECT 1 FROM tracks t WHERE t.id = $1 AND ", ambiguous_track_artist!(), ")"
+                "SELECT EXISTS (SELECT 1 FROM tracks t WHERE t.id = $1 AND ", ambiguous_track_artist!(), ")
+                    AND (SELECT count(DISTINCT mbid) > 1 FROM tracks WHERE id = $1 OR base_id = $1)"
             )).bind(id).fetch_one(&self.0).await?),
         }
     }
@@ -1828,7 +1836,7 @@ impl Db {
         let ids: Vec<i32> = sqlx::query_scalar(
             "SELECT a.id FROM artists a
              WHERE a.mbid = $1::uuid
-               AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid))
+               AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id))
              ORDER BY a.id",
         ).bind(&mbid).fetch_all(conn).await?;
         Ok(if ids.is_empty() { vec![id] } else { ids })
@@ -1844,13 +1852,13 @@ impl Db {
                  SELECT a.id, a.mbid
                  FROM artists a
                  WHERE a.id = ANY($1) AND a.mbid IS NOT NULL
-                   AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid))
+                   AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id))
              ),
              canon AS (
                  SELECT o.mbid, min(o.id) AS canonical
                  FROM artists o
                  WHERE o.mbid IN (SELECT DISTINCT mbid FROM input)
-                   AND (o.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = o.id AND v.mbid <> o.mbid))
+                   AND (o.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = o.id))
                  GROUP BY o.mbid
              )
              SELECT i.id, c.canonical
@@ -1865,7 +1873,7 @@ impl Db {
         Ok(sqlx::query_scalar(
             "SELECT a.mbid::text FROM artists a
              WHERE a.id = $1 AND a.mbid IS NOT NULL
-               AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid))",
+               AND (a.base_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id))",
         ).bind(id).fetch_optional(db).await?.flatten())
     }
 
@@ -1879,7 +1887,7 @@ impl Db {
                 "WITH alias_bases AS (
                      SELECT a.id FROM artists a
                      WHERE a.base_id IS NULL AND a.mbid = $1::uuid
-                       AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)
+                       AND NOT EXISTS (SELECT 1 FROM ambiguous_artists aa WHERE aa.base_id = a.id)
                  ), alias_exact AS (
                      SELECT a.id FROM artists a
                      WHERE a.base_id IS NOT NULL AND a.mbid = $1::uuid
@@ -2233,33 +2241,35 @@ impl Db {
     /// Limits the counters to the requested artists.
     pub async fn member_artist_plays(&self, guild: i64, artists: &[i32]) -> Result<Vec<(i32, String, i64, i32, i64)>> {
         Ok(sqlx::query_as(
-            "WITH members AS (
+            "WITH members AS MATERIALIZED (
                  SELECT gm.user_id, gm.name FROM ranked_members gm
                  WHERE gm.guild_hash = $1 AND NOT EXISTS (
                      SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id
                  )
+             ), target_identities AS (
+                 SELECT id, base_id FROM artists WHERE base_id = ANY($2)
+                 UNION
+                 SELECT id, base_id FROM artists WHERE id = ANY($2) AND base_id IS NOT NULL
              ), exact AS (
                  SELECT c.user_id, c.artist_id, a.base_id, c.plays::bigint,
-                     EXISTS (SELECT 1 FROM artists v WHERE (v.base_id = a.base_id OR v.id = a.base_id) AND v.mbid <> a.mbid) AS ambiguous
-                 FROM artist_identity_plays c JOIN artists a ON a.id = c.artist_id
+                     (aa.base_id IS NOT NULL) AS ambiguous
+                 FROM target_identities a
+                 JOIN artist_identity_plays_cache c ON c.artist_id = a.id
                  JOIN members gm ON gm.user_id = c.user_id
-                 WHERE a.base_id = ANY($2) OR c.artist_id = ANY($2)
+                 LEFT JOIN ambiguous_artists aa ON aa.base_id = a.base_id
              ), ambiguous_plays AS (
                  SELECT user_id, base_id, sum(plays)::bigint AS plays FROM exact WHERE ambiguous GROUP BY user_id, base_id
              ), counts AS (
                  SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce(a.plays, 0) AS plays
-                 FROM artist_plays c JOIN members gm ON gm.user_id = c.user_id
+                 FROM artist_plays_cache c JOIN members gm ON gm.user_id = c.user_id
                  LEFT JOIN ambiguous_plays a ON a.user_id = c.user_id AND a.base_id = c.artist_id
                  WHERE c.artist_id = ANY($2)
                  UNION ALL
                  SELECT user_id, artist_id, plays FROM exact WHERE ambiguous AND artist_id = ANY($2)
-             ), credited AS (
-                 SELECT user_id, sum(plays)::bigint AS plays FROM credited_plays
-                 WHERE user_id IN (SELECT DISTINCT user_id FROM counts) GROUP BY user_id
              )
              SELECT u.id, gm.name, u.listens::bigint + coalesce(cr.plays, 0), c.artist_id, c.plays
              FROM counts c JOIN members gm ON gm.user_id = c.user_id
-             JOIN users u ON u.id = c.user_id LEFT JOIN credited cr ON cr.user_id = c.user_id
+             JOIN users u ON u.id = c.user_id LEFT JOIN user_credited_totals cr ON cr.user_id = u.id
              WHERE c.plays > 0",
         )
         .bind(self.1.id(guild)).bind(artists).fetch_all(&self.0).await?)
@@ -2642,56 +2652,35 @@ impl Db {
             ServerSort::Listeners => 1,
             ServerSort::Avg => 2,
         };
-        // Parallel hash workers can exhaust the 64 MiB shared memory mount on small hosts.
-        let mut tx = self.0.begin().await?;
-        sqlx::query("SET LOCAL max_parallel_workers_per_gather = 0").execute(&mut *tx).await?;
         let rows = match kind {
             Kind::Artist => sqlx::query_as(
                 "WITH eligible AS MATERIALIZED (
                      SELECT gm.user_id FROM ranked_members gm
                      WHERE gm.guild_hash = $1
                        AND NOT EXISTS (SELECT 1 FROM guild_blocks gb WHERE gb.guild_hash = $1 AND gb.user_id = gm.user_id)
-                 ), credited AS MATERIALIZED (
-                     SELECT c.artist_id, c.identity_id, p.user_id, p.plays
+                 ), exact AS MATERIALIZED (
+                     SELECT c.user_id, c.artist_id, c.plays::bigint AS plays, a.base_id, a.mbid
                      FROM eligible e
-                     JOIN user_recording_identities p ON p.user_id = e.user_id
-                     JOIN tracks r ON r.id = p.track_id AND r.base_id IS NOT NULL
-                     JOIN tracks b ON b.id = r.base_id
-                     JOIN track_credits c ON c.recording = r.mbid AND b.artist_id <> c.artist_id
-                 ), exact AS (
-                     SELECT user_id, artist_id, sum(plays)::bigint AS plays
-                     FROM (
-                         SELECT c.user_id, c.artist_id, c.plays FROM eligible e JOIN user_artist_identities c ON c.user_id = e.user_id
-                         UNION ALL
-                         SELECT user_id, identity_id AS artist_id, plays FROM credited WHERE identity_id IS NOT NULL
-                     ) x
-                     GROUP BY user_id, artist_id
-                 ), named AS (
-                     SELECT user_id, artist_id, sum(plays)::bigint AS plays
-                     FROM (
-                         SELECT c.user_id, c.artist_id, c.plays FROM eligible e JOIN user_artists c ON c.user_id = e.user_id
-                         UNION ALL
-                         SELECT user_id, artist_id, plays FROM credited
-                     ) x
-                     GROUP BY user_id, artist_id
+                     JOIN artist_identity_plays_cache c ON c.user_id = e.user_id
+                     JOIN artists a ON a.id = c.artist_id
                  ), known AS (
-                     SELECT ex.user_id, a.base_id, sum(ex.plays)::bigint AS plays
-                     FROM exact ex JOIN artists a ON a.id = ex.artist_id
-                     GROUP BY ex.user_id, a.base_id
-                 ), per_user AS (
-                     SELECT user_id, artist_id, plays FROM exact
-                     UNION ALL
-                     SELECT n.user_id, n.artist_id, n.plays - coalesce(k.plays, 0)
-                     FROM named n LEFT JOIN known k ON k.user_id = n.user_id AND k.base_id = n.artist_id
-                     WHERE n.plays > coalesce(k.plays, 0)
-                 ), ambiguous AS (
-                     SELECT DISTINCT v.base_id FROM artists v JOIN artists b ON b.id = v.base_id
-                     WHERE v.mbid <> b.mbid
+                     SELECT user_id, base_id, sum(plays)::bigint AS plays
+                     FROM exact
+                     GROUP BY user_id, base_id
+                 ), named_rem AS (
+                     SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce(k.plays, 0) AS plays
+                     FROM eligible e
+                     JOIN artist_plays_cache c ON c.user_id = e.user_id
+                     LEFT JOIN known k ON k.user_id = c.user_id AND k.base_id = c.artist_id
+                     WHERE c.plays::bigint > coalesce(k.plays, 0)
                  ), resolved AS (
-                     SELECT p.user_id, p.artist_id, p.plays,
+                     SELECT user_id, artist_id, plays, mbid FROM exact
+                     UNION ALL
+                     SELECT n.user_id, n.artist_id, n.plays,
                             CASE WHEN x.base_id IS NULL THEN a.mbid END AS mbid
-                     FROM per_user p JOIN artists a ON a.id = p.artist_id
-                     LEFT JOIN ambiguous x ON x.base_id = a.id
+                     FROM named_rem n
+                     JOIN artists a ON a.id = n.artist_id
+                     LEFT JOIN ambiguous_artists x ON x.base_id = a.id
                  ), ranked AS (
                      SELECT min(artist_id) AS artist_id, sum(plays)::bigint AS plays, count(DISTINCT user_id) AS listeners
                      FROM resolved
@@ -2709,7 +2698,7 @@ impl Db {
                      WHEN 2 THEN r.plays::double precision / GREATEST(r.listeners, 1)
                      ELSE r.plays::double precision
                  END DESC, r.plays DESC, r.listeners DESC, r.artist_id",
-            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?,
             Kind::Album => sqlx::query_as(
                 "WITH eligible AS MATERIALIZED (
                      SELECT gm.user_id FROM ranked_members gm
@@ -2732,7 +2721,7 @@ impl Db {
                      WHEN 2 THEN top.plays::double precision / GREATEST(top.listeners, 1)
                      ELSE top.plays::double precision
                  END DESC, top.plays DESC, top.listeners DESC, al.id",
-            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?,
             Kind::Track => sqlx::query_as(
                 "WITH eligible AS MATERIALIZED (
                      SELECT gm.user_id FROM ranked_members gm
@@ -2755,9 +2744,8 @@ impl Db {
                      WHEN 2 THEN top.plays::double precision / GREATEST(top.listeners, 1)
                      ELSE top.plays::double precision
                  END DESC, top.plays DESC, top.listeners DESC, t.id",
-            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&mut *tx).await?,
+            ).bind(gh).bind(limit).bind(sort_key).fetch_all(&self.0).await?,
         };
-        tx.commit().await?;
         Ok(rows)
     }
 
@@ -4828,6 +4816,96 @@ mod tests {
         assert!(db.user_by_discord(91404).await?.is_some());
 
         db.delete_user(active).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn cache_triggers_stay_in_sync_across_mutations() -> Result<()> {
+        let url = crate::db::test_database_url();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let uid = db.upsert_user_opt(91499, "cache-trigger-sync", "tok", true).await?;
+
+        let rec = "5da64f24-f9a1-4800-aaee-000000000999";
+        let m1 = "11111111-1111-4111-8111-000000000991";
+        let m2 = "11111111-1111-4111-8111-000000000992";
+        let mc = "22222222-2222-4222-8222-000000000993";
+
+        // 1. Insert direct plays + credit without identity_id, then bump via ON CONFLICT DO UPDATE.
+        let mut l1 = listen(1000, "CacheMain", "CacheSong", Some("CacheAlb"));
+        l1.track_metadata.artist_mbid = Some(m1.into());
+        l1.track_metadata.recording_mbid = Some(rec.into());
+        l1.track_metadata.credits = vec![("CacheGuest".into(), None)];
+        let e1 = db.intern(&[l1]).await?;
+        db.append_listens(uid, e1).await?;
+
+        // 2. Second listen fills in the credited artist's exact identity_id (NULL -> Some) and bumps counts.
+        let mut l2 = listen(1200, "CacheMain", "CacheSong", Some("CacheAlb"));
+        l2.track_metadata.artist_mbid = Some(m1.into());
+        l2.track_metadata.recording_mbid = Some(rec.into());
+        l2.track_metadata.credits = vec![("CacheGuest".into(), Some(mc.into()))];
+        let e2 = db.intern(&[l2]).await?;
+        db.append_listens(uid, e2).await?;
+
+        let assert_in_sync = |pool: PgPool| async move {
+            let named_diff: i64 = sqlx::query_scalar(
+                "WITH raw AS (
+                     SELECT user_id, artist_id, sum(plays)::int AS plays FROM (
+                         SELECT user_id, artist_id, plays FROM user_artists WHERE user_id = $1
+                         UNION ALL
+                         SELECT user_id, artist_id, plays FROM credited_plays WHERE user_id = $1
+                     ) x GROUP BY user_id, artist_id HAVING sum(plays) > 0
+                 )
+                 SELECT count(*) FROM (
+                     (SELECT user_id, artist_id, plays FROM raw EXCEPT SELECT user_id, artist_id, plays FROM artist_plays_cache WHERE user_id = $1)
+                     UNION ALL
+                     (SELECT user_id, artist_id, plays FROM artist_plays_cache WHERE user_id = $1 EXCEPT SELECT user_id, artist_id, plays FROM raw)
+                 ) d",
+            ).bind(uid).fetch_one(&pool).await?;
+            assert_eq!(named_diff, 0, "artist_plays_cache out of sync");
+
+            let ident_diff: i64 = sqlx::query_scalar(
+                "WITH raw AS (
+                     SELECT user_id, artist_id, sum(plays)::int AS plays FROM (
+                         SELECT user_id, artist_id, plays FROM user_artist_identities WHERE user_id = $1
+                         UNION ALL
+                         SELECT user_id, identity_id AS artist_id, plays FROM credited_plays WHERE user_id = $1 AND identity_id IS NOT NULL
+                     ) x GROUP BY user_id, artist_id HAVING sum(plays) > 0
+                 )
+                 SELECT count(*) FROM (
+                     (SELECT user_id, artist_id, plays FROM raw EXCEPT SELECT user_id, artist_id, plays FROM artist_identity_plays_cache WHERE user_id = $1)
+                     UNION ALL
+                     (SELECT user_id, artist_id, plays FROM artist_identity_plays_cache WHERE user_id = $1 EXCEPT SELECT user_id, artist_id, plays FROM raw)
+                 ) d",
+            ).bind(uid).fetch_one(&pool).await?;
+            assert_eq!(ident_diff, 0, "artist_identity_plays_cache out of sync");
+
+            let raw_cr: i64 = sqlx::query_scalar("SELECT coalesce(sum(plays), 0)::bigint FROM credited_plays WHERE user_id = $1")
+                .bind(uid).fetch_one(&pool).await?;
+            let cached_cr: i64 = sqlx::query_scalar("SELECT coalesce(sum(plays), 0)::bigint FROM user_credited_totals WHERE user_id = $1")
+                .bind(uid).fetch_one(&pool).await?;
+            assert_eq!(cached_cr, raw_cr, "user_credited_totals out of sync");
+            Ok::<_, anyhow::Error>(())
+        };
+        assert_in_sync(db.0.clone()).await?;
+
+        // 3. Ambiguous artist transition: insert second MBID -> ambiguous; update base MBID to match -> unambiguous.
+        let base_id: i32 = sqlx::query_scalar("SELECT id FROM artists WHERE base_id IS NULL AND lower(name) = 'cachemain'")
+            .fetch_one(&db.0).await?;
+        assert!(!db.ambiguous_name(Kind::Artist, base_id).await?);
+        let alt_id: i32 = sqlx::query_scalar("INSERT INTO artists (base_id, mbid, name) VALUES ($1, $2::uuid, 'CacheMain') RETURNING id")
+            .bind(base_id).bind(m2).fetch_one(&db.0).await?;
+        assert!(db.ambiguous_name(Kind::Artist, base_id).await?);
+        sqlx::query("DELETE FROM artists WHERE id = $1").bind(alt_id).execute(&db.0).await?;
+        assert!(!db.ambiguous_name(Kind::Artist, base_id).await?);
+
+        // 4. Deleting track_credits decrements and prunes credited cache entries cleanly.
+        sqlx::query("DELETE FROM track_credits WHERE recording = $1::uuid").bind(rec).execute(&db.0).await?;
+        assert_in_sync(db.0.clone()).await?;
+
+        // 5. Deleting the user clears all cache rows cleanly via CASCADE + DELETE triggers.
+        db.delete_user(uid).await?;
+        assert_in_sync(db.0.clone()).await?;
         Ok(())
     }
 }
